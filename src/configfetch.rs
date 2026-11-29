@@ -26,6 +26,19 @@ pub enum FetchError {
         git_ref: String,
         source: reqwest::Error,
     },
+    #[error(
+        "{path}@{git_ref} is not a queen config this binary accepts, nothing written: {source}"
+    )]
+    Rejected {
+        path: String,
+        git_ref: String,
+        source: crate::config::ConfigError,
+    },
+    #[error("write {out}: {source}")]
+    Write {
+        out: std::path::PathBuf,
+        source: std::io::Error,
+    },
     #[error("fetch {path}@{git_ref}: GitHub answered {status}")]
     Status {
         path: String,
@@ -91,6 +104,35 @@ pub async fn fetch(
         });
     }
     Ok(response.bytes().await.map_err(http_err)?.to_vec())
+}
+
+/// Write the fetched queen config `bytes` to `out`, but only when this binary
+/// parses and validates them as a queen config (TOML when `path` ends in
+/// `.toml`, else JSON). The queen rejects unknown keys, so a config written
+/// for a newer borg would stop an older queen at its next start; a rejected
+/// fetch leaves `out` as it was and is an error.
+pub fn write_validated(
+    out: &Path,
+    path: &str,
+    git_ref: &str,
+    bytes: &[u8],
+) -> Result<(), FetchError> {
+    let parsed = match std::str::from_utf8(bytes) {
+        Ok(text) if path.ends_with(".toml") => QueenConfig::from_toml(text).map(drop),
+        Ok(text) => QueenConfig::from_json(text).map(drop),
+        Err(e) => Err(crate::config::ConfigError::Invalid(format!(
+            "not UTF-8: {e}"
+        ))),
+    };
+    parsed.map_err(|source| FetchError::Rejected {
+        path: path.to_owned(),
+        git_ref: git_ref.to_owned(),
+        source,
+    })?;
+    write_atomic(out, bytes).map_err(|source| FetchError::Write {
+        out: out.to_owned(),
+        source,
+    })
 }
 
 /// Write `bytes` to `out` atomically (temporary file, then rename), 0644.

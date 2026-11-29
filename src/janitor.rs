@@ -343,6 +343,9 @@ pub struct Janitor {
     settings: JanitorSettings,
     view: Mutex<JanitorView>,
     promotion: Mutex<promotions::State>,
+    /// Delivery runs this janitor cancelled as superseded and unstarted, by
+    /// repository and run id, with the unix time of the cancel.
+    delivery_cancels: Mutex<BTreeMap<(String, u64), i64>>,
     /// Contents-read credential for compares; `None` uses `token`.
     compare_auth: Option<crate::mirror_auth::MirrorAuth>,
 }
@@ -382,6 +385,7 @@ impl Janitor {
                 ..JanitorView::default()
             }),
             promotion: Mutex::new(promotions::State::default()),
+            delivery_cancels: Mutex::new(BTreeMap::new()),
             compare_auth: None,
         })
     }
@@ -668,16 +672,27 @@ impl Janitor {
         if !push_workflows.is_empty() {
             push_workflows.extend(st.superseded_unstarted_workflows.iter().cloned());
         }
+        let awaiting_cancel = self.force_stuck_delivery_cancels(repo, &runs, report).await;
         for (run, newer) in superseded_pushes(&runs, &st.superseded_push_branches, &push_workflows)
         {
+            // Cancelled in an earlier pass and not finished yet: the cancel
+            // is not sent again.
+            if awaiting_cancel.contains(&run.id) {
+                continue;
+            }
             let unstarted_only = listed(&st.superseded_unstarted_workflows, run);
+            let light = if unstarted_only {
+                self.light_jobs(run)
+            } else {
+                &[]
+            };
             report.superseded_push += 1;
             stale.insert(run.id);
             if *budget == 0 {
                 report.deferred += 1;
                 continue;
             }
-            let jobs = match self.job_states(repo, run.id, &st.verdict_jobs).await {
+            let jobs = match self.job_states(repo, run.id, &st.verdict_jobs, light).await {
                 Ok(j) => j,
                 Err(e) => {
                     tracing::warn!("janitor: {repo} run {}: {e}", run.id);
@@ -709,6 +724,12 @@ impl Janitor {
             let outcome = self
                 .cancel_checked(repo, run, &why, self.settings.dry_run, unstarted_only)
                 .await;
+            if unstarted_only && matches!(outcome, Ok(Outcome::Cancelled)) {
+                self.delivery_cancels
+                    .lock()
+                    .expect("delivery cancels lock")
+                    .insert((repo.to_owned(), run.id), now());
+            }
             tally(report, budget, repo, run.id, kind, outcome);
         }
         if st.dead_merge_queue_runs {
@@ -754,7 +775,7 @@ impl Janitor {
                     continue;
                 }
                 // A waiting sibling can keep the workflow queued after jobs start.
-                match self.has_started_job(repo, run.id).await {
+                match self.has_started_job(repo, run.id, &[]).await {
                     Ok(false) => {}
                     Ok(true) => {
                         report.raced += 1;
@@ -878,17 +899,96 @@ impl Janitor {
     /// Whether any job of `run` started (running or concluded). A run reads
     /// `queued` while one job waits for a runner, even when others have
     /// started or finished.
-    async fn has_started_job(&self, repo: &str, run: u64) -> Result<bool, GithubError> {
-        Ok(self.job_states(repo, run, &[]).await?.started)
+    async fn has_started_job(
+        &self,
+        repo: &str,
+        run: u64,
+        light: &[String],
+    ) -> Result<bool, GithubError> {
+        Ok(self.job_states(repo, run, &[], light).await?.started)
+    }
+
+    /// The `superseded_unstarted_light_jobs` of `run`'s workflow: jobs that
+    /// do not count as the run having started. Empty when none are listed.
+    fn light_jobs(&self, run: &Run) -> &[String] {
+        self.settings
+            .superseded_unstarted_light_jobs
+            .iter()
+            .find(|(workflow, _)| **workflow == run.path || **workflow == run.name)
+            .map(|(_, jobs)| jobs.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// Force-cancel delivery runs this janitor cancelled at least
+    /// `superseded_unstarted_force_cancel_after_mins` ago that `runs` (this
+    /// pass's listing) still holds, and forget those that finished. A run
+    /// with a counted job started since the cancel is left alone: that job
+    /// is the run's own end-of-run work. Returns the runs still waiting on
+    /// their cancel.
+    async fn force_stuck_delivery_cancels(
+        &self,
+        repo: &str,
+        runs: &[Run],
+        report: &mut PassReport,
+    ) -> BTreeSet<u64> {
+        let requested: Vec<(u64, i64)> = {
+            let mut cancels = self.delivery_cancels.lock().expect("delivery cancels lock");
+            cancels.retain(|(r, id), _| r != repo || runs.iter().any(|run| run.id == *id));
+            cancels
+                .iter()
+                .filter(|((r, _), _)| r == repo)
+                .map(|((_, id), at)| (*id, *at))
+                .collect()
+        };
+        let mut waiting = BTreeSet::new();
+        for (id, at) in requested {
+            waiting.insert(id);
+            let Some(mins) = self.settings.superseded_unstarted_force_cancel_after_mins else {
+                continue;
+            };
+            let now = now();
+            if now - at < i64::try_from(mins.saturating_mul(60)).unwrap_or(i64::MAX) {
+                continue;
+            }
+            let Some(run) = runs.iter().find(|run| run.id == id) else {
+                continue;
+            };
+            let forced = match self.has_started_job(repo, id, self.light_jobs(run)).await {
+                Ok(true) => continue,
+                Ok(false) => self.force_cancel(repo, id, self.settings.dry_run).await,
+                Err(e) => Err(e),
+            };
+            match forced {
+                Ok(true) => {
+                    tracing::info!(
+                        "janitor: force-cancelled {repo} run {id}: cancel requested {}s ago did not finish it (delivery run, no job started)",
+                        now - at
+                    );
+                    report.force_cancelled += 1;
+                    self.delivery_cancels
+                        .lock()
+                        .expect("delivery cancels lock")
+                        .remove(&(repo.to_owned(), id));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!("janitor: {repo} run {id}: {e}");
+                    report.errors += 1;
+                }
+            }
+        }
+        waiting
     }
 
     /// Whether any latest-attempt job of `run` is running, whether any
     /// concluded `failure`, and whether a `verdict_jobs` job is unfinished.
+    /// Jobs named in `light` do not count as started.
     async fn job_states(
         &self,
         repo: &str,
         run: u64,
         verdict_jobs: &[String],
+        light: &[String],
     ) -> Result<JobStates, GithubError> {
         #[derive(Deserialize)]
         struct Jobs {
@@ -917,7 +1017,9 @@ impl Janitor {
             // and every other job waits for a runner, with GitHub still
             // reporting the run as `queued` and no job `in_progress`.
             for job in &jobs.jobs {
-                out.include(&job.status, job.conclusion.as_deref());
+                if !is_verdict_job(&job.name, light) {
+                    out.include(&job.status, job.conclusion.as_deref());
+                }
                 out.include_verdict(
                     &job.name,
                     &job.status,
@@ -970,7 +1072,11 @@ impl Janitor {
         {
             return Ok(Outcome::Raced);
         }
-        if unstarted_only && self.has_started_job(repo, run.id).await? {
+        if unstarted_only
+            && self
+                .has_started_job(repo, run.id, self.light_jobs(run))
+                .await?
+        {
             return Ok(Outcome::Raced);
         }
         let state = &run.status;

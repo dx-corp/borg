@@ -65,3 +65,52 @@ async fn fetch_reads_the_file_at_the_ref_with_a_contents_read_token_for_that_rep
         .unwrap_err();
     assert!(matches!(err, borg::configfetch::FetchError::NoApp), "{err}");
 }
+
+#[test]
+fn a_fetched_config_this_binary_rejects_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("queen.json");
+    let good = json!({
+        "github": {"org": support::ORG, "app_id": "999"},
+        "repos": [format!("{}/app", support::ORG)],
+        "db_path": "/tmp/q.db",
+        "supersede_janitor": {},
+    });
+    let write = |value: &serde_json::Value| {
+        borg::configfetch::write_validated(
+            &out,
+            "config/borg/queen.json",
+            "main",
+            value.to_string().as_bytes(),
+        )
+    };
+    write(&good).unwrap();
+    let kept = std::fs::read(&out).unwrap();
+    assert_eq!(kept, good.to_string().as_bytes());
+
+    // A key this binary does not know (a config written for a newer borg),
+    // a config that fails validation, and bytes that are not a config at
+    // all: each is an error and the file on disk stays as it was.
+    let mut newer = good.clone();
+    newer["supersede_janitor"]["a_setting_from_a_newer_borg"] = json!(["x"]);
+    let mut invalid = good.clone();
+    invalid["repos"] = json!([]);
+    for bad in [newer, invalid] {
+        let err = write(&bad).unwrap_err();
+        assert!(
+            matches!(err, borg::configfetch::FetchError::Rejected { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("nothing written"), "{err}");
+        assert_eq!(std::fs::read(&out).unwrap(), kept);
+    }
+    let err = borg::configfetch::write_validated(&out, "config/borg/queen.json", "main", b"<html>")
+        .unwrap_err();
+    assert!(
+        matches!(err, borg::configfetch::FetchError::Rejected { .. }),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), kept);
+    // No temporary file is left behind by a refusal.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

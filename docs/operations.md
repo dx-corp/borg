@@ -165,7 +165,9 @@ drone reaches it does not count as healthy.
 
 ### Private config delivery
 
-`borg config fetch --out <file>` writes `config/borg/queen.json` from
+`borg config fetch --out <file>` writes `config/borg/queen.json` (only when
+this binary parses and validates it as a queen config; a rejected fetch
+leaves `<file>` untouched and exits non-zero) from
 `dx-corp/mono` at `--git-ref` (default `main`) using the queen config's
 existing contents-read App (`mirror_auth`, else
 `supersede_janitor.compare_auth`). The token is minted per call with
@@ -1045,6 +1047,25 @@ reach:
   main) would otherwise hold the group while every newer push waits and is
   replaced before it starts. On 2026-11-08 a 15:30Z main run, red since 15:57Z,
   held main CI until 17:25Z this way.
+* `superseded_unstarted_workflows`: delivery workflows (Publish Images), by
+  path or name. Their push runs on `superseded_push_branches` are cancelled
+  when a newer run of the same workflow is queued, running or pending, but
+  only while none of their jobs has started. The newest run is never
+  cancelled, a run with a started job is never cancelled, and
+  `workflow_dispatch` runs are never candidates. List a workflow only when
+  its newest run publishes what an older one would (publish.yml selects every
+  image whose closure key has no published image, whichever commit changed
+  it).
+* `superseded_unstarted_light_jobs`: per listed workflow, the jobs that do not
+  count as started (a parenthesized suffix also matches). For publish.yml
+  these are `changes` and `ui-api-readiness`: they decide what to publish, get a light
+  runner within seconds of every push and publish nothing. Without the list
+  every Publish Images run counts as started as soon as `changes` ends, and
+  a backlog of runs whose publish jobs wait for a runner is never superseded.
+  A job that is not listed protects its run once it starts.
+* `superseded_unstarted_force_cancel_after_mins`: a delivery run the janitor
+  cancelled that GitHub still lists this many minutes later, with no counted
+  job started, is force-cancelled (`force_cancelled`). Unset: never.
 * `verdict_jobs` and `verdict_wait_secs` (default 3600): a red superseded
   push run is kept while one of the named jobs is unfinished, because those
   jobs attest closure verdicts on success and the next main run then skips

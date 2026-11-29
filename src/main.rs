@@ -1360,8 +1360,7 @@ async fn dispatch(command: Command) -> Result<()> {
         } => {
             let cfg = QueenConfig::load(&config)?;
             let bytes = borg::configfetch::fetch(&cfg, &repo, &git_ref, &path).await?;
-            borg::configfetch::write_atomic(&out, &bytes)
-                .with_context(|| format!("write {}", out.display()))?;
+            borg::configfetch::write_validated(&out, &path, &git_ref, &bytes)?;
             eprintln!(
                 "{repo}/{path}@{git_ref} -> {} ({} bytes)",
                 out.display(),

@@ -175,7 +175,12 @@ impl Janitor {
         Ok(ok)
     }
 
-    async fn force_cancel(&self, repo: &str, run: u64, dry_run: bool) -> Result<bool, GithubError> {
+    pub(super) async fn force_cancel(
+        &self,
+        repo: &str,
+        run: u64,
+        dry_run: bool,
+    ) -> Result<bool, GithubError> {
         if dry_run {
             tracing::info!("janitor (dry-run): would force-cancel {repo} run {run}");
             return Ok(false);
