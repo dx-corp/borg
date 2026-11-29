@@ -250,6 +250,210 @@ async fn a_delivery_run_whose_job_starts_before_the_cancel_is_kept() {
     assert!(h.state().cancelled.is_empty());
 }
 
+/// The delivery rule as config/borg/queen.json sets it for Publish Images:
+/// the selection jobs do not count as the run having started.
+fn light_delivery_rule(force_after_mins: Option<u64>) -> serde_json::Value {
+    let mut rule = json!({"superseded_push_branches": ["main"],
+        "superseded_unstarted_workflows": [PUBLISH],
+        "superseded_unstarted_light_jobs": {PUBLISH: ["changes", "ui-api-readiness"]}});
+    if let Some(mins) = force_after_mins {
+        rule["superseded_unstarted_force_cancel_after_mins"] = json!(mins);
+    }
+    with(rule)
+}
+
+fn job(id: u64, run: u64, name: &str, status: &str, conclusion: Option<&str>) -> serde_json::Value {
+    json!({"id": id, "run_id": run, "name": name, "status": status, "conclusion": conclusion})
+}
+
+const PUBLISH_LEG: &str = "publish (platform-api, platform-api, platform-api, platform-api)";
+
+/// Run `run` after its selection finished, with its publish leg in `leg`.
+fn selected(h: &Harness, run: u64, leg: (&str, Option<&str>)) {
+    let mut st = h.state();
+    st.jobs
+        .push(job(run * 10, run, "changes", "completed", Some("success")));
+    st.jobs.push(job(
+        run * 10 + 1,
+        run,
+        "ui-api-readiness",
+        "completed",
+        Some("success"),
+    ));
+    st.jobs
+        .push(job(run * 10 + 2, run, PUBLISH_LEG, leg.0, leg.1));
+}
+
+#[tokio::test]
+async fn delivery_runs_whose_publish_legs_all_wait_are_superseded_by_the_newest() {
+    // A backlog: selection ran for every push, and no publish leg has a
+    // runner. Only the newest run stays.
+    let h = Harness::start(light_delivery_rule(None)).await;
+    for (id, sha) in [(1, "a"), (2, "b"), (3, "c")] {
+        h.state().pr_runs.push(publish_run(id, "queued", sha));
+        selected(&h, id, ("queued", None));
+    }
+    let r = h.janitor_pass().await;
+    assert_eq!(
+        (r.superseded_push, r.cancelled, r.started_push),
+        (2, 2, 0),
+        "{r:?}"
+    );
+    assert_eq!(h.state().cancelled, [1, 2]);
+}
+
+#[tokio::test]
+async fn without_light_jobs_a_finished_selection_job_keeps_a_delivery_run() {
+    let h = Harness::start(delivery_rule()).await;
+    for (id, sha) in [(1, "a"), (2, "b")] {
+        h.state().pr_runs.push(publish_run(id, "queued", sha));
+        selected(&h, id, ("queued", None));
+    }
+    let r = h.janitor_pass().await;
+    assert_eq!((r.started_push, r.cancelled), (1, 0), "{r:?}");
+    assert!(h.state().cancelled.is_empty());
+}
+
+#[tokio::test]
+async fn a_delivery_run_with_a_started_or_finished_publish_leg_is_kept() {
+    // GitHub still reports such a run `queued` while another leg waits.
+    for leg in [
+        ("in_progress", None),
+        ("completed", Some("success")),
+        ("completed", Some("failure")),
+    ] {
+        let h = Harness::start(light_delivery_rule(None)).await;
+        h.state().pr_runs.push(publish_run(1, "queued", "a"));
+        selected(&h, 1, leg);
+        h.state().jobs.push(job(
+            19,
+            1,
+            "publish (keys, keys, keys, keys)",
+            "queued",
+            None,
+        ));
+        h.state().pr_runs.push(publish_run(2, "queued", "b"));
+        selected(&h, 2, ("queued", None));
+        let r = h.janitor_pass().await;
+        assert_eq!((r.started_push, r.cancelled), (1, 0), "{leg:?} {r:?}");
+        assert!(h.state().cancelled.is_empty(), "{leg:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_job_that_is_not_listed_as_light_keeps_a_delivery_run() {
+    // Any job outside the list protects the run: here the Maestro publish.
+    let h = Harness::start(light_delivery_rule(None)).await;
+    h.state().pr_runs.push(publish_run(1, "queued", "a"));
+    selected(&h, 1, ("queued", None));
+    h.state().jobs.push(job(
+        19,
+        1,
+        "publish-maestro / Maestro runtime image publish",
+        "in_progress",
+        None,
+    ));
+    h.state().pr_runs.push(publish_run(2, "queued", "b"));
+    let r = h.janitor_pass().await;
+    assert_eq!((r.started_push, r.cancelled), (1, 0), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_dispatched_delivery_run_is_never_superseded() {
+    let h = Harness::start(light_delivery_rule(None)).await;
+    let mut dispatched = publish_run(1, "queued", "a");
+    dispatched["event"] = json!("workflow_dispatch");
+    h.state().pr_runs.push(dispatched);
+    selected(&h, 1, ("queued", None));
+    h.state().pr_runs.push(publish_run(2, "queued", "b"));
+    selected(&h, 2, ("queued", None));
+    let r = h.janitor_pass().await;
+    assert_eq!((r.superseded_push, r.cancelled), (0, 0), "{r:?}");
+    assert!(h.state().cancelled.is_empty());
+}
+
+#[tokio::test]
+async fn a_publish_leg_that_starts_before_the_cancel_keeps_the_delivery_run() {
+    let h = Harness::start(light_delivery_rule(None)).await;
+    h.state().pr_runs.push(publish_run(1, "queued", "a"));
+    h.state()
+        .jobs
+        .push(job(10, 1, "changes", "completed", Some("success")));
+    h.state().pr_runs.push(publish_run(2, "queued", "b"));
+    let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    h.state().hold_run_read = Some((reached.clone(), release.clone()));
+    let queen = h.queen.clone();
+    let repos = queen.config().repos.clone();
+    let pass = tokio::spawn(async move { queen.janitor().unwrap().pass(&repos).await });
+    reached.notified().await;
+    h.state()
+        .jobs
+        .push(job(12, 1, PUBLISH_LEG, "in_progress", None));
+    release.notify_one();
+    let r = pass.await.unwrap();
+    assert_eq!((r.raced, r.cancelled), (1, 0), "{r:?}");
+    assert!(h.state().cancelled.is_empty());
+}
+
+#[tokio::test]
+async fn a_cancelled_delivery_run_that_stays_queued_is_force_cancelled() {
+    let h = Harness::start(light_delivery_rule(Some(0))).await;
+    for (id, sha) in [(1, "a"), (2, "b")] {
+        h.state().pr_runs.push(publish_run(id, "queued", sha));
+        selected(&h, id, ("queued", None));
+    }
+    h.state().stuck_on_cancel.push(1);
+    let r = h.janitor_pass().await;
+    assert_eq!((r.cancelled, r.force_cancelled), (1, 0), "{r:?}");
+    // The cancel did not finish the run: the next pass force-cancels it and
+    // does not send the cancel again.
+    let r = h.janitor_pass().await;
+    assert_eq!((r.cancelled, r.force_cancelled), (0, 1), "{r:?}");
+    assert_eq!(h.state().cancelled, [1]);
+    assert_eq!(h.state().force_cancelled, [1]);
+    // The newest run is still there, untouched.
+    let r = h.janitor_pass().await;
+    assert_eq!((r.cancelled, r.force_cancelled), (0, 0), "{r:?}");
+    assert_eq!(h.state().pr_runs.len(), 1);
+}
+
+#[tokio::test]
+async fn a_stuck_cancelled_delivery_run_is_not_forced_without_the_setting_or_once_a_job_runs() {
+    // No setting: the cancel is not repeated and nothing is forced.
+    let h = Harness::start(light_delivery_rule(None)).await;
+    for (id, sha) in [(1, "a"), (2, "b")] {
+        h.state().pr_runs.push(publish_run(id, "queued", sha));
+        selected(&h, id, ("queued", None));
+    }
+    h.state().stuck_on_cancel.push(1);
+    h.janitor_pass().await;
+    let r = h.janitor_pass().await;
+    assert_eq!((r.cancelled, r.force_cancelled), (0, 0), "{r:?}");
+    assert_eq!(h.state().cancelled, [1]);
+    assert!(h.state().force_cancelled.is_empty());
+
+    // With the setting, a job that started after the cancel (the run's own
+    // end-of-run catch-up) is left to finish.
+    let h = Harness::start(light_delivery_rule(Some(0))).await;
+    for (id, sha) in [(1, "a"), (2, "b")] {
+        h.state().pr_runs.push(publish_run(id, "queued", sha));
+        selected(&h, id, ("queued", None));
+    }
+    h.state().stuck_on_cancel.push(1);
+    h.janitor_pass().await;
+    h.state().jobs.push(job(
+        19,
+        1,
+        "Re-dispatch superseded publications",
+        "in_progress",
+        None,
+    ));
+    let r = h.janitor_pass().await;
+    assert_eq!((r.cancelled, r.force_cancelled), (0, 0), "{r:?}");
+    assert!(h.state().force_cancelled.is_empty());
+}
+
 #[tokio::test]
 async fn a_red_superseded_main_run_finishes_its_verdict_jobs_before_it_is_cancelled() {
     // 2026-11-20: 97 of the last 100 main platform-ci runs were cancelled

@@ -117,6 +117,22 @@ pub struct JanitorSettings {
     /// registry closure tag, Maestro included since #26522).
     #[serde(default)]
     pub(crate) superseded_unstarted_workflows: Vec<String>,
+    /// Per `superseded_unstarted_workflows` entry (the same path or name),
+    /// the jobs that do not count as the run having started, by name (a
+    /// parenthesized matrix or display suffix also matches). List only jobs
+    /// that decide what to publish and publish nothing themselves, such as
+    /// publish.yml's `changes` selection. Those get a light runner within
+    /// seconds of every push, so without this list every run counts as
+    /// started and none is superseded while its publish jobs wait for a
+    /// runner. Any job not listed still protects its run once it starts. A
+    /// workflow with no entry keeps the rule above: any started job.
+    #[serde(default)]
+    pub(crate) superseded_unstarted_light_jobs: BTreeMap<String, Vec<String>>,
+    /// Minutes after which a delivery run the janitor cancelled, and that
+    /// GitHub still lists as unfinished with none of its counted jobs
+    /// started, is force-cancelled. Unset: never.
+    #[serde(default)]
+    pub(crate) superseded_unstarted_force_cancel_after_mins: Option<u64>,
     /// Jobs of those workflows, by name (a parenthesized matrix or display
     /// suffix also matches: `full-rust-test-shard` covers
     /// `full-rust-test-shard (platform-api)`), that attest closure verdicts
