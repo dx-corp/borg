@@ -10,7 +10,13 @@
 //! 1. **Canary.** One fresh, schedulable drone per canary OS (default one Linux
 //!    and one macOS host, chosen by name and then kept) is told the target. The
 //!    stage passes when every canary reports the target and has completed
-//!    `canary_jobs` successful jobs on it, with all checks agreeing.
+//!    `canary_jobs` successful jobs on it, with all checks agreeing. A canary
+//!    is an owned host that takes leases, never a burst drone: a burst VM is
+//!    deleted when it goes idle, and it gets work only when owned hosts are
+//!    full. A canary that can prove nothing is replaced by another host of its
+//!    OS: one that left the fleet, went silent before it ran the target, or
+//!    finished no job for `canary_idle_timeout_secs` while holding none. With
+//!    no host left to try, the rollout halts after that same bound.
 //! 2. **Waves.** Then `waves_pct` percent of the eligible fleet at a time
 //!    (default 25, 50, 100). A wave passes after `soak_secs` and `wave_jobs`
 //!    jobs on the new version, with all checks agreeing. After the last wave the
@@ -57,7 +63,9 @@
 //! resets it or the target changes. A newer target that only follows the queen's
 //! build waits for the rollout in flight, unless that rollout's stage has not
 //! moved for `soak_secs + supersede_stalled_after_secs` (see
-//! [`settled_target`]). The module is pure: the caller supplies the clock, the
+//! [`settled_target`]); the canary stage is timed from the start of the
+//! rollout, so replacing a canary does not put the newer build off. The module
+//! is pure: the caller supplies the clock, the
 //! fleet view and the job outcomes, and persists the returned state.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +92,11 @@ pub struct RolloutSettings {
     pub canary_oses: Vec<String>,
     /// Successful jobs each canary must complete on the target.
     pub canary_jobs: u32,
+    /// How long a canary on the target may go without finishing a job, while
+    /// it holds none, before another host of its OS takes its place. A canary
+    /// that left the fleet or went silent and has no replacement halts the
+    /// rollout after the same time.
+    pub canary_idle_timeout_secs: u64,
     /// Cumulative share of eligible drones per wave; ascending, ends at 100.
     pub waves_pct: Vec<u32>,
     /// Jobs the new-version drones must complete in a wave.
@@ -125,6 +138,7 @@ impl Default for RolloutSettings {
             follow_queen: false,
             canary_oses: vec!["linux".into(), "macos".into()],
             canary_jobs: 5,
+            canary_idle_timeout_secs: 1800,
             waves_pct: vec![25, 50, 100],
             wave_jobs: 10,
             soak_secs: 1800,
@@ -165,6 +179,9 @@ impl RolloutSettings {
                 "rollout update_timeout_secs, drain_timeout_secs and wave_jobs must be positive"
                     .into(),
             );
+        }
+        if self.canary_idle_timeout_secs == 0 {
+            return Err("rollout canary_idle_timeout_secs must be positive".into());
         }
         Ok(())
     }
@@ -261,9 +278,17 @@ fn secs(v: u64) -> i64 {
 }
 
 /// Whether the rollout's current stage has gone without moving for longer
-/// than its soak plus `supersede_stalled_after_secs`.
+/// than its soak plus `supersede_stalled_after_secs`. The canary stage is the
+/// first, so it is timed from the start of the rollout: replacing a canary
+/// restarts the stage clock, and a stage that only swaps canaries has not
+/// moved.
 fn stalled(st: &RolloutState, now: i64, s: &RolloutSettings) -> bool {
-    now.saturating_sub(st.stage_started_at)
+    let since = if st.phase == Phase::Canary {
+        st.started_at
+    } else {
+        st.stage_started_at
+    };
+    now.saturating_sub(since)
         > secs(s.soak_secs).saturating_add(secs(s.supersede_stalled_after_secs))
 }
 
@@ -330,6 +355,11 @@ pub struct DroneView {
     /// reclaim-only drone (dev-desktop) or one that stopped accepting is
     /// never picked; it still updates with the waves.
     pub(crate) runs_jobs: bool,
+    /// A short-lived, paid cloud drone
+    /// ([`crate::config::DroneExpirySettings::is_burst`]). Never a canary: it
+    /// is deleted when idle and gets work only when owned hosts are full. It
+    /// still updates with the waves.
+    pub(crate) burst: bool,
     /// Placement admits work on it now: it runs jobs and is not in a
     /// suspect cool-down or otherwise refused by the allocator. Capacity of a
     /// drone out of service is already lost before the rollout tells it.
@@ -606,6 +636,92 @@ fn compare(s: &RolloutSettings, label: &str, new: &Observed, control: &Observed)
     checks
 }
 
+/// Whether `d` can be chosen as the canary for `os` now: a fresh, schedulable
+/// owned host that takes leases.
+fn canary_candidate(d: &DroneView, os: &str) -> bool {
+    d.fresh && !d.held && d.runs_jobs && !d.burst && d.os == os
+}
+
+/// The order canaries are chosen in: shared drones first, then by name.
+fn canary_rank(d: &DroneView) -> (bool, &str) {
+    (!d.shared, d.name.as_str())
+}
+
+/// Why a chosen canary can prove nothing about the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanaryFault {
+    /// An operator took it out; not a verdict on the version.
+    Maintenance,
+    /// No longer in the fleet (a removed or expired drone).
+    Gone,
+    /// A burst drone, chosen by a queen that still picked them.
+    Burst,
+    /// Stopped heartbeating before it reported the target.
+    Silent,
+    /// Runs the target, holds no work and finished no job for
+    /// `canary_idle_timeout_secs`.
+    Idle,
+}
+
+impl CanaryFault {
+    fn describe(self, target: &str, s: &RolloutSettings) -> String {
+        match self {
+            Self::Maintenance => "is in maintenance".into(),
+            Self::Gone => "left the fleet".into(),
+            Self::Burst => "is a burst drone".into(),
+            Self::Silent => format!("went silent before it ran {target}"),
+            Self::Idle => format!("finished no job in {}s", s.canary_idle_timeout_secs),
+        }
+    }
+}
+
+/// The fault of canary `name`, if it has one. `d` is its view, `None` when it
+/// is no longer in the fleet.
+fn canary_fault(
+    now: i64,
+    s: &RolloutSettings,
+    st: &RolloutState,
+    target: &str,
+    name: &str,
+    d: Option<&DroneView>,
+    outcomes: &[Outcome],
+) -> Option<CanaryFault> {
+    let Some(d) = d else {
+        return Some(CanaryFault::Gone);
+    };
+    if d.maintenance {
+        return Some(CanaryFault::Maintenance);
+    }
+    if d.burst {
+        return Some(CanaryFault::Burst);
+    }
+    if !d
+        .version
+        .as_deref()
+        .is_some_and(|v| same_release(v, target))
+    {
+        // Fresh and not yet on the target: draining or updating, which the
+        // member checks time. A queen that could not have heard it knows
+        // nothing from its silence.
+        return (!d.fresh && !d.queen_blind).then_some(CanaryFault::Silent);
+    }
+    // On the target and silent is the heartbeat check's to judge.
+    if !d.fresh || d.has_active_leases {
+        return None;
+    }
+    // The last sign of work: when the stage began, when it got the target,
+    // or the newest job it finished on it.
+    let on_target_since = d.version_since.unwrap_or(i64::MAX);
+    let last = outcomes
+        .iter()
+        .filter(|o| o.drone == name && o.finished_at >= on_target_since)
+        .map(|o| o.finished_at)
+        .chain([st.stage_started_at, d.version_since.unwrap_or(0)])
+        .max()
+        .unwrap_or(st.stage_started_at);
+    (now.saturating_sub(last) > secs(s.canary_idle_timeout_secs)).then_some(CanaryFault::Idle)
+}
+
 /// Advance the rollout by one pass. `state` is the persisted state (or `None`
 /// before the first pass for this target).
 #[allow(
@@ -669,51 +785,75 @@ pub fn advance(
         return done(st, events, None);
     }
 
-    // A canary an operator took out for maintenance proves nothing either way:
-    // replace it with another fresh, schedulable host of its OS, in place, so
-    // the canaries stay in `canary_oses` order. With none free it is kept and
-    // the stage waits (see the member checks).
+    // A canary that can prove nothing (see [`CanaryFault`]) is replaced with
+    // another candidate of its OS, in place, so the canaries stay in
+    // `canary_oses` order. An idle canary is followed by the next candidate in
+    // choosing order, never an earlier one, so a quiet fleet is tried once
+    // through and the rollout then halts. With no candidate free the canary
+    // is kept: one in maintenance holds the stage (see the member checks), a
+    // burst drone goes on serving, and the others halt after
+    // `canary_idle_timeout_secs`.
+    let mut canary_wait: Option<String> = None;
+    let mut canary_halt: Option<String> = None;
     if st.phase == Phase::Canary {
         for i in 0..st.canaries.len() {
-            let name = st.canaries[i].clone();
-            let Some(old) = drones.iter().find(|d| d.name == name && d.maintenance) else {
+            let Some(os) = s.canary_oses.get(i) else {
                 continue;
             };
+            let name = st.canaries[i].clone();
+            let old = drones.iter().find(|d| d.name == name);
+            let Some(fault) = canary_fault(now, s, &st, target, &name, old, outcomes) else {
+                continue;
+            };
+            let after = old.filter(|_| fault == CanaryFault::Idle).map(canary_rank);
             let replacement = drones
                 .iter()
-                .filter(|d| {
-                    d.fresh
-                        && !d.held
-                        && d.runs_jobs
-                        && d.os == old.os
-                        && !st.canaries.contains(&d.name)
-                })
-                .min_by_key(|d| (!d.shared, d.name.as_str()))
+                .filter(|d| canary_candidate(d, os) && !st.canaries.contains(&d.name))
+                .filter(|d| after.is_none_or(|rank| canary_rank(d) > rank))
+                .min_by_key(|d| canary_rank(d))
                 .map(|d| d.name.clone());
+            let what = fault.describe(target, s);
             if let Some(new) = replacement {
-                events.push(format!(
-                    "canary {name} is in maintenance; canary for {}: {new}",
-                    old.os
-                ));
+                events.push(format!("canary {name} {what}; canary for {os}: {new}"));
                 st.update_started_at.remove(&name);
                 st.canaries[i] = new;
                 st.members = st.canaries.clone();
                 st.stage_started_at = now;
+                continue;
+            }
+            let limit = s.canary_idle_timeout_secs;
+            match fault {
+                CanaryFault::Maintenance | CanaryFault::Burst => {}
+                CanaryFault::Idle => {
+                    canary_halt.get_or_insert(format!(
+                        "canary {name} {what} on {target} and no other {os} host is left to try"
+                    ));
+                }
+                CanaryFault::Gone | CanaryFault::Silent => {
+                    if now.saturating_sub(st.stage_started_at) > secs(limit) {
+                        canary_halt.get_or_insert(format!(
+                            "canary {name} {what} and no other {os} host could replace it within {limit}s"
+                        ));
+                    } else {
+                        canary_wait.get_or_insert(format!(
+                            "canary {name} {what} and no other {os} host is free to replace it"
+                        ));
+                    }
+                }
             }
         }
     }
 
-    // Canary selection: one fresh, schedulable host per OS, kept once chosen.
+    // Canary selection: one candidate per OS ([`canary_candidate`]), kept
+    // while it can prove something.
     if st.phase == Phase::Canary && st.canaries.len() < s.canary_oses.len() {
         let chosen: BTreeSet<String> = st.canaries.iter().cloned().collect();
         let mut picked = st.canaries.clone();
         for os in s.canary_oses.iter().skip(st.canaries.len()) {
             let pick = drones
                 .iter()
-                .filter(|d| {
-                    d.fresh && !d.held && d.runs_jobs && d.os == *os && !chosen.contains(&d.name)
-                })
-                .min_by_key(|d| (!d.shared, d.name.as_str()))
+                .filter(|d| canary_candidate(d, os) && !chosen.contains(&d.name))
+                .min_by_key(|d| canary_rank(d))
                 .map(|d| d.name.clone());
             match pick {
                 Some(name) => {
@@ -772,8 +912,8 @@ pub fn advance(
     });
 
     let mut checks = Vec::new();
-    let mut halt: Option<String> = None;
-    let mut wait: Option<String> = None;
+    let mut halt: Option<String> = canary_halt;
+    let mut wait: Option<String> = canary_wait;
     // Rebuilt every pass, so a member that drained, updated or went silent
     // drops out of both.
     let mut draining = Vec::new();
@@ -1068,6 +1208,7 @@ mod tests {
         DroneView {
             shared: true,
             runs_jobs: true,
+            burst: false,
             name: name.into(),
             os: os.into(),
             fresh: true,
@@ -1416,8 +1557,10 @@ mod tests {
         let a = step(100, None, &f, &[]);
         set_version(&mut f, &["l1", "m1"], NEW, 105);
         set_maintenance(&mut f, "l1");
-        // Long past the update timeout: still waiting, never halted.
-        let b = step(100 + 10_000, Some(a.state), &f, &[]);
+        // Long past the update timeout: still waiting, never halted. The
+        // other canary has work, so it is not replaced as idle.
+        let jobs = [job("m1", 10_000, OutcomeKind::Ok)];
+        let b = step(100 + 10_000, Some(a.state), &f, &jobs);
         assert_eq!(b.state.phase, Phase::Canary, "{:?}", b.state.halted_reason);
         assert_eq!(b.state.canaries, ["l1", "m1"]);
         assert!(
@@ -1425,6 +1568,217 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("l1 is in maintenance")
+        );
+    }
+
+    /// A Linux-only fleet and the settings for it.
+    fn linux_only() -> (RolloutSettings, Vec<DroneView>) {
+        let s = RolloutSettings {
+            canary_oses: vec!["linux".into()],
+            ..settings()
+        };
+        let f = fleet().into_iter().filter(|d| d.os == "linux").collect();
+        (s, f)
+    }
+
+    fn burst(name: &str) -> DroneView {
+        DroneView {
+            burst: true,
+            ..drone(name, "linux", OLD, 0)
+        }
+    }
+
+    #[test]
+    fn a_burst_drone_is_never_chosen_as_a_canary() {
+        let (s, mut f) = linux_only();
+        // It sorts before every owned host and is the only one taking leases
+        // (the owned hosts were just told to roll back).
+        f.insert(0, burst("a-burst"));
+        for d in f.iter_mut().filter(|d| !d.burst) {
+            d.runs_jobs = false;
+        }
+        let a = advance(100, &s, OLD, NEW, None, &f, &[], &[]);
+        assert!(a.state.canaries.is_empty(), "{:?}", a.state.canaries);
+        assert!(a.waiting.as_deref().unwrap().contains("fresh linux host"));
+        // Once an owned host takes leases again it is the canary.
+        for d in f.iter_mut().filter(|d| d.name == "l2") {
+            d.runs_jobs = true;
+        }
+        let b = advance(160, &s, OLD, NEW, Some(a.state), &f, &[], &[]);
+        assert_eq!(b.state.canaries, ["l2"]);
+        assert_eq!(desired_for(&b.state, "a-burst"), OLD);
+    }
+
+    #[test]
+    fn a_burst_canary_an_older_queen_chose_is_replaced_by_an_owned_host() {
+        let (s, mut f) = linux_only();
+        f.push(burst("gcp-burst-1"));
+        let st = RolloutState {
+            canaries: vec!["gcp-burst-1".into()],
+            members: vec!["gcp-burst-1".into()],
+            ..advance(100, &s, OLD, NEW, None, &f, &[], &[]).state
+        };
+        let a = advance(110, &s, OLD, NEW, Some(st), &f, &[], &[]);
+        assert_eq!(a.state.canaries, ["l1"]);
+        assert_eq!(a.state.members, ["l1"]);
+        assert!(
+            a.events
+                .iter()
+                .any(|e| e.contains("gcp-burst-1 is a burst drone")),
+            "{:?}",
+            a.events
+        );
+    }
+
+    #[test]
+    fn a_canary_that_left_the_fleet_is_replaced_at_once() {
+        let (s, f) = linux_only();
+        let a = advance(100, &s, OLD, NEW, None, &f, &[], &[]);
+        assert_eq!(a.state.canaries, ["l1"]);
+        // The drone was removed: the queen has no row for it any more.
+        let rest: Vec<DroneView> = f.iter().filter(|d| d.name != "l1").cloned().collect();
+        let b = advance(160, &s, OLD, NEW, Some(a.state), &rest, &[], &[]);
+        assert_eq!(b.state.phase, Phase::Canary);
+        assert_eq!(b.state.canaries, ["l2"]);
+        assert_eq!(b.state.members, ["l2"]);
+        assert!(
+            b.events.iter().any(|e| e.contains("l1 left the fleet")),
+            "{:?}",
+            b.events
+        );
+    }
+
+    #[test]
+    fn a_canary_that_went_silent_before_updating_is_replaced_unless_the_queen_is_blind() {
+        let (s, mut f) = linux_only();
+        let a = advance(100, &s, OLD, NEW, None, &f, &[], &[]);
+        f[0].fresh = false;
+        // A queen that just restarted learns nothing from the silence.
+        let mut blind = f.clone();
+        blind[0].queen_blind = true;
+        let b = advance(160, &s, OLD, NEW, Some(a.state.clone()), &blind, &[], &[]);
+        assert_eq!(b.state.canaries, ["l1"]);
+        let c = advance(160, &s, OLD, NEW, Some(a.state), &f, &[], &[]);
+        assert_eq!(c.state.canaries, ["l2"]);
+        assert!(
+            c.events.iter().any(|e| e.contains("l1 went silent")),
+            "{:?}",
+            c.events
+        );
+    }
+
+    #[test]
+    fn a_canary_that_is_gone_with_no_replacement_waits_then_halts() {
+        let (s, f) = linux_only();
+        let a = advance(100, &s, OLD, NEW, None, &f[..1], &[], &[]);
+        assert_eq!(a.state.canaries, ["l1"]);
+        let limit = 100 + secs(s.canary_idle_timeout_secs);
+        let b = advance(limit, &s, OLD, NEW, Some(a.state), &[], &[], &[]);
+        assert_eq!(b.state.phase, Phase::Canary, "{:?}", b.state.halted_reason);
+        let why = b.waiting.clone().unwrap();
+        assert!(why.contains("l1 left the fleet"), "{why}");
+        // The gate says so instead of reporting every told drone healthy.
+        assert_eq!(b.checks[0].detail, why);
+        let c = advance(limit + 1, &s, OLD, NEW, Some(b.state), &[], &[], &[]);
+        assert_eq!(c.state.phase, Phase::Halted);
+        let reason = c.state.halted_reason.unwrap();
+        assert!(reason.contains("l1 left the fleet"), "{reason}");
+    }
+
+    #[test]
+    fn a_canary_that_gets_no_jobs_is_replaced_by_the_next_host_and_then_the_rollout_halts() {
+        let (s, mut f) = linux_only();
+        let idle = secs(s.canary_idle_timeout_secs);
+        let a = advance(100, &s, OLD, NEW, None, &f, &[], &[]);
+        assert_eq!(a.state.canaries, ["l1"]);
+        set_version(&mut f, &["l1"], NEW, 150);
+        // Within the bound it waits for jobs.
+        let b = advance(150 + idle, &s, OLD, NEW, Some(a.state), &f, &[], &[]);
+        assert_eq!(b.state.canaries, ["l1"]);
+        assert!(b.waiting.as_deref().unwrap().contains("observing canaries"));
+        // Past it the next host takes over and the stage clock restarts.
+        let t1 = 151 + idle;
+        let c = advance(t1, &s, OLD, NEW, Some(b.state), &f, &[], &[]);
+        assert_eq!(c.state.phase, Phase::Canary, "{:?}", c.state.halted_reason);
+        assert_eq!(c.state.canaries, ["l2"]);
+        assert_eq!(c.state.members, ["l2"]);
+        assert_eq!(c.state.stage_started_at, t1);
+        assert!(
+            c.events.iter().any(|e| e.contains("l1 finished no job")),
+            "{:?}",
+            c.events
+        );
+        // l1 was told the previous version again and runs it.
+        assert_eq!(desired_for(&c.state, "l1"), OLD);
+        set_version(&mut f, &["l1"], OLD, t1 + 10);
+        // Each later canary gets the same bound from when it got the target;
+        // an earlier host is never tried again.
+        set_version(&mut f, &["l2"], NEW, t1 + 20);
+        let t2 = t1 + 21 + idle;
+        let d = advance(t2, &s, OLD, NEW, Some(c.state), &f, &[], &[]);
+        assert_eq!(d.state.canaries, ["l3"]);
+        set_version(&mut f, &["l2"], OLD, t2 + 10);
+        set_version(&mut f, &["l3"], NEW, t2 + 20);
+        let e = advance(t2 + 20 + idle, &s, OLD, NEW, Some(d.state), &f, &[], &[]);
+        assert_eq!(e.state.phase, Phase::Canary, "{:?}", e.state.halted_reason);
+        let h = advance(t2 + 21 + idle, &s, OLD, NEW, Some(e.state), &f, &[], &[]);
+        assert_eq!(h.state.phase, Phase::Halted);
+        let reason = h.state.halted_reason.unwrap();
+        assert!(
+            reason.contains("l3 finished no job") && reason.contains("no other linux host"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_canary_with_work_is_not_idle() {
+        let (s, mut f) = linux_only();
+        let idle = secs(s.canary_idle_timeout_secs);
+        let a = advance(100, &s, OLD, NEW, None, &f, &[], &[]);
+        set_version(&mut f, &["l1"], NEW, 150);
+        // A job that runs longer than the bound: the canary holds a lease.
+        set_busy(&mut f, "l1", true);
+        let b = advance(151 + idle, &s, OLD, NEW, Some(a.state), &f, &[], &[]);
+        assert_eq!(b.state.canaries, ["l1"]);
+        // It finished: the bound runs from the newest finished job.
+        set_busy(&mut f, "l1", false);
+        let done = 200 + idle;
+        let jobs = [job("l1", done, OutcomeKind::Ok)];
+        let c = advance(done + idle, &s, OLD, NEW, Some(b.state), &f, &jobs, &[]);
+        assert_eq!(c.state.canaries, ["l1"]);
+        let d = advance(done + idle + 1, &s, OLD, NEW, Some(c.state), &f, &jobs, &[]);
+        assert_eq!(d.state.canaries, ["l2"]);
+    }
+
+    #[test]
+    fn a_newer_build_supersedes_a_canary_stage_that_only_swaps_canaries() {
+        let (s, mut f) = linux_only();
+        let s = RolloutSettings {
+            // Shorter than the supersede delay, so a swap lands before it.
+            canary_idle_timeout_secs: 300,
+            ..s
+        };
+        let a = advance(100, &s, OLD, NEW, None, &f, &[], &[]);
+        set_version(&mut f, &["l1"], NEW, 150);
+        let b = advance(451, &s, OLD, NEW, Some(a.state), &f, &[], &[]);
+        assert_eq!(b.state.canaries, ["l2"]);
+        assert_eq!((b.state.started_at, b.state.stage_started_at), (100, 451));
+        // Soak 100 plus the supersede delay, from the start of the rollout.
+        let limit = 100 + 100 + secs(s.supersede_stalled_after_secs);
+        assert_eq!(
+            settled_target("3.0.0".into(), Some(&b.state), limit, &s),
+            NEW
+        );
+        assert_eq!(
+            settled_target("3.0.0".into(), Some(&b.state), limit + 1, &s),
+            "3.0.0"
+        );
+        let c = advance(limit + 1, &s, OLD, "3.0.0", Some(b.state), &f, &[], &[]);
+        assert_eq!(c.state.phase, Phase::Canary);
+        assert!(
+            c.events[0].contains("2.0.0 superseded by 3.0.0 in its canary stage"),
+            "{:?}",
+            c.events
         );
     }
 
