@@ -67,6 +67,7 @@ impl Queen {
                 version_since: d.version_since,
                 shared: d.trust == crate::classes::Trust::Shared,
                 runs_jobs: d.accepting,
+                burst: self.cfg.drone_expiry.is_burst(&d.name),
                 // What placement admits: a suspect cool-down or a contract
                 // block clears `accepting` in the allocator's view.
                 in_service: d.accepting

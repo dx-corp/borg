@@ -781,8 +781,15 @@ A queen self-update during a canary or wave keeps the persisted rollout target
 until it completes or halts, including every wave's observation period. The next
 pass then adopts the current queen build. A rollout whose stage has not moved
 for `soak_secs` plus `supersede_stalled_after_secs` (default 900) is stalled, and the current
-queen build supersedes it with a fresh canary. An explicit `rollout_target_version`
-still overrides the active rollout immediately.
+queen build supersedes it with a fresh canary. The canary stage is timed from the
+start of the rollout, so replacing a canary does not put the newer build off. An
+explicit `rollout_target_version` still overrides the active rollout immediately.
+
+A canary is an owned host that takes leases, never a burst drone (a name matching
+`drone_expiry.burst_prefixes`). A canary that left the fleet, went silent before it
+ran the target, or runs the target, holds no job and finished none for
+`canary_idle_timeout_secs` (default 1800) is replaced by another host of its OS.
+With no host left to try, the rollout halts after that same time.
 The previous version (what a halt rolls back to) is fixed when each rollout
 starts: the last rollout's target if it completed, its previous otherwise, or
 with no history the version most fresh drones run. No drone is told a
