@@ -118,6 +118,10 @@ pub struct Invocation {
     /// `--fix`, `--target-dir`, `--timings` and the like: the caller wants
     /// files written in its own checkout or a directory it named.
     pub writes_here: bool,
+    /// `--locked` or `--frozen`: cargo will not write `Cargo.lock`.
+    pub locked: bool,
+    /// `--offline` or `--frozen`.
+    pub offline: bool,
 }
 
 /// Read a cargo command line (without the program name).
@@ -131,6 +135,8 @@ pub fn parse(args: &[String]) -> Invocation {
         machine_output: false,
         jobs_flag: false,
         writes_here: false,
+        locked: false,
+        offline: false,
     };
     let mut i = 0;
     // Global options and the toolchain override come before the subcommand.
@@ -138,6 +144,14 @@ pub fn parse(args: &[String]) -> Invocation {
         let arg = args[i].as_str();
         if matches!(arg, "--help" | "-h" | "--version" | "-V" | "--list") {
             inv.prints_only = true;
+        } else if arg == "--locked" {
+            // Cargo takes these before the subcommand as well as after it.
+            inv.locked = true;
+        } else if arg == "--offline" {
+            inv.offline = true;
+        } else if arg == "--frozen" {
+            inv.locked = true;
+            inv.offline = true;
         } else if GLOBAL_VALUE_FLAGS.contains(&arg) {
             i += 1;
         } else if !(arg.starts_with('+') || arg.starts_with('-')) {
@@ -169,6 +183,12 @@ pub fn parse(args: &[String]) -> Invocation {
             "--workspace" | "--all" => inv.workspace = true,
             "--help" | "-h" | "--version" | "-V" => inv.prints_only = true,
             "-j" | "--jobs" => inv.jobs_flag = true,
+            "--locked" => inv.locked = true,
+            "--offline" => inv.offline = true,
+            "--frozen" => {
+                inv.locked = true;
+                inv.offline = true;
+            }
             "--fix" | "--target-dir" | "--timings" | "--artifact-dir" | "--out-dir" | "--open" => {
                 inv.writes_here = true;
             }
@@ -358,18 +378,83 @@ pub fn is_virtual_workspace(manifest: &Path) -> bool {
     })
 }
 
+/// `cargo run` options that take a value in the next word.
+const RUN_VALUE_FLAGS: [&str; 16] = [
+    "-p",
+    "--package",
+    "--bin",
+    "--example",
+    "-F",
+    "--features",
+    "-j",
+    "--jobs",
+    "--profile",
+    "--target",
+    "--target-dir",
+    "--manifest-path",
+    "--lockfile-path",
+    "--message-format",
+    "--color",
+    "--config",
+];
+/// `cargo run` options that stand alone.
+const RUN_SWITCHES: [&str; 16] = [
+    "-r",
+    "--release",
+    "--all-features",
+    "--no-default-features",
+    "--locked",
+    "--frozen",
+    "--offline",
+    "--ignore-rust-version",
+    "--keep-going",
+    "--unit-graph",
+    "--timings",
+    "-q",
+    "--quiet",
+    "-v",
+    "-vv",
+    "--verbose",
+];
+
 /// The `cargo build` that compiles what `cargo run <args>` would run: the
-/// same options, without the program's own arguments after `--`.
-pub fn build_args_for_run(args: &[String], sub_index: usize) -> Vec<String> {
-    let mut out: Vec<String> = args
-        .iter()
-        .take_while(|a| a.as_str() != "--")
-        .cloned()
-        .collect();
-    if let Some(sub) = out.get_mut(sub_index) {
-        "build".clone_into(sub);
+/// same cargo options, without the program's arguments. Cargo takes those
+/// after `--` and also as bare words (`cargo run -p borg status`), so the
+/// options are read by `cargo run`'s own grammar up to the first word that
+/// is not one. `None` when an option is not one this knows: guessing where
+/// the program's arguments start would build the wrong thing or fail a
+/// command cargo accepts, so the caller runs the invocation whole instead.
+pub fn build_args_for_run(args: &[String], sub_index: usize) -> Option<Vec<String>> {
+    let mut out: Vec<String> = args.iter().take(sub_index).cloned().collect();
+    out.push("build".to_owned());
+    let mut rest = args.iter().skip(sub_index + 1);
+    while let Some(arg) = rest.next() {
+        let word = arg.as_str();
+        if word == "--" || !word.starts_with('-') {
+            // The program's arguments start here.
+            break;
+        }
+        if RUN_VALUE_FLAGS.contains(&word) || word == "-Z" {
+            out.push(arg.clone());
+            out.push(rest.next()?.clone());
+        } else if RUN_SWITCHES.contains(&word)
+            || word.strip_prefix('-').is_some_and(|flags| {
+                flags.len() > 1 && flags.bytes().all(|flag| matches!(flag, b'r' | b'q' | b'v'))
+            })
+            || RUN_VALUE_FLAGS
+                .iter()
+                .any(|flag| flag.starts_with("--") && word.starts_with(&format!("{flag}=")))
+            || word.starts_with("--timings=")
+            || ["-p", "-F", "-j", "-Z"]
+                .iter()
+                .any(|short| word.len() > 2 && word.starts_with(short))
+        {
+            out.push(arg.clone());
+        } else {
+            return None;
+        }
     }
-    out
+    Some(out)
 }
 
 /// The work unit's command for `cargo <args>` run from `prefix` (the
@@ -573,6 +658,32 @@ fn exec_real(real: &Path, args: &[String], env: &[(String, String)]) -> i32 {
     }
 }
 
+/// Whether `Cargo.lock` already matches the manifests, asked of cargo itself
+/// (`cargo metadata --locked`, which resolves and writes nothing). A compile
+/// that would rewrite the lockfile has a result in the caller's checkout, so
+/// it is not sent to another one: the fleet would pass on a lockfile the
+/// caller never gets, and the caller's next `--locked` build would fail.
+fn lockfile_is_current(real: &Path, dir: &Path, inv: &Invocation) -> bool {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the real cargo with fixed read-only arguments, on the caller's own checkout"
+    )]
+    let mut command = StdCommand::new(real);
+    command
+        .args(["metadata", "--locked", "--format-version", "1"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if inv.offline {
+        command.arg("--offline");
+    }
+    if let Some(manifest) = &inv.manifest_path {
+        command.arg("--manifest-path").arg(manifest);
+    }
+    command.status().is_ok_and(|status| status.success())
+}
+
 /// Everything one gated build needs to run here.
 struct LocalBuild<'a> {
     real: &'a Path,
@@ -582,49 +693,104 @@ struct LocalBuild<'a> {
     jobs_flag: bool,
 }
 
-/// Resolves when this process is asked to stop (SIGTERM or SIGHUP). SIGINT
-/// from a terminal reaches cargo directly: it is in our process group.
-async fn asked_to_stop() {
+/// A signal that asks this process to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopSignal {
+    Interrupt,
+    Terminate,
+}
+
+/// Resolves when this process is asked to stop: SIGINT (a terminal's Ctrl-C
+/// reaches only this process, because cargo runs in a group of its own),
+/// SIGTERM or SIGHUP.
+async fn asked_to_stop() -> StopSignal {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut term), Ok(mut hup)) = (
+        let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::interrupt()),
             signal(SignalKind::terminate()),
             signal(SignalKind::hangup()),
         ) else {
             return std::future::pending().await;
         };
         tokio::select! {
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
+            _ = int.recv() => StopSignal::Interrupt,
+            _ = term.recv() => StopSignal::Terminate,
+            _ = hup.recv() => StopSignal::Terminate,
         }
     }
     #[cfg(not(unix))]
-    std::future::pending::<()>().await
+    std::future::pending().await
 }
 
-/// Ask cargo to stop, then make sure it has.
-async fn stop(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        let pid = pid.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
-            use crate::drone::exec::Exec;
-            crate::drone::exec::SystemExec.run("kill", &["-TERM", &pid])
+/// How long a build's process group gets to exit after it is asked to.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Send `signal` (`-INT`, `-TERM`, `-KILL`, or `-0` to only ask whether any
+/// member is left) to every process of group `pgid`. True when the group
+/// still had a member to signal.
+async fn signal_group(signal: &'static str, pgid: u32) -> bool {
+    let target = format!("-{pgid}");
+    tokio::task::spawn_blocking(move || {
+        use crate::drone::exec::Exec;
+        crate::drone::exec::SystemExec
+            .run("kill", &[signal, "--", &target])
+            .is_ok_and(|out| out.success)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Stop the whole build: cargo and every compiler and linker it started,
+/// which share its process group. Returns once no member is left, so the
+/// token is not released while one of them still holds memory.
+async fn stop_group(
+    child: &mut tokio::process::Child,
+    pgid: Option<u32>,
+    signal: StopSignal,
+    grace: Duration,
+) {
+    let Some(pgid) = pgid else {
+        // Cargo already exited and was reaped; there is no group to name.
+        return;
+    };
+    signal_group(
+        match signal {
+            StopSignal::Interrupt => "-INT",
+            StopSignal::Terminate => "-TERM",
+        },
+        pgid,
+    )
+    .await;
+    let gone = async {
+        let _ = child.wait().await;
+        while signal_group("-0", pgid).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(grace, gone).await.is_err() {
+        signal_group("-KILL", pgid).await;
+        let _ = child.wait().await;
+        // A killed process is gone as soon as the kernel delivers the
+        // signal; give it a moment, bounded, and then release regardless.
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while signal_group("-0", pgid).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         })
         .await;
-    }
-    if tokio::time::timeout(Duration::from_secs(10), child.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
     }
 }
 
 /// Take a local token, then run the real cargo here with its job share.
 /// The token is this process's open connection to the drone, so it is
-/// released when cargo ends, and also if this process is killed.
+/// released when the build ends, and also if this process is killed.
+///
+/// Cargo runs in a process group of its own, so that a time limit or a
+/// signal stops the compilers and linkers with it and the token is released
+/// only when they are gone. The cost: a build cannot read the terminal (its
+/// standard input is still the caller's when that is a pipe or a file).
 async fn run_local(build: LocalBuild<'_>) -> i32 {
     let socket = admission::default_socket();
     let label = format!("cargo {}", build.args.join(" "));
@@ -660,6 +826,8 @@ async fn run_local(build: LocalBuild<'_>) -> i32 {
     )]
     let mut command = tokio::process::Command::new(build.real);
     command.args(build.args).env(HELD_ENV, "1");
+    #[cfg(unix)]
+    command.process_group(0);
     for (key, value) in profile_env(env_var) {
         command.env(key, value);
     }
@@ -676,6 +844,8 @@ async fn run_local(build: LocalBuild<'_>) -> i32 {
             return 127;
         }
     };
+    // The group id is cargo's pid; read it before cargo can be reaped.
+    let pgid = child.id();
     let limit = seconds("BORG_CARGO_TIMEOUT", 45 * 60);
     let deadline = async {
         match limit {
@@ -694,12 +864,15 @@ async fn run_local(build: LocalBuild<'_>) -> i32 {
         },
         () = deadline => {
             eprintln!("borg cargo: stopped after {limit}s (BORG_CARGO_TIMEOUT; 0 disables)");
-            stop(&mut child).await;
+            stop_group(&mut child, pgid, StopSignal::Terminate, STOP_GRACE).await;
             TIMEOUT_EXIT
         }
-        () = asked_to_stop() => {
-            stop(&mut child).await;
-            143
+        signal = asked_to_stop() => {
+            stop_group(&mut child, pgid, signal, STOP_GRACE).await;
+            match signal {
+                StopSignal::Interrupt => 130,
+                StopSignal::Terminate => 143,
+            }
         }
     };
     drop(token);
@@ -723,6 +896,7 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 async fn run_fleet(
     real: &Path,
     args: &[String],
+    inv: &Invocation,
     class: Class,
     scope: Scope,
     dir: &Path,
@@ -735,10 +909,24 @@ async fn run_fleet(
     // A unit for this platform runs on this host's drone. When that drone is
     // not taking fleet work, a unit would only wait out its pickup limit.
     let socket = admission::default_socket();
-    match admission::status(&socket).await {
-        Ok(drone) if drone.fleet_ready() => {}
-        Ok(_) => return Err("this host's drone is not taking fleet work now".to_owned()),
-        Err(error) => return Err(error.to_string()),
+    let placement = match (admission::status(&socket).await, queen.as_deref()) {
+        (Ok(drone), Some(queen)) if drone.fleet_ready() => {
+            crate::unit_status::placeable_here(queen, drone.hostname.as_deref(), class).await
+        }
+        (Ok(_), _) => Err("this host's drone is not taking fleet work now".to_owned()),
+        (Err(error), _) => Err(error.to_string()),
+    };
+    if !inv.locked {
+        let (real, owned, inv) = (real.to_path_buf(), dir.to_path_buf(), inv.clone());
+        let current = tokio::task::spawn_blocking(move || lockfile_is_current(&real, &owned, &inv))
+            .await
+            .map_err(|e| format!("lockfile check task: {e}"))?;
+        if !current {
+            return Err(
+                "Cargo.lock does not match the manifests, so this build writes it; that has to happen in this checkout"
+                    .to_owned(),
+            );
+        }
     }
     let owned = dir.to_path_buf();
     let snap = tokio::task::spawn_blocking(move || snapshot(&owned))
@@ -766,11 +954,17 @@ async fn run_fleet(
         publish: true,
         remote_only: false,
         result_file: None,
+        give_up_unplaceable: true,
         argv: unit_argv(real, &snap.prefix, &profile, args),
     };
     // Cargo writes its progress and diagnostics to standard error, and a
     // unit's log is both streams in order, so that is where it goes.
-    let result = crate::run::fleet_only(&opts, &mut std::io::stderr()).await?;
+    let result = crate::run::fleet_only(&opts, &mut std::io::stderr(), placement.is_err())
+        .await
+        .map_err(|error| match placement {
+            Ok(()) => error,
+            Err(why) => format!("{why}: {error}"),
+        })?;
     if let (Some(provenance), Some(unit)) = (&result.provenance, &result.unit_id) {
         eprintln!(
             "borg cargo: unit {unit} ({provenance}) for tree {} exited {}",
@@ -841,7 +1035,11 @@ pub async fn main(args: Vec<String>) -> i32 {
         Route::Local => run_local(local(&args)).await,
         Route::BuildThenRun => {
             let sub_index = inv.subcommand.as_ref().map_or(0, |(i, _)| *i);
-            let build = build_args_for_run(&args, sub_index);
+            let Some(build) = build_args_for_run(&args, sub_index) else {
+                // An option this does not know: run cargo's own command
+                // unchanged, admitted for as long as it runs.
+                return run_local(local(&args)).await;
+            };
             match run_local(local(&build)).await {
                 // Built: the run compiles nothing more and needs no token. It
                 // gets the profile the build had, or cargo would rebuild, and
@@ -859,7 +1057,7 @@ pub async fn main(args: Vec<String>) -> i32 {
                     return REFUSED_EXIT;
                 }
             };
-            match run_fleet(&real, &args, class, scope, &dir).await {
+            match run_fleet(&real, &args, &inv, class, scope, &dir).await {
                 Ok(code) => code,
                 Err(why) => {
                     eprintln!(

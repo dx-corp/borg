@@ -175,7 +175,7 @@ async fn report(client: &QueenClient, id: &str, result: &UnitResult) {
 }
 
 /// Resolves once `rx` reads true; never if its sender is gone.
-async fn raised(mut rx: watch::Receiver<bool>) {
+pub(super) async fn raised(mut rx: watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {
             return;
@@ -192,6 +192,20 @@ async fn run(ctx: &LeaseContext, grant: &UnitGrant, output: &Arc<Mutex<Output>>)
         why,
         duration_secs: started.elapsed().as_secs(),
     };
+    // Held until this function returns, so the memory is free before the
+    // slot cleanup and the result report that follow it.
+    let reservation = match super::reserve_memory(ctx, &grant.unit_id, "work unit", |why| {
+        output_note(
+            output,
+            &format!("[borg] waiting for memory on this host: {why}"),
+        );
+    })
+    .await
+    {
+        super::Memory::Held(reservation) => reservation,
+        super::Memory::Aborted => return Ended::Abandoned,
+        super::Memory::Cancelled => return failed("cancelled".to_owned()),
+    };
     let slot_dir = slot_dir(&ctx.cfg.work_root, ctx.slot.index());
     // Getting the tree can take minutes (a first mirror clone). Shutdown and
     // cancel are honoured meanwhile; `materialize` only awaits blocking git
@@ -206,7 +220,10 @@ async fn run(ctx: &LeaseContext, grant: &UnitGrant, output: &Arc<Mutex<Output>>)
         () = raised(ctx.preempt.clone()) => return failed("cancelled".to_owned()),
     };
 
-    let env = unit_env(ctx, grant, &slot_dir).await;
+    let jobs = reservation
+        .as_ref()
+        .map(crate::drone::admission::Reservation::jobs);
+    let env = unit_env(ctx, grant, &slot_dir, jobs).await;
     let cargo_home = crate::drone::caches::kinds::Kind::Cargo.dir(&ctx.cfg.cache_root);
     // A registry fault is the drone's, not the command's: repair it and run
     // again, at most twice (evict the entries, then a private CARGO_HOME).
@@ -404,7 +421,12 @@ fn command_line(ctx: &LeaseContext, argv: &[String]) -> Option<(String, Vec<Stri
 }
 
 /// The environment a unit runs with; see the module docs.
-async fn unit_env(ctx: &LeaseContext, grant: &UnitGrant, slot_dir: &Path) -> Vec<(String, String)> {
+async fn unit_env(
+    ctx: &LeaseContext,
+    grant: &UnitGrant,
+    slot_dir: &Path,
+    jobs: Option<u32>,
+) -> Vec<(String, String)> {
     let path = |p: &Path| p.to_string_lossy().into_owned();
     let mut env: Vec<(String, String)> = ctx
         .cfg
@@ -448,13 +470,10 @@ async fn unit_env(ctx: &LeaseContext, grant: &UnitGrant, slot_dir: &Path) -> Vec
     }
     // This unit's share of the host's compiler jobs (see
     // `crate::drone::admission`). An operator's `runner_env` value wins.
-    if let Some(reservation) = &ctx.reservation
+    if let Some(jobs) = jobs
         && !env.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS")
     {
-        env.push((
-            "CARGO_BUILD_JOBS".to_owned(),
-            reservation.jobs().to_string(),
-        ));
+        env.push(("CARGO_BUILD_JOBS".to_owned(), jobs.to_string()));
     }
     env
 }

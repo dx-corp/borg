@@ -960,6 +960,8 @@ pub struct DroneStatus {
     pub trust: Trust,
     /// The drone runs work units; only such drones are given one.
     pub runs_units: bool,
+    /// Classes excluded from work-unit placement by the queen configuration.
+    pub disallowed_unit_classes: Vec<Class>,
     pub hostname: Option<String>,
     pub kind: Option<crate::probe::HostKind>,
     pub vcpu: Option<u32>,
@@ -1362,6 +1364,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
             class_disk_admission: disk.classes,
             trust: d.trust,
             runs_units: d.runs_units,
+            disallowed_unit_classes: cfg.units.disallowed_classes(&d.name),
             hostname: d.capacity.as_ref().map(|c| c.hostname.clone()),
             kind: d.capacity.as_ref().map(|c| c.kind),
             vcpu: d.capacity.as_ref().map(|c| c.vcpu),

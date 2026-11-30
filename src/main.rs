@@ -1323,6 +1323,7 @@ async fn run_command(a: RunArgs) -> u8 {
         wait_secs: a.wait_secs,
         publish: a.publish,
         remote_only: a.remote_only,
+        give_up_unplaceable: false,
         result_file: a.result_file,
         argv: a.argv,
     };

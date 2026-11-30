@@ -604,9 +604,11 @@ borg status --units                          # queued, running, waits, and why n
 | Does not compile (`fmt`, `metadata`, `tree`, `--version`, help), or is started by an admitted build | The real cargo runs at once. |
 | `check`, `clippy` (`BORG_CARGO_FLEET` changes the list) | Submitted as a work unit, like `borg run --publish`, for the tree of the tracked files as they are on disk now, uncommitted edits included. Identical invocations for an identical tree run once; the others join it or reuse its receipt. |
 | `build`, `test`, `nextest`, `doc`, `bench`, `install`, `rustc`, `rustdoc`, `fix`, and a `check` or `clippy` with `--fix`, `--message-format`, `--target-dir` or `--timings`, or with `RUSTFLAGS` and similar exported | Runs here, in the caller's checkout and environment, after the drone grants a local token. |
-| `run` | The build runs here under a token; the program then runs without one, so a long-lived program holds no build capacity. |
+| `run` | The build runs here under a token; the program then runs without one, so a long-lived program holds no build capacity. The program's arguments are told from cargo's options by `cargo run`'s own grammar, with or without `--`. An invocation with an option `borg cargo` does not know is run whole, under a token for as long as it runs. |
 | A fleet invocation with an untracked file that is not ignored in the checkout | Runs here under a local token: the tree would not hold the file, and nothing git was not given is uploaded. `git add` the file to share the check. |
-| A fleet invocation the fleet cannot or did not finish (no queen, this host's drone is not taking fleet work, no drone took it within `BORG_CARGO_PICKUP_SECS`, the unit failed for an infrastructure reason) | Runs here under a local token. |
+| A fleet invocation that would rewrite `Cargo.lock` (no `--locked` or `--frozen`, and `cargo metadata --locked` fails) | Runs here under a local token, so the lockfile it writes is the caller's. |
+| A fleet invocation when no drone can take new work now (this host's drone is not taking fleet work, or the queen's status gives this host no slot for the class) | The fleet is still asked for a running unit to join or a receipt to reuse (`POST /v1/units/reuse`, which creates nothing; `404` when there is neither, and from a queen that predates it). Otherwise it runs here under a local token. |
+| A fleet invocation the fleet cannot or did not finish (no queen, the queen's placement record shows no host that can take it as things stand, no drone took it within `BORG_CARGO_PICKUP_SECS`, the unit failed for an infrastructure reason) | Runs here under a local token. |
 
 A work unit runs in a fresh checkout on the drone with the drone's
 environment and its retained per-slot target, and its two output streams
@@ -649,13 +651,26 @@ heavy = { mem_mib = 28672, min_jobs = 4, max_jobs = 8 }
 ```
 
 The class defaults are `light` 4096 MiB and 2 to 4 jobs, `medium` 12288 MiB
-and 2 to 6, `heavy` 28672 MiB and 4 to 8.
+and 2 to 6, `heavy` 28672 MiB and 4 to 8, each sized down to the host: a class
+the config does not name reserves at most the whole budget (`heavy`), half of
+it (`medium`) or a quarter (`light`), runs at most `jobs_budget` jobs, and
+`min_free_mem_mib` defaults to an eighth of the host, at most 8192. A 16 GiB
+Mac therefore admits a `medium` build with about 8.4 GiB available. A class or
+floor the config names is used as written; if a class's memory plus the floor
+is more than the host has, the drone logs an error at startup naming it,
+because a token of that class would wait forever.
 
 The drone keeps one ledger for everything it lets run. A work unit or lease
-the queen placed reserves its class's memory while it runs; it is recorded,
-never refused, because the queen admitted it. A local token is granted in
-order (`deploy`, `main`, `pr`, oldest first; nothing passes a request ahead
-of it) when all of these hold:
+the queen placed reserves its class's memory while it runs, in the same step
+that checks the budget. A grant that does not fit yet is acknowledged and
+held: the queen sees it as started and counts no failed attempt, the unit's
+log says `[borg] waiting for memory on this host`, and it begins once its
+reservation fits. While one waits, no local token is granted, so freed memory
+goes to it first. The wait counts against the unit's `timeout_secs`. This
+happens when a local token took the room after the last heartbeat, or when
+the queen's class is smaller than this host's reservation (the queen charges
+`heavy` by its own `classes` table). A local token is granted in order (`deploy`, `main`, `pr`, oldest first; nothing
+passes a request ahead of it) when all of these hold:
 
 * its class's memory fits what is left of `mem_budget_mib` (an empty ledger
   always admits, so a class larger than the budget can run alone);
@@ -668,21 +683,43 @@ of it) when all of these hold:
 
 An unmeasured fact blocks nothing. Each holder is told how many compiler jobs
 to run (`CARGO_BUILD_JOBS`): what is left of `jobs_budget`, within its class's
-range. The drone lowers the memory cap it sends the queen to the budget less
-what local tokens hold, so the queen does not place units into that room.
+range. To keep waiting grants rare, the drone sends the queen a memory cap
+of the budget less what local tokens hold, and per-class caps
+(`max_class_leases`) of how many of each class the budget holds, each never
+above the owner's own cap.
 
 A token is the client's open connection to the socket. It is released when
 the client closes it or dies, and taken back after `max_job_secs`. The socket
 has mode 0660: it grants a go-ahead and nothing else. Its path is at most 103
-bytes, the limit of a Unix socket path on macOS. A `borg cargo` that is killed
-outright (`SIGKILL`) releases its token while the cargo it started may still
-be finishing; `SIGTERM` and `SIGHUP` stop cargo first.
+bytes, the limit of a Unix socket path on macOS. At startup the drone replaces
+a socket nobody listens on (a refused connection); it refuses to start
+admission, and removes nothing, when the path holds anything that is not a
+socket, a socket another process answers on, or a socket it cannot reach.
+
+`borg cargo` runs a local build in a process group of its own. On its time
+limit, `SIGINT`, `SIGTERM` or `SIGHUP` it signals the whole group, cargo with
+its compilers and linkers, and releases the token only when no member is left
+(after 10 seconds the group is killed). A build in its own group cannot read
+the terminal. A `borg cargo` that is killed outright (`SIGKILL`) releases its
+token while the build it started may still be finishing.
 
 `borg status --units` asks the same socket. It also says whether the queen
 can place units on this drone now: `borg cargo` submits to the fleet only
 while the queen has answered the drone within 90 seconds and the drone is
-taking work, so a queen that is down or a drone that is draining costs a
-check no wait.
+taking work, and while the queen's own status gives this host at least one
+slot for the build's class (`theoretical_slots`: 0 when the class needs
+Docker the host lacks, the build environment contract blocks it, or the caps
+leave no room). A queen that is down, a drone that is draining and a class
+the queen can never place here therefore cost a check no wait. The status
+does not show every rule (`units.drone_classes` is one it omits), so a queued
+check also reads its own placement record every 20 seconds and stops waiting
+when the newest decision turned every host down for its trust, Docker or the
+build environment, or considered none.
+
+The queen lists only its newest units, finished ones included. When more
+units are queued or running than are listed, the report says how many are not
+shown. Text that comes from other clients (unit arguments, labels, reasons)
+is printed with control characters replaced by `?`.
 
 Admission reserves memory; it does not enforce a limit. On macOS there are no
 cgroups, so a build that uses more than its class reserved is not stopped,

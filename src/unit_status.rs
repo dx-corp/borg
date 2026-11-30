@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::classes::Class;
 use crate::drone::admission::{self, LedgerStatus};
 use crate::explain::{Explanation, HistoryEntry, PlacementOutcome};
 use crate::secret::Secret;
@@ -92,8 +93,18 @@ pub fn why_not_placed(explanation: &Explanation) -> Option<String> {
     Some(out)
 }
 
-fn text<'a>(unit: &'a Value, key: &str) -> &'a str {
-    unit.get(key).and_then(Value::as_str).unwrap_or("?")
+/// `text` safe to print: every control character (escape sequences, line
+/// breaks, carriage returns) becomes `?`. Unit arguments, labels and
+/// reasons come from other clients and other local users, and a report
+/// must not let them move the cursor, recolor or forge a line.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn text(unit: &Value, key: &str) -> String {
+    printable(unit.get(key).and_then(Value::as_str).unwrap_or("?"))
 }
 
 fn span(secs: i64) -> String {
@@ -128,7 +139,7 @@ fn command(unit: &Value) -> String {
         }
         _ => argv,
     };
-    let line = shown.join(" ");
+    let line = printable(&shown.join(" "));
     if line.chars().count() > 96 {
         let clipped: String = line.chars().take(93).collect();
         format!("{clipped}...")
@@ -167,11 +178,14 @@ fn render_queen(out: &mut String, units: &Value, explained: &[(String, String)],
         .get("not_admitted")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice);
+    let mut listed = 0u64;
     for unit in recent {
         let state = text(unit, "state");
+        let state = state.as_str();
         if !matches!(state, "queued" | "leased" | "running") {
             continue;
         }
+        listed += 1;
         let id = text(unit, "id");
         let at = |key: &str| unit.get(key).and_then(Value::as_i64);
         let timing = match state {
@@ -209,9 +223,21 @@ fn render_queen(out: &mut String, units: &Value, explained: &[(String, String)],
                 text(block, "why")
             );
         }
-        if let Some((_, why)) = explained.iter().find(|(unit, _)| unit == id) {
-            let _ = writeln!(out, "      last placement pass: {why}");
+        if let Some((_, why)) = explained.iter().find(|(unit, _)| *unit == id) {
+            let _ = writeln!(out, "      last placement pass: {}", printable(why));
         }
+    }
+    // The queen lists only its newest units, finished ones included, so an
+    // older unit that is still queued or running can be counted above and
+    // missing here. Say so: an absent line is not an absent build.
+    let active = count("queued") + count("leased") + count("running");
+    if active > listed {
+        let _ = writeln!(
+            out,
+            "  {} more queued or running unit(s) are older than the {} newest the queen lists and are not shown",
+            active - listed,
+            recent.len()
+        );
     }
 }
 
@@ -253,23 +279,30 @@ fn render_local(out: &mut String, ledger: &LedgerStatus, now: i64) {
         let _ = writeln!(
             out,
             "  {}  {}  running {}  {} MiB, {} jobs  {}",
-            holder.id,
+            printable(&holder.id),
             holder.class,
             age(now, Some(holder.since)),
             holder.mem_mib,
             holder.jobs,
-            holder.label
+            printable(&holder.label)
+        );
+    }
+    for id in &ledger.placed_waiting {
+        let _ = writeln!(
+            out,
+            "  {}  placed here by the queen, waiting for memory; local builds wait behind it",
+            printable(id)
         );
     }
     for waiter in &ledger.waiting {
         let _ = writeln!(
             out,
             "  {}  {} {}  waiting {}  {}",
-            waiter.id,
+            printable(&waiter.id),
             waiter.class,
             waiter.scope.as_str(),
             age(now, Some(waiter.since)),
-            waiter.label
+            printable(&waiter.label)
         );
         let why = waiter
             .reason
@@ -284,7 +317,7 @@ pub fn render_text(report: &UnitsReport) -> String {
     match &report.queen {
         Source::Answered(units) => render_queen(&mut out, units, &report.explained, report.now),
         Source::Unavailable(why) => {
-            let _ = writeln!(out, "fleet: the queen did not answer ({why})");
+            let _ = writeln!(out, "fleet: the queen did not answer ({})", printable(why));
         }
         Source::NotConfigured => {
             out.push_str("fleet: no queen configured (--queen or BORG_QUEEN)\n");
@@ -293,20 +326,20 @@ pub fn render_text(report: &UnitsReport) -> String {
     match &report.local {
         Source::Answered(ledger) => render_local(&mut out, ledger, report.now),
         Source::Unavailable(why) => {
-            let _ = writeln!(out, "this host: no local admission ({why})");
+            let _ = writeln!(out, "this host: no local admission ({})", printable(why));
         }
         Source::NotConfigured => {}
     }
     out
 }
 
-async fn queen_units(queen: &str) -> Result<Value, String> {
+async fn queen_status(queen: &str) -> Result<Value, String> {
     let url = format!("{}/status", queen.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
-    let status: Value = client
+    client
         .get(&url)
         .send()
         .await
@@ -314,11 +347,66 @@ async fn queen_units(queen: &str) -> Result<Value, String> {
         .map_err(|e| format!("GET {url}: {e}"))?
         .json()
         .await
-        .map_err(|e| format!("unreadable status: {e}"))?;
-    status
+        .map_err(|e| format!("unreadable status: {e}"))
+}
+
+async fn queen_units(queen: &str) -> Result<Value, String> {
+    queen_status(queen)
+        .await?
         .get("units")
         .cloned()
         .ok_or_else(|| "the status has no units section".to_owned())
+}
+
+/// Whether the queen's own status says it could ever place `class` work on
+/// the drone that reports `hostname`: its `theoretical_slots` for the class,
+/// which are 0 when the drone is not accepting, the class needs Docker the
+/// host lacks, the build environment contract blocks the class, or the caps
+/// leave no room for one. The queen's work-unit restrictions apply as well.
+pub fn placeable_in(status: &Value, hostname: &str, class: Class) -> Result<(), String> {
+    let drones = status
+        .get("drones")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut here = drones
+        .iter()
+        .filter(|d| d.get("hostname").and_then(Value::as_str) == Some(hostname))
+        .peekable();
+    if here.peek().is_none() {
+        return Err(format!("the queen lists no drone on {hostname}"));
+    }
+    let class = class.as_str();
+    let pointer = format!("/theoretical_slots/{class}");
+    let placeable = here.any(|d| {
+        d.get("runs_units").and_then(Value::as_bool) != Some(false)
+            && !d
+                .get("disallowed_unit_classes")
+                .and_then(Value::as_array)
+                .is_some_and(|blocked| blocked.iter().any(|value| value.as_str() == Some(class)))
+            && d.pointer(&pointer)
+                .and_then(Value::as_u64)
+                .is_some_and(|slots| slots > 0)
+    });
+    if placeable {
+        Ok(())
+    } else {
+        Err(format!(
+            "the queen cannot place {class} work on this host (work-unit restrictions, not accepting, Docker the class requires, the build environment, or caps)"
+        ))
+    }
+}
+
+/// [`placeable_in`] against the live queen. Without a hostname from the
+/// drone (an older drone) nothing is known, which is not a refusal.
+pub async fn placeable_here(
+    queen: &str,
+    hostname: Option<&str>,
+    class: Class,
+) -> Result<(), String> {
+    let Some(hostname) = hostname else {
+        return Ok(());
+    };
+    placeable_in(&queen_status(queen).await?, hostname, class)
 }
 
 /// Ask the queen (when given), explain this client's queued units, and ask

@@ -11,10 +11,13 @@
 //! With `local_admission.enabled`, the drone keeps one ledger for everything
 //! it lets run:
 //!
-//! * **Work units and leases** the queen placed reserve their class's memory for as long
-//!   as they run. The queen has already admitted them, so the ledger records
-//!   them without refusing; the drone lowers the memory cap it advertises by
-//!   what local tokens hold, so the queen does not place into that room.
+//! * **Work units and leases** the queen placed reserve their class's memory
+//!   for as long as they run, in the same step that checks the budget. One
+//!   that no longer fits (a local token took the room since the last
+//!   heartbeat, or the queen's class is smaller than this host's
+//!   reservation) is left unstarted and tried again on each heartbeat. To
+//!   keep that rare, the drone advertises a memory cap lowered by what local
+//!   tokens hold and a per-class count of what the budget fits.
 //! * **Local tokens** are for commands that must run in the caller's own
 //!   checkout (`borg cargo` for `build`, `run` and `test`, or any gated
 //!   subcommand when the queen cannot be reached). A client connects to
@@ -161,13 +164,47 @@ impl LocalAdmissionSettings {
         Ok(())
     }
 
-    /// The settings with every default filled in for a host of `mem_mib` and
-    /// `cpus`.
+    /// The settings with every default filled in for a host of `mem_mib`
+    /// (0: not measured) and `cpus`.
+    ///
+    /// Defaults are sized to the host, so a small one is not handed
+    /// reservations it can never satisfy: a class the config does not name
+    /// reserves at most the whole budget (heavy), half of it (medium) or a
+    /// quarter (light), and the memory kept free is at most an eighth of the
+    /// host. On a 16 GiB Mac a medium build then needs about 8.4 GiB
+    /// available, not the 20 GiB the 128 GiB defaults would ask for. A class
+    /// or floor the config does name is used as written; see
+    /// [`Budget::unsatisfiable`].
     pub fn resolve(&self, mem_mib: u64, cpus: u32) -> Budget {
+        let host = (mem_mib > 0).then_some(mem_mib);
+        // Without a measured host or a configured budget there is nothing to
+        // budget against; available memory still gates every token.
+        let mem_budget_mib = self
+            .mem_budget_mib
+            .or(host.map(|m| m / 5 * 4))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let jobs_budget = self.jobs_budget.unwrap_or(cpus).max(1);
+        let sized = |class: Class| {
+            let default = ClassReservation::default_for(class);
+            let share = match class {
+                Class::Heavy => mem_budget_mib,
+                Class::Medium => mem_budget_mib / 2,
+                Class::Light => mem_budget_mib / 4,
+            };
+            let max_jobs = default.max_jobs.min(jobs_budget).max(1);
+            ClassReservation {
+                mem_mib: default.mem_mib.min(share).max(1),
+                min_jobs: default.min_jobs.min(max_jobs),
+                max_jobs,
+            }
+        };
         Budget {
-            mem_budget_mib: self.mem_budget_mib.unwrap_or(mem_mib / 5 * 4).max(1),
-            jobs_budget: self.jobs_budget.unwrap_or(cpus).max(1),
-            min_free_mem_mib: self.min_free_mem_mib.unwrap_or(8192),
+            mem_budget_mib,
+            jobs_budget,
+            min_free_mem_mib: self
+                .min_free_mem_mib
+                .unwrap_or_else(|| host.map_or(8192, |m| (m / 8).min(8192))),
             max_load_per_cpu_pm: self.max_load_per_cpu_pm.unwrap_or(2000),
             classes: Class::ALL
                 .iter()
@@ -177,7 +214,7 @@ impl LocalAdmissionSettings {
                         self.classes
                             .get(&class)
                             .copied()
-                            .unwrap_or_else(|| ClassReservation::default_for(class)),
+                            .unwrap_or_else(|| sized(class)),
                     )
                 })
                 .collect(),
@@ -196,6 +233,39 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// Classes whose reservation plus the free-memory floor is more than a
+    /// host of `mem_mib` has: a token of such a class would wait forever.
+    /// Only configured values can do this; the defaults are sized to the
+    /// host. The drone names them at startup.
+    pub fn unsatisfiable(&self, mem_mib: u64) -> Vec<Class> {
+        if mem_mib == 0 {
+            return Vec::new();
+        }
+        Class::ALL
+            .into_iter()
+            .filter(|&class| {
+                self.class(class)
+                    .mem_mib
+                    .saturating_add(self.min_free_mem_mib)
+                    > mem_mib
+            })
+            .collect()
+    }
+
+    /// The most placed jobs of each class the budget holds at once, at least
+    /// one. Sent to the queen as per-class lease caps: the queen sizes
+    /// classes by its own table, which need not match this host's
+    /// reservations, and a count needs no shared unit.
+    pub fn class_caps(&self) -> BTreeMap<Class, u32> {
+        Class::ALL
+            .into_iter()
+            .map(|class| {
+                let fit = self.mem_budget_mib / self.class(class).mem_mib.max(1);
+                (class, u32::try_from(fit).unwrap_or(u32::MAX).max(1))
+            })
+            .collect()
+    }
+
     fn class(&self, class: Class) -> ClassReservation {
         self.classes
             .get(&class)
@@ -240,6 +310,8 @@ const PRESSURE_LIGHT_ONLY_PM: u16 = 100;
 pub enum Blocked {
     /// Requests ahead of this one are still waiting.
     Behind { ahead: usize },
+    /// Work the queen placed here is waiting for memory; it goes first.
+    PlacedAhead { waiting: usize },
     /// The reservation does not fit what is left of the memory budget.
     MemoryBudget {
         reserved_mib: u64,
@@ -258,6 +330,10 @@ impl fmt::Display for Blocked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Behind { ahead } => write!(f, "{ahead} request(s) ahead in the queue"),
+            Self::PlacedAhead { waiting } => write!(
+                f,
+                "{waiting} fleet job(s) placed on this host are waiting for memory"
+            ),
             Self::MemoryBudget {
                 reserved_mib,
                 need_mib,
@@ -333,11 +409,19 @@ pub struct LedgerStatus {
     pub waiting: Vec<Waiting>,
     #[serde(default)]
     pub live: Live,
+    /// Work the queen placed here that is acknowledged and waiting for
+    /// memory before it starts.
+    #[serde(default)]
+    pub placed_waiting: Vec<String>,
     /// Seconds since the queen last answered this drone while it was taking
     /// work; `None` if it has not since the drone started. A client reads it
     /// to tell whether a unit submitted now could be placed here.
     #[serde(default)]
     pub fleet_ready_age_secs: Option<u64>,
+    /// This host's name as the drone reports it to the queen, so a client
+    /// can find the drone in the queen's status.
+    #[serde(default)]
+    pub hostname: Option<String>,
 }
 
 /// A drone heard from the queen within this long can be given a unit.
@@ -365,6 +449,8 @@ struct Waiter {
 struct State {
     holdings: BTreeMap<String, Holding>,
     waiting: Vec<Waiter>,
+    /// Ids of placed work waiting for memory; see [`PlacedWaiter`].
+    placed_waiting: std::collections::BTreeSet<String>,
     next_seq: u64,
 }
 
@@ -465,6 +551,8 @@ pub struct Ledger {
     /// Unix time of the last heartbeat the queen answered while this drone
     /// was taking work; 0 before the first.
     fleet_ready_at: std::sync::atomic::AtomicI64,
+    /// The hostname of the drone's last capacity report.
+    hostname: Mutex<Option<String>>,
 }
 
 /// A reservation; dropping it returns the memory and the jobs.
@@ -494,6 +582,23 @@ impl Drop for Reservation {
     }
 }
 
+/// Work the queen placed here that does not fit yet. While one exists no
+/// local token is granted, so memory that frees up goes to it first: the
+/// queen ordered it, its client is waiting on it, and a stream of local
+/// builds must not starve it. Dropping it (the work got its reservation, or
+/// was cancelled) lets tokens through again.
+#[derive(Debug)]
+pub struct PlacedWaiter {
+    ledger: Arc<Ledger>,
+    id: String,
+}
+
+impl Drop for PlacedWaiter {
+    fn drop(&mut self) {
+        self.ledger.lock().placed_waiting.remove(&self.id);
+    }
+}
+
 /// A place in the queue; dropping it gives the place up.
 #[derive(Debug)]
 pub struct Ticket {
@@ -515,7 +620,17 @@ impl Ledger {
             budget,
             state: Mutex::default(),
             fleet_ready_at: std::sync::atomic::AtomicI64::new(0),
+            hostname: Mutex::new(None),
         })
+    }
+
+    /// The name this host reported to the queen in its last heartbeat.
+    pub fn note_hostname(&self, hostname: &str) {
+        if let Ok(mut known) = self.hostname.lock()
+            && known.as_deref() != Some(hostname)
+        {
+            *known = Some(hostname.to_owned());
+        }
     }
 
     /// The queen answered a heartbeat at `now` in which this drone was (or
@@ -531,27 +646,55 @@ impl Ledger {
         &self.budget
     }
 
-    /// Record a work unit or lease the queen placed. Never refused: the queen
-    /// admitted it against the caps this drone advertised. `None` only if the
-    /// ledger's lock is poisoned.
+    /// The state. A panic while the lock was held cannot leave the maps
+    /// half-updated (every critical section is a few infallible map
+    /// operations), so a poisoned lock is still a sound ledger.
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Mark placed work `id` as waiting for memory; see [`PlacedWaiter`].
+    pub fn placed_waiter(self: &Arc<Self>, id: &str) -> PlacedWaiter {
+        self.lock().placed_waiting.insert(id.to_owned());
+        PlacedWaiter {
+            ledger: Arc::clone(self),
+            id: id.to_owned(),
+        }
+    }
+
+    /// Reserve for a work unit or lease the queen placed, or say why it must
+    /// wait. The queen placed it against the caps of an earlier heartbeat
+    /// and by its own class sizes; a local token granted since, or a queen
+    /// class smaller than this host's reservation, can have used the room.
+    /// The check and the reservation are one step under the ledger's lock,
+    /// so a token and a grant never both take the same memory. The drone
+    /// acknowledges the work and holds it, with a [`PlacedWaiter`], until
+    /// this succeeds: leaving it unacknowledged would have the queen count
+    /// a failed attempt every `lease_ttl_secs` and fail work that a healthy
+    /// drone was only making wait.
+    ///
+    /// Only the budget is checked, not the host's live memory: the queen
+    /// already weighed that. An empty ledger always admits.
     pub fn reserve_placed(
         self: &Arc<Self>,
         id: &str,
         class: Class,
         label: &str,
         now: i64,
-    ) -> Option<Reservation> {
-        let mut state = self.state.lock().ok()?;
+    ) -> Result<Reservation, Blocked> {
+        let mut state = self.lock();
         let mem_mib = self.budget.class(class).mem_mib;
         let reserved = state.reserved_mib();
         if !state.holdings.is_empty()
             && reserved.saturating_add(mem_mib) > self.budget.mem_budget_mib
         {
-            tracing::warn!(
-                "{id} ({class}) takes local reservations to {} of {} MiB",
-                reserved.saturating_add(mem_mib),
-                self.budget.mem_budget_mib
-            );
+            return Err(Blocked::MemoryBudget {
+                reserved_mib: reserved,
+                need_mib: mem_mib,
+                budget_mib: self.budget.mem_budget_mib,
+            });
         }
         let jobs = job_share(&self.budget, class, state.jobs_in_use());
         state.holdings.insert(
@@ -566,7 +709,7 @@ impl Ledger {
                 since: now,
             },
         );
-        Some(Reservation {
+        Ok(Reservation {
             ledger: Arc::clone(self),
             id: id.to_owned(),
             jobs,
@@ -620,7 +763,11 @@ impl Ledger {
             .filter(|w| (w.scope, w.seq) < mine)
             .count();
         let class = state.waiting[me].class;
-        let verdict = if ahead > 0 {
+        let verdict = if !state.placed_waiting.is_empty() {
+            Err(Blocked::PlacedAhead {
+                waiting: state.placed_waiting.len(),
+            })
+        } else if ahead > 0 {
             Err(Blocked::Behind { ahead })
         } else {
             decide(&self.budget, &state.holdings, class, live, now)
@@ -664,8 +811,9 @@ impl Ledger {
     }
 
     pub fn status(&self, live: Live, now: i64) -> LedgerStatus {
-        let (running, waiting, reserved_mem_mib, jobs_in_use) = match self.state.lock() {
-            Ok(state) => {
+        let (running, waiting, reserved_mem_mib, jobs_in_use, placed_waiting) = {
+            let state = self.lock();
+            {
                 let mut running: Vec<Holding> = state.holdings.values().cloned().collect();
                 running.sort_by(|a, b| (a.since, &a.id).cmp(&(b.since, &b.id)));
                 let mut order: Vec<&Waiter> = state.waiting.iter().collect();
@@ -681,9 +829,14 @@ impl Ledger {
                         reason: w.reason.clone(),
                     })
                     .collect();
-                (running, waiting, state.reserved_mib(), state.jobs_in_use())
+                (
+                    running,
+                    waiting,
+                    state.reserved_mib(),
+                    state.jobs_in_use(),
+                    state.placed_waiting.iter().cloned().collect(),
+                )
             }
-            Err(_) => (Vec::new(), Vec::new(), 0, 0),
         };
         LedgerStatus {
             budget: self.budget.clone(),
@@ -692,6 +845,7 @@ impl Ledger {
             running,
             waiting,
             live,
+            placed_waiting,
             fleet_ready_age_secs: match self
                 .fleet_ready_at
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -699,6 +853,7 @@ impl Ledger {
                 0 => None,
                 at => Some(u64::try_from(now.saturating_sub(at)).unwrap_or(0)),
             },
+            hostname: self.hostname.lock().ok().and_then(|h| h.clone()),
         }
     }
 }
@@ -767,20 +922,41 @@ fn unix_now() -> i64 {
 ///
 /// A socket file left by a drone that is gone is replaced; one a live drone
 /// still answers on is an error, so two drones never serve one host's budget.
+/// Anything else at `path` is left alone and reported.
 pub async fn serve(
     ledger: Arc<Ledger>,
     path: &Path,
     host: Arc<dyn Host + Send + Sync>,
     max_hold: Duration,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
-    if UnixStream::connect(path).await.is_ok() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!("{} is served by another process", path.display()),
-        ));
-    }
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+            // Only a stale socket is ours to replace: a misconfigured path
+            // (a file, a directory, a symlink) must never cost the host what
+            // it names.
+            if !meta.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a socket", path.display()),
+                ));
+            }
+            match UnixStream::connect(path).await {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!("{} is served by another process", path.display()),
+                    ));
+                }
+                // Nobody listens: the socket of a drone that is gone.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    tokio::fs::remove_file(path).await?;
+                }
+                // Anything else (no permission, a backlog that is full) does
+                // not prove the socket is dead, so it stays.
+                Err(e) => return Err(e),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }

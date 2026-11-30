@@ -206,21 +206,210 @@ fn main_work_is_granted_before_pull_request_work_and_nothing_passes_the_head() {
 }
 
 #[test]
-fn units_are_recorded_not_refused_and_only_tokens_lower_the_advertised_cap() {
+fn placed_work_reserves_in_one_step_and_a_grant_that_does_not_fit_has_to_wait() {
     let ledger = Ledger::new(mac());
-    let units: Vec<Reservation> = (0..4)
+    // The queen sizes heavy at 20 GiB and so fits four in 100 GiB; this
+    // host reserves 28 GiB for each, so the fourth does not start here.
+    let units: Vec<Reservation> = (0..3)
         .map(|i| {
             ledger
                 .reserve_placed(&format!("u-{i}"), Class::Heavy, "unit", i * 1000)
                 .unwrap()
         })
         .collect();
-    // The queen placed four; the ledger shows the overcommit instead of hiding it.
-    assert_eq!(ledger.status(roomy(), 0).reserved_mem_mib, 114_688);
+    assert_eq!(
+        ledger
+            .reserve_placed("u-3", Class::Heavy, "unit", 4000)
+            .unwrap_err(),
+        Blocked::MemoryBudget {
+            reserved_mib: 86_016,
+            need_mib: 28_672,
+            budget_mib: 102_400,
+        }
+    );
+    assert_eq!(ledger.status(roomy(), 0).running.len(), 3);
     assert_eq!(ledger.token_reserved_mib(), 0);
+    // The same unit, held by the drone meanwhile, starts once one ends.
     drop(units);
-    let _token = grant(&ledger, Class::Medium, &roomy(), 9000).unwrap();
-    assert_eq!(ledger.token_reserved_mib(), 12_288);
+    ledger
+        .reserve_placed("u-3", Class::Heavy, "unit", 5000)
+        .unwrap();
+}
+
+#[test]
+fn a_token_granted_since_the_last_heartbeat_keeps_a_stale_grant_from_double_booking() {
+    // 30 GiB budget, 20 GiB already placed: the queen was told 10 GiB is free.
+    let budget = LocalAdmissionSettings {
+        mem_budget_mib: Some(30_720),
+        classes: [
+            (
+                Class::Heavy,
+                ClassReservation {
+                    mem_mib: 20_480,
+                    min_jobs: 4,
+                    max_jobs: 8,
+                },
+            ),
+            (
+                Class::Medium,
+                ClassReservation {
+                    mem_mib: 10_240,
+                    min_jobs: 2,
+                    max_jobs: 6,
+                },
+            ),
+        ]
+        .into(),
+        ..LocalAdmissionSettings::default()
+    }
+    .resolve(131_072, 16);
+    let ledger = Ledger::new(budget);
+    let _placed = ledger
+        .reserve_placed("u-0", Class::Heavy, "unit", 0)
+        .unwrap();
+    // A local build takes the last 10 GiB before the next heartbeat says so.
+    let token = grant(&ledger, Class::Medium, &roomy(), 1000).unwrap();
+    assert_eq!(ledger.token_reserved_mib(), 10_240);
+    // The queen, still working from the old report, places 10 GiB more.
+    assert_eq!(
+        ledger
+            .reserve_placed("u-1", Class::Medium, "unit", 1001)
+            .unwrap_err(),
+        Blocked::MemoryBudget {
+            reserved_mib: 30_720,
+            need_mib: 10_240,
+            budget_mib: 30_720,
+        }
+    );
+    drop(token);
+    ledger
+        .reserve_placed("u-1", Class::Medium, "unit", 1002)
+        .unwrap();
+}
+
+#[test]
+fn placed_work_that_waits_for_memory_goes_before_any_local_token() {
+    let ledger = Ledger::new(mac());
+    let units: Vec<Reservation> = (0..3)
+        .map(|i| {
+            ledger
+                .reserve_placed(&format!("u-{i}"), Class::Heavy, "unit", i * 1000)
+                .unwrap()
+        })
+        .collect();
+    // A fourth heavy unit is acknowledged and waits; a light local build
+    // that would fit must not slip in ahead of it, or a stream of them
+    // would hold the unit until the queen times it out.
+    assert!(
+        ledger
+            .reserve_placed("u-3", Class::Heavy, "unit", 4000)
+            .is_err()
+    );
+    let waiting = ledger.placed_waiter("u-3");
+    assert_eq!(
+        grant(&ledger, Class::Light, &roomy(), 4001).unwrap_err(),
+        Blocked::PlacedAhead { waiting: 1 }
+    );
+    assert_eq!(ledger.status(roomy(), 0).placed_waiting, ["u-3"]);
+    assert_eq!(
+        Blocked::PlacedAhead { waiting: 1 }.to_string(),
+        "1 fleet job(s) placed on this host are waiting for memory"
+    );
+    // Room appears: the unit takes it, and tokens flow again.
+    drop(units);
+    let _unit = ledger
+        .reserve_placed("u-3", Class::Heavy, "unit", 5000)
+        .unwrap();
+    drop(waiting);
+    assert!(ledger.status(roomy(), 0).placed_waiting.is_empty());
+    grant(&ledger, Class::Light, &roomy(), 5001).unwrap();
+}
+
+#[test]
+fn the_queen_is_told_how_many_of_each_class_the_budget_holds() {
+    // 100 GiB: three 28 GiB heavy builds, eight 12 GiB medium, 25 light.
+    let caps = mac().class_caps();
+    assert_eq!(
+        (
+            caps[&Class::Heavy],
+            caps[&Class::Medium],
+            caps[&Class::Light]
+        ),
+        (3, 8, 25)
+    );
+    // A class larger than the budget still runs alone, so its cap is 1.
+    let small = LocalAdmissionSettings {
+        mem_budget_mib: Some(16_384),
+        classes: [(
+            Class::Heavy,
+            ClassReservation {
+                mem_mib: 28_672,
+                min_jobs: 4,
+                max_jobs: 8,
+            },
+        )]
+        .into(),
+        ..LocalAdmissionSettings::default()
+    }
+    .resolve(32_768, 8);
+    assert_eq!(small.class_caps()[&Class::Heavy], 1);
+}
+
+#[test]
+fn defaults_fit_a_small_host_and_configured_sizes_that_cannot_are_named() {
+    // A 16 GiB, 8-core Mac with the installer's defaults.
+    let small = LocalAdmissionSettings {
+        enabled: true,
+        ..LocalAdmissionSettings::default()
+    }
+    .resolve(16_384, 8);
+    assert_eq!(small.mem_budget_mib, 13_104);
+    assert_eq!(small.min_free_mem_mib, 2048);
+    assert_eq!(
+        (
+            small.class(Class::Heavy).mem_mib,
+            small.class(Class::Medium).mem_mib,
+            small.class(Class::Light).mem_mib
+        ),
+        (13_104, 6552, 3276)
+    );
+    assert!(small.unsatisfiable(16_384).is_empty());
+    // An ordinary `cargo build` (medium) with 10 GiB available is admitted.
+    let ledger = Ledger::new(small);
+    let live = Live {
+        mem_available_mib: Some(10_240),
+        ..roomy()
+    };
+    let token = grant(&ledger, Class::Medium, &live, 0).unwrap();
+    // Eight cores: within medium's range, never more than the host has.
+    assert_eq!(token.jobs(), 6);
+    assert!(ledger.budget().class(Class::Heavy).max_jobs <= 8);
+
+    // The 128 GiB class table written into a 16 GiB host's config cannot be
+    // met: medium would need 12 + 8 GiB of 16. The drone says so at start.
+    let copied = LocalAdmissionSettings {
+        min_free_mem_mib: Some(8192),
+        classes: Class::ALL
+            .into_iter()
+            .map(|c| (c, ClassReservation::default_for(c)))
+            .collect(),
+        ..LocalAdmissionSettings::default()
+    }
+    .resolve(16_384, 8);
+    assert_eq!(copied.unsatisfiable(16_384), [Class::Medium, Class::Heavy]);
+    // The big Mac's defaults are unchanged and all satisfiable.
+    assert_eq!(
+        mac().class(Class::Heavy),
+        ClassReservation::default_for(Class::Heavy)
+    );
+    assert!(mac().unsatisfiable(131_072).is_empty());
+    // An unmeasured host is not judged, and is not budgeted to nothing.
+    let unknown = LocalAdmissionSettings::default().resolve(0, 16);
+    assert!(unknown.unsatisfiable(0).is_empty());
+    assert_eq!(
+        unknown.class(Class::Heavy),
+        ClassReservation::default_for(Class::Heavy)
+    );
 }
 
 #[test]
@@ -397,16 +586,22 @@ async fn a_waiting_client_hears_why_and_is_granted_when_room_appears() {
 async fn a_client_that_stops_waiting_leaves_the_queue_and_times_out_with_the_reason() {
     let ledger = Ledger::new(mac());
     let (_dir, path) = served(&ledger, Duration::from_secs(600)).await;
-    let _units: Vec<Reservation> = (0..4)
+    // Three heavy and a medium fill the budget to 98,304 of 102,400 MiB.
+    let _units: Vec<Reservation> = (0..3)
         .map(|i| {
             ledger
                 .reserve_placed(&format!("u-{i}"), Class::Heavy, "unit", 0)
                 .unwrap()
         })
+        .chain(std::iter::once(
+            ledger
+                .reserve_placed("u-m", Class::Medium, "unit", 0)
+                .unwrap(),
+        ))
         .collect();
     let err = acquire(
         &path,
-        Class::Light,
+        Class::Medium,
         Scope::Pr,
         "late",
         Duration::from_millis(1500),
@@ -490,6 +685,32 @@ async fn no_drone_and_a_garbled_request_are_told_apart_from_a_wait() {
     )
     .await;
     assert_eq!(second.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[tokio::test]
+async fn a_stale_socket_is_replaced_and_any_other_file_at_the_path_is_kept() {
+    let ledger = Ledger::new(mac());
+    let dir = tempfile::tempdir().unwrap();
+    // A socket file nobody listens on, as a drone that was killed leaves.
+    let path = dir.path().join("admission.sock");
+    drop(UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+    let hold = Duration::from_secs(600);
+    let server = serve(Arc::clone(&ledger), &path, Arc::new(FixedHost), hold)
+        .await
+        .unwrap();
+    assert!(status(&path).await.unwrap().running.is_empty());
+    server.abort();
+
+    // A misconfigured path naming a real file: refused, and the file stays.
+    let file = dir.path().join("drone.json");
+    std::fs::write(&file, "{}").unwrap();
+    let refused = serve(Arc::clone(&ledger), &file, Arc::new(FixedHost), hold).await;
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
 }
 
 #[test]

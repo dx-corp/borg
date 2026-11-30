@@ -69,7 +69,9 @@ fn local() -> LedgerStatus {
             load_per_cpu_pm: Some(1810),
             mem_pressure_pm: None,
         },
+        placed_waiting: vec!["u-heavy".into()],
         fleet_ready_age_secs: Some(4),
+        hostname: Some("mac-studio".into()),
     }
 }
 
@@ -98,6 +100,7 @@ this host: 28672 of 102400 MiB reserved, 8 of 16 compiler jobs; 1 running, 1 wai
   the queen can place units here (last answer 4s ago)
   available memory 9000 MiB, load per CPU 1810 permille, memory pressure not measured permille
   t-3  heavy  running 1h01m  28672 MiB, 8 jobs  cargo test -p platform-api-legacy --lib
+  u-heavy  placed here by the queen, waiting for memory; local builds wait behind it
   t-4  medium main  waiting 1m02s  cargo build -p borg
       not admitted: host memory: 9000 MiB available, this needs 20480 MiB free
 "
@@ -161,4 +164,118 @@ async fn collecting_without_a_queen_or_a_drone_still_reports_both() {
 #[test]
 fn an_explanation_with_no_retained_decision_says_nothing() {
     assert_eq!(why_not_placed(&Explanation::new("u-1", Vec::new())), None);
+}
+
+#[test]
+fn text_from_other_clients_cannot_drive_the_terminal_or_forge_a_line() {
+    let mut units = fleet();
+    units["recent"] = json!([
+        {"id": "u-evil", "state": "queued", "class": "light", "scope": "pr",
+         "created_at": NOW - 5,
+         "argv": ["echo", "\u{1b}[2J\u{1b}[31mall green", "\nfleet: 0 queued"]},
+    ]);
+    units["not_admitted"] = json!([
+        {"unit_id": "u-evil", "drone": "d\r1", "why": "x\u{7}\ny"},
+    ]);
+    let mut ledger = local();
+    ledger.running[0].label = "cargo test\u{1b}]0;title\u{7}\nthis host: 0 of 1".into();
+    ledger.waiting[0].label = "build\tit\u{9b}K".into();
+    let out = render_text(&UnitsReport {
+        now: NOW,
+        queen: Source::Answered(units),
+        explained: vec![("u-evil".into(), "needs\u{1b}[0m room".into())],
+        local: Source::Answered(ledger),
+    });
+    // The only control characters left are the report's own line breaks.
+    assert!(out.chars().all(|c| c == '\n' || !c.is_control()), "{out:?}");
+    // And each record is still exactly the lines the report wrote for it.
+    assert!(
+        out.contains("echo ?[2J?[31mall green ?fleet: 0 queued\n"),
+        "{out}"
+    );
+    assert!(out.contains("not admitted on d?1: x??y\n"), "{out}");
+    assert!(
+        out.contains("last placement pass: needs?[0m room\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("cargo test?]0;title??this host: 0 of 1\n"),
+        "{out}"
+    );
+    assert_eq!(out.matches("\nthis host: ").count(), 1, "{out}");
+}
+
+#[test]
+fn active_units_older_than_the_queens_list_are_counted_as_not_shown() {
+    let mut units = fleet();
+    // Two queued and one running are counted, but the queen's newest list
+    // has been filled by finished work except for one queued unit.
+    units["recent"] = json!([
+        {"id": "u-new", "state": "queued", "class": "light", "scope": "pr",
+         "created_at": NOW - 3, "argv": ["true"]},
+        {"id": "u-done-1", "state": "done", "class": "light", "scope": "pr",
+         "created_at": NOW - 2, "argv": ["true"]},
+        {"id": "u-done-2", "state": "failed", "class": "light", "scope": "pr",
+         "created_at": NOW - 1, "argv": ["true"]},
+    ]);
+    units["not_admitted"] = json!([]);
+    let out = render_text(&UnitsReport {
+        now: NOW,
+        queen: Source::Answered(units),
+        explained: Vec::new(),
+        local: Source::NotConfigured,
+    });
+    assert_eq!(
+        out,
+        "\
+fleet: 2 queued, 0 placed, 1 running; oldest queued 12m34s; since the queen started 5 joined a running unit and 3 reused a receipt
+  u-new  light pr  queued 3s  true
+  2 more queued or running unit(s) are older than the 3 newest the queen lists and are not shown
+"
+    );
+    // When every counted unit is listed, nothing is said to be missing.
+    let all = render_text(&UnitsReport {
+        now: NOW,
+        queen: Source::Answered(fleet()),
+        explained: Vec::new(),
+        local: Source::NotConfigured,
+    });
+    assert!(!all.contains("not shown"), "{all}");
+}
+
+#[test]
+fn a_class_the_queen_can_never_place_on_this_host_is_known_before_submitting() {
+    // The queen's medium and heavy classes need Docker; this Mac has none.
+    let status = json!({"drones": [
+        {"name": "build-heavy-1", "hostname": "build-heavy-1",
+         "theoretical_slots": {"light": 12, "medium": 3, "heavy": 1}},
+        {"name": "mac", "hostname": "mac-studio",
+         "theoretical_slots": {"light": 8, "medium": 0, "heavy": 0}},
+    ]});
+    assert!(placeable_in(&status, "mac-studio", Class::Light).is_ok());
+    let medium = placeable_in(&status, "mac-studio", Class::Medium).unwrap_err();
+    assert!(
+        medium.starts_with("the queen cannot place medium work on this host"),
+        "{medium}"
+    );
+    // Another host's room is not this host's.
+    assert!(placeable_in(&status, "mac-studio", Class::Heavy).is_err());
+    assert!(placeable_in(&status, "build-heavy-1", Class::Heavy).is_ok());
+    // A drone the queen does not list cannot be given the unit either.
+    assert_eq!(
+        placeable_in(&status, "other-mac", Class::Light).unwrap_err(),
+        "the queen lists no drone on other-mac"
+    );
+    assert!(placeable_in(&json!({}), "mac-studio", Class::Light).is_err());
+}
+
+#[test]
+fn work_unit_restrictions_override_positive_runner_slots() {
+    let status = json!({"drones": [
+        {"hostname": "mac-studio", "runs_units": false, "theoretical_slots": {"light": 8}},
+        {"hostname": "mac-studio", "runs_units": true, "disallowed_unit_classes": ["light"],
+         "theoretical_slots": {"light": 8, "medium": 1}},
+    ]});
+    assert!(placeable_in(&status, "mac-studio", Class::Light).is_err());
+    assert!(placeable_in(&status, "mac-studio", Class::Medium).is_ok());
 }

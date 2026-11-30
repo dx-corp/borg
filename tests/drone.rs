@@ -1729,6 +1729,10 @@ async fn local_admission_accounts_a_unit_shares_jobs_and_keeps_token_room_from_t
     let socket = u.rig.path("admission.sock");
     let drone = u.drone(json!({"local_admission": {
         "enabled": true, "socket": socket, "mem_budget_mib": 20000, "jobs_budget": 16,
+        "classes": {
+            "light": {"mem_mib": 4096, "min_jobs": 2, "max_jobs": 4},
+            "medium": {"mem_mib": 12288, "min_jobs": 2, "max_jobs": 6},
+        },
     }}));
     let server = drone
         .spawn_local_admission()
@@ -1758,6 +1762,19 @@ async fn local_admission_accounts_a_unit_shares_jobs_and_keeps_token_room_from_t
     drone.heartbeat_once(true, &mut tasks).await.unwrap();
     assert_eq!(shown_budget_mib(&u).await, 20000);
 
+    // The queen is also told how many of each class the budget holds.
+    let status = u.rig.h.status().await;
+    let d1 = status["drones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "d1")
+        .unwrap();
+    assert_eq!(
+        d1["theoretical_slots"]["light"], 4,
+        "four 4096 MiB light jobs fit 20000 MiB, whatever the queen's own light size: {d1}"
+    );
+
     // A local build beside the unit: 4096 + 12288 fits the 20000 MiB budget,
     // and it gets what the unit left of the 16 jobs, within medium's range.
     let wait = Duration::from_secs(20);
@@ -1772,13 +1789,51 @@ async fn local_admission_accounts_a_unit_shares_jobs_and_keeps_token_room_from_t
     .await
     .unwrap();
     assert_eq!(token.jobs, 6);
-    // The queen cannot see that build, so it is shown that much less room.
+
+    // Before the next heartbeat tells the queen, it places a medium unit
+    // against the room it was last shown. The drone acknowledges it, so the
+    // queen counts no failed attempt, and holds it: the token and the unit
+    // would otherwise both have the same memory.
+    let (second_ran, second_go) = (u.rig.path("out/second"), u.rig.path("out/second-go"));
+    let second_script = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.05; done; echo second",
+        second_ran.display(),
+        second_go.display()
+    );
+    let second = u.submit(&second_script, json!({"class": "medium"})).await;
+    u.rig.h.tick().await;
+    assert_eq!(
+        u.unit(&second).await.state,
+        borg::units::UnitState::Leased,
+        "the queen placed it from the stale report"
+    );
+    assert_eq!(drone.heartbeat_once(true, &mut tasks).await.unwrap(), 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while admission::status(&socket)
+        .await
+        .unwrap()
+        .placed_waiting
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the unit never waited"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ledger = admission::status(&socket).await.unwrap();
+    assert_eq!(ledger.placed_waiting, std::slice::from_ref(&second));
+    assert_eq!(ledger.reserved_mem_mib, 4096 + 12288, "not reserved twice");
+    assert!(!second_ran.exists(), "it has not begun to build");
+    // The next heartbeat lists it, so to the queen it is running, not lost.
     drone.heartbeat_once(true, &mut tasks).await.unwrap();
+    assert_eq!(u.unit(&second).await.state, borg::units::UnitState::Running);
+    // That heartbeat also showed the queen the room the token holds.
     assert_eq!(shown_budget_mib(&u).await, 20000 - 12288);
-    // A second one does not fit until something ends.
+    // A second local build waits behind the unit the queen placed.
     let refused = admission::acquire(
         &socket,
-        Class::Medium,
+        Class::Light,
         Scope::Pr,
         "cargo build",
         Duration::from_millis(1200),
@@ -1787,9 +1842,17 @@ async fn local_admission_accounts_a_unit_shares_jobs_and_keeps_token_room_from_t
     .await
     .unwrap_err();
     assert!(
-        matches!(&refused, AcquireError::TimedOut { reason, .. } if reason.starts_with("memory budget: 16384 of 20000")),
+        matches!(&refused, AcquireError::TimedOut { reason, .. } if reason.starts_with("1 fleet job(s) placed on this host")),
         "{refused}"
     );
+
+    // The local build ends; the waiting unit takes the room and builds.
+    drop(token);
+    u.wait_for(&second_ran).await;
+    let ledger = admission::status(&socket).await.unwrap();
+    assert!(ledger.placed_waiting.is_empty());
+    assert_eq!(ledger.reserved_mem_mib, 4096 + 12288);
+    fs::write(&second_go, "").unwrap();
 
     fs::write(&go, "").unwrap();
     drain(&mut tasks).await;
@@ -1801,11 +1864,19 @@ async fn local_admission_accounts_a_unit_shares_jobs_and_keeps_token_room_from_t
         "{}",
         u.log(&id).await
     );
-    // The unit's reservation went with it; the token is still held.
+    let second_unit = u.unit(&second).await;
+    assert_eq!((second_unit.exit_code, second_unit.attempt), (Some(0), 1));
+    let second_log = u.log(&second).await;
+    assert!(
+        second_log
+            .starts_with("[borg] waiting for memory on this host: memory budget: 16384 of 20000")
+            && second_log.ends_with("second\n"),
+        "{second_log}"
+    );
+    // Every reservation went with its job.
     let ledger = admission::status(&socket).await.unwrap();
-    assert_eq!(ledger.running.len(), 1);
-    assert_eq!(ledger.running[0].kind, HolderKind::Token);
-    drop(token);
+    assert!(ledger.running.is_empty(), "{:?}", ledger.running);
+    assert_eq!(ledger.hostname.as_deref(), Some("unknown"));
     server.abort();
 }
 
@@ -1860,11 +1931,12 @@ async fn six_identical_cargo_checks_of_one_working_tree_compile_once() {
         publish: true,
         remote_only: false,
         result_file: None,
+        give_up_unplaceable: false,
         argv: borg::cargo_shim::unit_argv(&cargo, &snap.prefix, &profile, &args),
     };
     let call = || async {
         let mut log = Vec::new();
-        let result = borg::run::fleet_only(&opts, &mut log).await;
+        let result = borg::run::fleet_only(&opts, &mut log, false).await;
         (result, String::from_utf8_lossy(&log).into_owned())
     };
     // Drive the queen and the drone until every caller has its answer; let

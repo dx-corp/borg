@@ -232,15 +232,21 @@ impl Drone {
         );
         let standbys = Standbys::load(cfg.state_dir.clone());
         let ledger = cfg.local_admission.enabled.then(|| {
-            let budget = cfg.local_admission.resolve(
-                probe::mem_mib(host.as_ref()).unwrap_or(0),
-                host.available_parallelism().unwrap_or(1),
-            );
+            let host_mem_mib = probe::mem_mib(host.as_ref()).unwrap_or(0);
+            let budget = cfg
+                .local_admission
+                .resolve(host_mem_mib, host.available_parallelism().unwrap_or(1));
             tracing::info!(
                 "local admission: {} MiB memory budget, {} compiler jobs",
                 budget.mem_budget_mib,
                 budget.jobs_budget
             );
+            for class in budget.unsatisfiable(host_mem_mib) {
+                tracing::error!(
+                    "local admission: a {class} build can never be admitted: local_admission.classes.{class}.mem_mib plus min_free_mem_mib ({} MiB) is more than this host's {host_mem_mib} MiB; lower them or remove them to use the defaults for this host",
+                    budget.min_free_mem_mib
+                );
+            }
             admission::Ledger::new(budget)
         });
         let host_view = cfg.host_metrics_url.as_deref().and_then(|url| {
@@ -502,6 +508,9 @@ impl Drone {
             );
         }
         env_facts.capabilities = self.capability_cache.snapshot();
+        if let Some(ledger) = &self.ledger {
+            ledger.note_hostname(&capacity.hostname);
+        }
         let req = HeartbeatRequest {
             capacity,
             caps: self.advertised_caps(),
@@ -677,6 +686,12 @@ impl Drone {
     /// The caps sent to the queen. With local admission on, the memory cap is
     /// the local budget (or the owner's cap if lower) less what local tokens
     /// hold: the queen cannot see those builds, so it is shown less room.
+    /// The per-class caps are how many of each class the budget holds (or
+    /// the owner's cap if lower): the queen charges a class by its own
+    /// table, which may be smaller than this host reserves for it.
+    ///
+    /// Caps only make a grant that does not fit yet rare. What keeps memory
+    /// from being promised twice is [`reserve_memory`].
     fn advertised_caps(&self) -> crate::allocator::HostCaps {
         let mut caps = self.cfg.host_caps();
         if let Some(ledger) = &self.ledger {
@@ -684,6 +699,12 @@ impl Drone {
             let cap = caps.max_mem_mib.map_or(budget, |owner| owner.min(budget));
             // Never 0: the queen reads that as an invalid cap, not "full".
             caps.max_mem_mib = Some(cap.saturating_sub(ledger.token_reserved_mib()).max(1));
+            for (class, fit) in ledger.budget().class_caps() {
+                caps.max_class_leases
+                    .entry(class)
+                    .and_modify(|owner| *owner = (*owner).min(fit))
+                    .or_insert(fit);
+            }
         }
         caps
     }
@@ -708,16 +729,9 @@ impl Drone {
             tracing::warn!("no free slot for {id}; leaving it unstarted");
             return None;
         };
-        let reservation = self.ledger.as_ref().and_then(|ledger| {
-            ledger.reserve_placed(
-                id,
-                class,
-                if unit { "work unit" } else { "runner lease" },
-                time::OffsetDateTime::now_utc().unix_timestamp(),
-            )
-        });
         Some(LeaseContext {
-            reservation,
+            ledger: self.ledger.clone(),
+            class,
             cfg: Arc::clone(&self.cfg),
             host: Arc::clone(&self.host),
             cpu_meter: Arc::clone(&self.cpu_meter),
@@ -1115,12 +1129,60 @@ struct LeaseContext {
     guard_killed: Arc<Mutex<HashSet<String>>>,
     /// The job user's groups without `docker` (see `docker_proxy`).
     groups_without_docker: Option<Vec<u32>>,
-    /// This job's memory reservation and job share, with local admission on.
-    /// Declared before the slot and `held`, so it is released first.
-    reservation: Option<admission::Reservation>,
+    /// The host's reservations, with local admission on; the job takes its
+    /// own through [`reserve_memory`] before it starts.
+    ledger: Option<Arc<admission::Ledger>>,
+    /// The class the queen placed this job as.
+    class: Class,
     /// Dropped before `held`, so the slot is free whenever the id is.
     slot: SlotGuard,
     held: HeldGuard,
+}
+
+/// How a placed job's wait for its memory ended.
+enum Memory {
+    /// Reserved (or local admission is off): the job may start.
+    Held(Option<admission::Reservation>),
+    /// The drone is shutting down.
+    Aborted,
+    /// The queen cancelled or preempted the job while it waited.
+    Cancelled,
+}
+
+/// Take the job's memory reservation, waiting for it if a local token or a
+/// larger reservation than the queen assumed has the room. The job is
+/// already acknowledged (it is in `held`), so the queen sees it as started
+/// and counts no failed attempt; it simply has not begun to build. While it
+/// waits no local token is granted, and `on_wait` is told why once.
+async fn reserve_memory(
+    ctx: &LeaseContext,
+    id: &str,
+    label: &str,
+    on_wait: impl FnOnce(&admission::Blocked),
+) -> Memory {
+    let Some(ledger) = &ctx.ledger else {
+        return Memory::Held(None);
+    };
+    let now = || time::OffsetDateTime::now_utc().unix_timestamp();
+    let blocked = match ledger.reserve_placed(id, ctx.class, label, now()) {
+        Ok(reservation) => return Memory::Held(Some(reservation)),
+        Err(blocked) => blocked,
+    };
+    tracing::info!("{id} ({}) waits for memory: {blocked}", ctx.class);
+    on_wait(&blocked);
+    let _waiting = ledger.placed_waiter(id);
+    loop {
+        // Each arm is cancel-safe: a sleep, and two watch receivers that are
+        // cloned per pass and only read.
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = units::raised(ctx.abort.clone()) => return Memory::Aborted,
+            () = units::raised(ctx.preempt.clone()) => return Memory::Cancelled,
+        }
+        if let Ok(reservation) = ledger.reserve_placed(id, ctx.class, label, now()) {
+            return Memory::Held(Some(reservation));
+        }
+    }
 }
 
 /// Sample the host for this lease's diagnostics. Never fails the lease.
@@ -1296,6 +1358,13 @@ async fn start_docker_endpoint(
 async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
     // Held for the whole lease: cache garbage collection waits for it.
     let lease_guard = ctx.caches.begin_lease().await;
+    // The runner starts once the lease's memory is reserved. A shutdown or a
+    // preemption while it waits falls through: the runner start below sees
+    // the same switches and ends the lease the usual way.
+    let _memory = match reserve_memory(&ctx, &grant.lease_id, "runner lease", |_| {}).await {
+        Memory::Held(reservation) => reservation,
+        Memory::Aborted | Memory::Cancelled => None,
+    };
     // Refresh stale git mirrors and learn the shared cache environment. Cache
     // trouble never blocks a job; it just runs without the speedup.
     let slot = ctx.slot.index();

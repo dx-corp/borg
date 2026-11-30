@@ -69,6 +69,10 @@ pub struct RunOptions {
     pub remote_only: bool,
     /// Write a JSON execution result separately from command output.
     pub result_file: Option<PathBuf>,
+    /// While the unit is queued, read the queen's placement record for it
+    /// and stop waiting when no host can take it as things stand (see
+    /// [`crate::explain::unplaceable`]).
+    pub give_up_unplaceable: bool,
     pub argv: Vec<String>,
 }
 
@@ -329,6 +333,10 @@ async fn upload_bundle(q: &Remote<'_>, dir: &Path, tree: &str, unit: &str) -> Re
     }
 }
 
+/// How often a queued unit's placement record is read for
+/// [`RunOptions::give_up_unplaceable`].
+const UNPLACEABLE_CHECK_EVERY: Duration = Duration::from_secs(20);
+
 /// Why a remote attempt did not produce the command's result.
 enum Fallback {
     /// Run it here, with this reason on stderr.
@@ -448,9 +456,13 @@ impl RunResult {
 /// or reused a receipt). `Err` says why the fleet produced no result; the
 /// caller decides what, if anything, runs instead. `borg cargo` uses this so
 /// its fallback can take a local admission token first.
-pub async fn fleet_only(opts: &RunOptions, out: &mut dyn Write) -> Result<RunResult, String> {
+pub async fn fleet_only(
+    opts: &RunOptions,
+    out: &mut dyn Write,
+    reuse_only: bool,
+) -> Result<RunResult, String> {
     let mut result = RunResult::unstarted(opts);
-    match remote(opts, out, &mut result).await {
+    match remote(opts, out, &mut result, reuse_only).await {
         Ok(code) => {
             result.exit_code = code;
             Ok(result)
@@ -477,7 +489,7 @@ pub async fn run(opts: &RunOptions, out: &mut dyn Write) -> i32 {
         }
     };
     let mut result = RunResult::unstarted(opts);
-    result.exit_code = match remote(opts, out, &mut result).await {
+    result.exit_code = match remote(opts, out, &mut result, false).await {
         Ok(code) => code,
         Err(Fallback::Local(why)) => {
             result.infrastructure_error = Some(why.clone());
@@ -514,6 +526,7 @@ async fn remote(
     opts: &RunOptions,
     out: &mut dyn Write,
     result: &mut RunResult,
+    reuse_only: bool,
 ) -> Result<i32, Fallback> {
     let local = |why: &str| Fallback::Local(why.to_owned());
     let (Some(base), Some(token)) = (&opts.queen, &opts.token) else {
@@ -546,7 +559,11 @@ async fn remote(
     });
     let resp = q
         .http
-        .post(q.url("/v1/units"))
+        .post(q.url(if reuse_only {
+            "/v1/units/reuse"
+        } else {
+            "/v1/units"
+        }))
         .bearer_auth(q.token.expose())
         .timeout(Duration::from_secs(10))
         .json(&body)
@@ -634,6 +651,7 @@ async fn remote(
     let mut offset: u64 = 0;
     let mut running = result.execution == "remote";
     let mut unreachable_since: Option<Instant> = None;
+    let mut explained_at = Instant::now();
     loop {
         let poll = q
             .http
@@ -764,6 +782,24 @@ async fn remote(
                     "no drone took it within {}s",
                     opts.wait_secs
                 )));
+            }
+            "queued"
+                if opts.give_up_unplaceable
+                    && !running
+                    && explained_at.elapsed() >= UNPLACEABLE_CHECK_EVERY =>
+            {
+                explained_at = Instant::now();
+                // A record the queen will not show (another client's unit
+                // this one joined) or cannot be reached for decides nothing.
+                if let Ok(explanation) =
+                    crate::explain::fetch(base, &sub.unit_id, Some(token)).await
+                    && let Some(why) = crate::explain::unplaceable(&explanation)
+                {
+                    q.cancel_created(&sub.unit_id, created).await;
+                    return Err(Fallback::Local(format!(
+                        "no host can take it as things stand ({why})"
+                    )));
+                }
             }
             _ => {}
         }

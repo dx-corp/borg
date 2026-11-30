@@ -233,6 +233,16 @@ async fn a_unit_is_placed_run_logged_finished_and_then_served_as_a_receipt() {
     let r = Rig::new(json!({})).await;
     let d1 = r.drone("d1").await;
 
+    let reuse = || async {
+        r.h.http
+            .post(format!("{}/v1/units/reuse", r.h.url))
+            .bearer_auth(&r.client)
+            .json(&r.unit(json!({})))
+            .send()
+            .await
+            .unwrap()
+    };
+    assert_eq!(reuse().await.status(), 404);
     let (code, sub) = r.submit(&r.unit(json!({}))).await;
     assert_eq!((code, sub["outcome"].as_str()), (201, Some("new")), "{sub}");
     let id = sub["unit_id"].as_str().unwrap().to_owned();
@@ -307,17 +317,20 @@ async fn a_unit_is_placed_run_logged_finished_and_then_served_as_a_receipt() {
     assert_eq!((code, again["outcome"].as_str()), (200, Some("receipt")));
     assert_eq!(again["unit_id"], id.as_str());
     assert_eq!(again["receipt"]["exit_code"], 0);
+    let from_lookup = reuse().await;
+    assert_eq!(from_lookup.status(), 200);
+    assert_eq!(from_lookup.json::<Value>().await.unwrap(), again);
     // A different tree is new work.
     let other = r.unit(json!({"tree_sha": "f".repeat(40)}));
     assert_eq!(r.submit(&other).await.1["outcome"], "new");
 
     let metrics = r.h.metrics().await;
     assert!(
-        metrics.contains("borg_unit_receipt_hits_total 1"),
+        metrics.contains("borg_unit_receipt_hits_total 2"),
         "{metrics}"
     );
     assert!(metrics.contains("borg_units{state=\"done\"} 1"));
-    assert_eq!(r.h.status().await["units"]["receipt_hits"], 1);
+    assert_eq!(r.h.status().await["units"]["receipt_hits"], 2);
 }
 
 #[tokio::test]
