@@ -99,21 +99,50 @@ pub fn env_facts(host: &dyn Host, now: i64) -> EnvFacts {
 /// cgroup. A container's node is read separately; see
 /// [`crate::drone::hostview`].
 fn mem_psi_pm(host: &dyn Host) -> Option<u16> {
+    if host.os() == "macos" {
+        return macos_memory_pressure_pm(host);
+    }
     ["/proc/pressure/memory", "/sys/fs/cgroup/memory.pressure"]
         .iter()
         .filter_map(|path| parse_psi_some_avg10_pm(&host.read_to_string(Path::new(path))?))
         .max()
 }
 
+/// macOS has no PSI. The kernel's own memory pressure level
+/// (`kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical)
+/// is reported on the PSI scale the queen's thresholds use: normal is 0,
+/// warning sits between the default light-only (100) and hard (250)
+/// thresholds, and critical is the maximum.
+pub(crate) const MACOS_PRESSURE_WARNING_PM: u16 = 150;
+
+fn macos_memory_pressure_pm(host: &dyn Host) -> Option<u16> {
+    match host
+        .run("sysctl", &["-n", "kern.memorystatus_vm_pressure_level"])?
+        .trim()
+    {
+        "1" => Some(0),
+        "2" => Some(MACOS_PRESSURE_WARNING_PM),
+        "4" => Some(1000),
+        _ => None,
+    }
+}
+
+/// The 1-minute load average: `/proc/loadavg` on Linux, `sysctl -n
+/// vm.loadavg` (`{ 3.21 2.97 2.80 }`) on macOS.
+fn load_1m(host: &dyn Host) -> Option<f64> {
+    let text = if host.os() == "macos" {
+        host.run("sysctl", &["-n", "vm.loadavg"])?
+    } else {
+        host.read_to_string(Path::new("/proc/loadavg"))?
+    };
+    text.split_whitespace()
+        .find_map(|field| field.parse::<f64>().ok())
+        .filter(|l| l.is_finite() && *l >= 0.0)
+}
+
 /// The 1-minute load average per usable CPU, in permille.
-fn load_per_cpu_pm(host: &dyn Host) -> Option<u32> {
-    let load = host
-        .read_to_string(Path::new("/proc/loadavg"))?
-        .split_whitespace()
-        .next()?
-        .parse::<f64>()
-        .ok()
-        .filter(|l| l.is_finite() && *l >= 0.0)?;
+pub(crate) fn load_per_cpu_pm(host: &dyn Host) -> Option<u32> {
+    let load = load_1m(host)?;
     let cpus = f64::from(host.available_parallelism()?.max(1));
     Some((load / cpus * 1000.0).round().min(f64::from(u32::MAX)) as u32)
 }
@@ -188,7 +217,40 @@ impl ToolsCache {
 }
 
 pub(crate) fn mem_available_mib(host: &dyn Host) -> Option<u64> {
+    if host.os() == "macos" {
+        return parse_vm_stat_available_mib(&host.run("vm_stat", &[])?);
+    }
     meminfo_available_mib(host, Path::new("/proc/meminfo"))
+}
+
+/// Memory macOS can hand out without swapping, from `vm_stat`: the free,
+/// inactive and speculative pages times the page size the header names.
+/// Inactive pages are reclaimable file cache and idle anonymous memory, as in
+/// Linux `MemAvailable`. `None` unless the page size and all three counts
+/// parse, so a changed format reads as "not measured", never as zero.
+fn parse_vm_stat_available_mib(text: &str) -> Option<u64> {
+    let page_bytes = text
+        .lines()
+        .next()?
+        .split_once("page size of ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()
+        .filter(|bytes| *bytes > 0)?;
+    let pages = |name: &str| {
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == name)
+                .then(|| value.trim().trim_end_matches('.').parse::<u64>().ok())
+                .flatten()
+        })
+    };
+    let available = pages("Pages free")?
+        .checked_add(pages("Pages inactive")?)?
+        .checked_add(pages("Pages speculative")?)?;
+    Some(available.checked_mul(page_bytes)? / (1024 * 1024))
 }
 
 /// `MemAvailable` in MiB from a `meminfo` file at `path`.
@@ -302,7 +364,7 @@ fn is_vm(host: &dyn Host) -> bool {
 
 /// Total memory in MiB, clamped by any cgroup limit (LXC and containers
 /// report the host's `MemTotal` unless lxcfs is mounted).
-fn mem_mib(host: &dyn Host) -> Option<u64> {
+pub(crate) fn mem_mib(host: &dyn Host) -> Option<u64> {
     let total = if host.os() == "macos" {
         host.run("sysctl", &["-n", "hw.memsize"])?
             .parse::<u64>()
@@ -413,14 +475,13 @@ mod tests {
             path.to_str().is_some_and(|p| self.files.contains_key(p))
         }
         fn run(&self, program: &str, args: &[&str]) -> Option<String> {
-            let key = if program == "df" {
-                args.last()
-                    .copied()
-                    .filter(|path| self.commands.contains_key(path))
-                    .unwrap_or(program)
-            } else {
-                program
-            };
+            // A command is looked up by its last argument first (a `df`
+            // path, a `sysctl` key), then by its program name.
+            let key = args
+                .last()
+                .copied()
+                .filter(|arg| self.commands.contains_key(arg))
+                .unwrap_or(program);
             self.commands.get(key).map(|s| (*s).to_owned())
         }
         fn os(&self) -> &'static str {
@@ -722,6 +783,71 @@ mod tests {
         };
         h.commands.insert("sysctl", "17179869184");
         assert_eq!(mem_mib(&h), Some(16384));
+    }
+
+    /// `vm_stat` on a 128 GiB Apple Silicon Mac (16 KiB pages).
+    const VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+        Pages free:                                   879946.\n\
+        Pages active:                                3048311.\n\
+        Pages inactive:                              2985008.\n\
+        Pages speculative:                             61022.\n\
+        Pages wired down:                             515200.\n\
+        Pages purgeable:                               16666.\n";
+
+    fn macos() -> FakeHost {
+        FakeHost {
+            os: "macos",
+            cpus: Some(16),
+            ..FakeHost::default()
+        }
+    }
+
+    #[test]
+    fn macos_reports_load_available_memory_and_pressure_without_procfs() {
+        let mut h = macos();
+        h.commands.insert("vm.loadavg", "{ 57.25 72.90 71.38 }");
+        h.commands.insert("vm_stat", VM_STAT);
+        h.commands
+            .insert("kern.memorystatus_vm_pressure_level", "2");
+        let facts = env_facts(&h, 7);
+        // 57.25 runnable over 16 CPUs.
+        assert_eq!(facts.load_per_cpu_pm, Some(3578));
+        // (879946 + 2985008 + 61022) pages of 16 KiB.
+        assert_eq!(facts.mem_available_mib, Some(61343));
+        assert_eq!(facts.mem_psi_some_avg10_pm, Some(MACOS_PRESSURE_WARNING_PM));
+        // No PSI on macOS: admission falls back to the load estimate.
+        assert_eq!(facts.cpu_psi_some_avg10_pm, None);
+    }
+
+    #[test]
+    fn macos_pressure_levels_map_onto_the_psi_scale() {
+        let level = |v: &'static str| {
+            let mut h = macos();
+            h.commands.insert("kern.memorystatus_vm_pressure_level", v);
+            mem_psi_pm(&h)
+        };
+        assert_eq!(level("1"), Some(0));
+        assert_eq!(level("2\n"), Some(150));
+        assert_eq!(level("4"), Some(1000));
+        // An unknown level is "not measured", never "fine".
+        assert_eq!(level("3"), None);
+        assert_eq!(mem_psi_pm(&macos()), None);
+    }
+
+    #[test]
+    fn an_unreadable_vm_stat_is_not_measured_rather_than_zero() {
+        assert_eq!(parse_vm_stat_available_mib(""), None);
+        assert_eq!(
+            parse_vm_stat_available_mib("Mach Virtual Memory Statistics:\nPages free: 1.\n"),
+            None
+        );
+        // A count missing from the output leaves the whole reading unknown.
+        let partial = VM_STAT.replace("Pages speculative", "Pages guessed");
+        assert_eq!(parse_vm_stat_available_mib(&partial), None);
+        let mut h = macos();
+        h.commands.insert("vm_stat", "garbage");
+        assert_eq!(mem_available_mib(&h), None);
+        assert_eq!(load_per_cpu_pm(&h), None);
     }
 
     #[test]

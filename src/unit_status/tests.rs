@@ -1,0 +1,164 @@
+use serde_json::json;
+
+use super::*;
+use crate::classes::{Class, Scope};
+use crate::drone::admission::{
+    Blocked, HolderKind, Holding, Live, LocalAdmissionSettings, Waiting,
+};
+
+const NOW: i64 = 1_800_000_000;
+
+fn fleet() -> Value {
+    json!({
+        "enabled": true,
+        "counts": {"queued": 2, "leased": 0, "running": 1, "done": 9, "failed": 0},
+        "joins": 5,
+        "receipt_hits": 3,
+        "oldest_queued_age_secs": 754,
+        "recent": [
+            {"id": "u-run", "state": "running", "class": "heavy", "scope": "main",
+             "drone": "mac-studio", "created_at": NOW - 400, "started_at": NOW - 95,
+             "argv": ["/usr/bin/env", "CARGO_INCREMENTAL=0", "/bin/sh", "-c", "cd", "borg-cargo",
+                      "rust", "/nix/bin/cargo", "clippy", "-p", "platform-api-legacy", "--all-targets"]},
+            {"id": "u-wait", "state": "queued", "class": "heavy", "scope": "pr",
+             "created_at": NOW - 754, "argv": ["make", "lint"]},
+            {"id": "u-bundle", "state": "queued", "class": "light", "scope": "pr",
+             "created_at": NOW - 4, "awaiting_bundle": true, "argv": ["true"]},
+            {"id": "u-old", "state": "done", "class": "light", "scope": "pr",
+             "created_at": NOW - 9000, "argv": ["true"]},
+        ],
+        "not_admitted": [
+            {"unit_id": "u-wait", "drone": "mac-studio", "why": "toolchain 1.95.0 is not installed"},
+        ],
+    })
+}
+
+fn local() -> LedgerStatus {
+    let budget = LocalAdmissionSettings {
+        mem_budget_mib: Some(102_400),
+        jobs_budget: Some(16),
+        ..LocalAdmissionSettings::default()
+    }
+    .resolve(131_072, 16);
+    LedgerStatus {
+        budget,
+        reserved_mem_mib: 28_672,
+        jobs_in_use: 8,
+        running: vec![Holding {
+            id: "t-3".into(),
+            kind: HolderKind::Token,
+            class: Class::Heavy,
+            mem_mib: 28_672,
+            jobs: 8,
+            label: "cargo test -p platform-api-legacy --lib".into(),
+            since: NOW - 3700,
+        }],
+        waiting: vec![Waiting {
+            id: "t-4".into(),
+            class: Class::Medium,
+            scope: Scope::Main,
+            label: "cargo build -p borg".into(),
+            since: NOW - 62,
+            reason: Some(Blocked::MemoryAvailable {
+                available_mib: 9000,
+                need_mib: 20_480,
+            }),
+        }],
+        live: Live {
+            mem_available_mib: Some(9000),
+            load_per_cpu_pm: Some(1810),
+            mem_pressure_pm: None,
+        },
+        fleet_ready_age_secs: Some(4),
+    }
+}
+
+#[test]
+fn the_report_shows_queued_and_running_with_waits_and_every_reason_not_admitted() {
+    let report = UnitsReport {
+        now: NOW,
+        queen: Source::Answered(fleet()),
+        explained: vec![(
+            "u-wait".into(),
+            "needs 6 vCPU / 20480 MiB; mac-studio: 4096 MiB and 2 vCPU free, [Memory]".into(),
+        )],
+        local: Source::Answered(local()),
+    };
+    assert_eq!(
+        render_text(&report),
+        "\
+fleet: 2 queued, 0 placed, 1 running; oldest queued 12m34s; since the queen started 5 joined a running unit and 3 reused a receipt
+  u-run  heavy main  running 1m35s on mac-studio (waited 5m05s)  cargo clippy -p platform-api-legacy --all-targets
+  u-wait  heavy pr  queued 12m34s  make lint
+      not admitted on mac-studio: toolchain 1.95.0 is not installed
+      last placement pass: needs 6 vCPU / 20480 MiB; mac-studio: 4096 MiB and 2 vCPU free, [Memory]
+  u-bundle  light pr  queued 4s  true
+      not admitted: waiting for the client to upload the tree
+this host: 28672 of 102400 MiB reserved, 8 of 16 compiler jobs; 1 running, 1 waiting
+  the queen can place units here (last answer 4s ago)
+  available memory 9000 MiB, load per CPU 1810 permille, memory pressure not measured permille
+  t-3  heavy  running 1h01m  28672 MiB, 8 jobs  cargo test -p platform-api-legacy --lib
+  t-4  medium main  waiting 1m02s  cargo build -p borg
+      not admitted: host memory: 9000 MiB available, this needs 20480 MiB free
+"
+    );
+}
+
+#[test]
+fn a_source_that_did_not_answer_is_named_instead_of_shown_empty() {
+    let report = UnitsReport {
+        now: NOW,
+        queen: Source::Unavailable("GET http://queen/status: connection refused".into()),
+        explained: Vec::new(),
+        local: Source::Unavailable("no drone answers on /run/a.sock: not found".into()),
+    };
+    assert_eq!(
+        render_text(&report),
+        "fleet: the queen did not answer (GET http://queen/status: connection refused)\n\
+         this host: no local admission (no drone answers on /run/a.sock: not found)\n"
+    );
+    let off = UnitsReport {
+        queen: Source::Answered(json!({"enabled": false, "counts": {}})),
+        local: Source::NotConfigured,
+        ..report.clone()
+    };
+    assert_eq!(
+        render_text(&off),
+        "fleet: work units are off on this queen\n"
+    );
+    let unset = UnitsReport {
+        queen: Source::NotConfigured,
+        local: Source::NotConfigured,
+        ..report
+    };
+    assert_eq!(
+        render_text(&unset),
+        "fleet: no queen configured (--queen or BORG_QUEEN)\n"
+    );
+}
+
+#[test]
+fn a_long_command_is_clipped_and_a_plain_one_is_shown_whole() {
+    let long: Vec<String> = std::iter::once("cargo".to_owned())
+        .chain((0..40).map(|i| format!("--flag-{i}")))
+        .collect();
+    let shown = command(&json!({"argv": long}));
+    assert_eq!(shown.chars().count(), 96);
+    assert!(shown.ends_with("..."));
+    assert_eq!(command(&json!({"argv": ["make", "lint"]})), "make lint");
+    assert_eq!(command(&json!({})), "");
+}
+
+#[tokio::test]
+async fn collecting_without_a_queen_or_a_drone_still_reports_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = collect(None, None, &dir.path().join("none.sock")).await;
+    assert!(matches!(report.queen, Source::NotConfigured));
+    assert!(matches!(report.local, Source::Unavailable(_)));
+    assert!(report.explained.is_empty());
+}
+
+#[test]
+fn an_explanation_with_no_retained_decision_says_nothing() {
+    assert_eq!(why_not_placed(&Explanation::new("u-1", Vec::new())), None);
+}

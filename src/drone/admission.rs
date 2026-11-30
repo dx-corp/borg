@@ -1,0 +1,1067 @@
+//! Local admission: memory reservations and job shares for builds on one host.
+//!
+//! The queen admits work units by class against the drone's caps, but a host
+//! where people and agents also build by hand has work the queen never sees.
+//! On the build Mac (16 cores, 128 GiB), 10 to 20 agents each ran `cargo`
+//! with nothing between them: load 50 to 500, an out-of-memory kill, and
+//! 40 to 60 minute waits (2026-11-30). A `platform_api`-sized build peaks near
+//! 14 GiB per `rustc` and runs several at once, so the count of builds says
+//! little; their summed memory decides whether the host survives.
+//!
+//! With `local_admission.enabled`, the drone keeps one ledger for everything
+//! it lets run:
+//!
+//! * **Work units and leases** the queen placed reserve their class's memory for as long
+//!   as they run. The queen has already admitted them, so the ledger records
+//!   them without refusing; the drone lowers the memory cap it advertises by
+//!   what local tokens hold, so the queen does not place into that room.
+//! * **Local tokens** are for commands that must run in the caller's own
+//!   checkout (`borg cargo` for `build`, `run` and `test`, or any gated
+//!   subcommand when the queen cannot be reached). A client connects to
+//!   `local_admission.socket`, asks for a class and waits. A token is granted
+//!   in order (`deploy`, `main`, `pr`; oldest first within a scope) once its
+//!   reservation fits the budget and the host has the memory. The token is the
+//!   open connection: it is released when the client closes it or dies, so a
+//!   killed build never leaks capacity.
+//!
+//! Each holder is also told how many compiler jobs to run
+//! (`CARGO_BUILD_JOBS`): what is left of `jobs_budget`, within the class's
+//! range. The first heavy build gets its class maximum, later ones the
+//! remainder and never less than the class minimum, so the sum stays near
+//! the budget instead of each build starting one `rustc` per core.
+//!
+//! Admission reserves; it does not enforce. macOS has no cgroups, so a build
+//! that uses more than its class reserved is not stopped (see
+//! [`crate::drone::memlimit`], Linux only).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::classes::{Class, Scope};
+use crate::probe::Host;
+
+/// Longest request line a client may send.
+const MAX_REQUEST_BYTES: u64 = 4096;
+/// How often a waiting request is looked at again.
+const RETRY_EVERY: Duration = Duration::from_secs(1);
+/// A waiting client hears from the drone at least this often.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
+/// How long one reading of the host's memory and load is reused.
+const LIVE_TTL: Duration = Duration::from_secs(2);
+/// A holder this young has not reached its peak memory yet, so its whole
+/// reservation is still kept out of the host's available memory.
+const RAMP_SECS: i64 = 120;
+/// Longest socket path accepted: macOS allows 103 bytes (`SUN_LEN`), Linux 107.
+const MAX_SOCKET_PATH: usize = 103;
+/// Longest label kept for a holder or a waiter.
+const MAX_LABEL: usize = 160;
+
+/// What one class reserves while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassReservation {
+    /// Memory held out of the budget, MiB: the build's expected peak.
+    pub mem_mib: u64,
+    /// Fewest compiler jobs a holder is told to run.
+    pub min_jobs: u32,
+    /// Most compiler jobs a holder is told to run.
+    pub max_jobs: u32,
+}
+
+impl ClassReservation {
+    /// A `platform_api`-sized build is heavy: two 14 GiB `rustc` at once
+    /// (the library and its test harness under `--all-targets`).
+    pub fn default_for(class: Class) -> Self {
+        match class {
+            Class::Light => Self {
+                mem_mib: 4096,
+                min_jobs: 2,
+                max_jobs: 4,
+            },
+            Class::Medium => Self {
+                mem_mib: 12288,
+                min_jobs: 2,
+                max_jobs: 6,
+            },
+            Class::Heavy => Self {
+                mem_mib: 28672,
+                min_jobs: 4,
+                max_jobs: 8,
+            },
+        }
+    }
+}
+
+/// The `local_admission` block of the drone config; off by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalAdmissionSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Unix socket local clients ask for tokens on. Unset: units are still
+    /// accounted, but no local token is served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// Memory all holders together may reserve, MiB. Default: 80% of the
+    /// host's memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_budget_mib: Option<u64>,
+    /// Compiler jobs shared by all holders. Default: the host's CPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs_budget: Option<u32>,
+    /// Memory that must stay available beyond a new holder's reservation,
+    /// MiB. Default 8192.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_mem_mib: Option<u64>,
+    /// While something is already admitted, a new local token waits when the
+    /// 1-minute load per CPU is above this (permille; 2000 is two runnable
+    /// tasks per CPU). Default 2000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_load_per_cpu_pm: Option<u32>,
+    /// Per-class reservations; an omitted class keeps its default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub classes: BTreeMap<Class, ClassReservation>,
+}
+
+impl LocalAdmissionSettings {
+    pub fn is_off(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(path) = &self.socket {
+            if !path.is_absolute() {
+                return Err("local_admission.socket must be an absolute path".to_owned());
+            }
+            if path.as_os_str().len() > MAX_SOCKET_PATH {
+                return Err(format!(
+                    "local_admission.socket is longer than {MAX_SOCKET_PATH} bytes, the most a Unix socket path can be on every supported host"
+                ));
+            }
+        }
+        if self.mem_budget_mib == Some(0) || self.jobs_budget == Some(0) {
+            return Err(
+                "local_admission.mem_budget_mib and jobs_budget must be at least 1".to_owned(),
+            );
+        }
+        for (class, r) in &self.classes {
+            if r.mem_mib == 0 || r.min_jobs == 0 || r.min_jobs > r.max_jobs {
+                return Err(format!(
+                    "local_admission.classes.{class} needs mem_mib >= 1 and 1 <= min_jobs <= max_jobs"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The settings with every default filled in for a host of `mem_mib` and
+    /// `cpus`.
+    pub fn resolve(&self, mem_mib: u64, cpus: u32) -> Budget {
+        Budget {
+            mem_budget_mib: self.mem_budget_mib.unwrap_or(mem_mib / 5 * 4).max(1),
+            jobs_budget: self.jobs_budget.unwrap_or(cpus).max(1),
+            min_free_mem_mib: self.min_free_mem_mib.unwrap_or(8192),
+            max_load_per_cpu_pm: self.max_load_per_cpu_pm.unwrap_or(2000),
+            classes: Class::ALL
+                .iter()
+                .map(|&class| {
+                    (
+                        class,
+                        self.classes
+                            .get(&class)
+                            .copied()
+                            .unwrap_or_else(|| ClassReservation::default_for(class)),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Resolved budgets; see [`LocalAdmissionSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Budget {
+    pub mem_budget_mib: u64,
+    pub jobs_budget: u32,
+    pub min_free_mem_mib: u64,
+    pub max_load_per_cpu_pm: u32,
+    pub classes: BTreeMap<Class, ClassReservation>,
+}
+
+impl Budget {
+    fn class(&self, class: Class) -> ClassReservation {
+        self.classes
+            .get(&class)
+            .copied()
+            .unwrap_or_else(|| ClassReservation::default_for(class))
+    }
+}
+
+/// What the host measured just now. `None` is "not measured", never "fine":
+/// an unmeasured fact blocks nothing, and the budget alone decides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Live {
+    pub mem_available_mib: Option<u64>,
+    pub load_per_cpu_pm: Option<u32>,
+    /// Memory pressure on the PSI scale (permille); see
+    /// [`crate::probe::env_facts`].
+    pub mem_pressure_pm: Option<u16>,
+}
+
+impl Live {
+    /// Read the host. Runs probe commands: call it off the async runtime.
+    pub fn read(host: &dyn Host) -> Self {
+        let facts = crate::probe::env_facts(host, 0);
+        Self {
+            mem_available_mib: facts.mem_available_mib,
+            load_per_cpu_pm: facts.load_per_cpu_pm,
+            mem_pressure_pm: facts.mem_psi_some_avg10_pm,
+        }
+    }
+}
+
+/// Memory pressure from which no new token is granted (the queen's default
+/// `mem_psi_hard_pm`).
+const PRESSURE_HARD_PM: u16 = 250;
+/// Memory pressure from which only light tokens are granted (the queen's
+/// default `mem_psi_light_only_pm`).
+const PRESSURE_LIGHT_ONLY_PM: u16 = 100;
+
+/// Why a local token is not granted yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "blocked", rename_all = "snake_case")]
+pub enum Blocked {
+    /// Requests ahead of this one are still waiting.
+    Behind { ahead: usize },
+    /// The reservation does not fit what is left of the memory budget.
+    MemoryBudget {
+        reserved_mib: u64,
+        need_mib: u64,
+        budget_mib: u64,
+    },
+    /// The host does not have the memory available right now.
+    MemoryAvailable { available_mib: u64, need_mib: u64 },
+    /// The operating system reports memory pressure.
+    MemoryPressure { pressure_pm: u16 },
+    /// The load average is above the limit while other work is admitted.
+    Load { load_per_cpu_pm: u32, max_pm: u32 },
+}
+
+impl fmt::Display for Blocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Behind { ahead } => write!(f, "{ahead} request(s) ahead in the queue"),
+            Self::MemoryBudget {
+                reserved_mib,
+                need_mib,
+                budget_mib,
+            } => write!(
+                f,
+                "memory budget: {reserved_mib} of {budget_mib} MiB reserved, this needs {need_mib} MiB"
+            ),
+            Self::MemoryAvailable {
+                available_mib,
+                need_mib,
+            } => write!(
+                f,
+                "host memory: {available_mib} MiB available, this needs {need_mib} MiB free"
+            ),
+            Self::MemoryPressure { pressure_pm } => {
+                write!(f, "host memory pressure is {pressure_pm} permille")
+            }
+            Self::Load {
+                load_per_cpu_pm,
+                max_pm,
+            } => write!(
+                f,
+                "load per CPU is {load_per_cpu_pm} permille (limit {max_pm}) while other builds run"
+            ),
+        }
+    }
+}
+
+/// Who holds a reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HolderKind {
+    /// A work unit or runner lease the queen placed here.
+    Placed,
+    /// A local token.
+    Token,
+}
+
+/// One reservation in the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holding {
+    pub id: String,
+    pub kind: HolderKind,
+    pub class: Class,
+    pub mem_mib: u64,
+    pub jobs: u32,
+    pub label: String,
+    /// Unix time the reservation was made.
+    pub since: i64,
+}
+
+/// One request waiting for a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub id: String,
+    pub class: Class,
+    pub scope: Scope,
+    pub label: String,
+    /// Unix time the request arrived.
+    pub since: i64,
+    /// Why it was not granted when last looked at.
+    pub reason: Option<Blocked>,
+}
+
+/// The ledger as `borg status --units` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerStatus {
+    pub budget: Budget,
+    pub reserved_mem_mib: u64,
+    pub jobs_in_use: u32,
+    pub running: Vec<Holding>,
+    pub waiting: Vec<Waiting>,
+    #[serde(default)]
+    pub live: Live,
+    /// Seconds since the queen last answered this drone while it was taking
+    /// work; `None` if it has not since the drone started. A client reads it
+    /// to tell whether a unit submitted now could be placed here.
+    #[serde(default)]
+    pub fleet_ready_age_secs: Option<u64>,
+}
+
+/// A drone heard from the queen within this long can be given a unit.
+pub const FLEET_READY_MAX_AGE_SECS: u64 = 90;
+
+impl LedgerStatus {
+    /// Whether the queen could place a unit on this drone now.
+    pub fn fleet_ready(&self) -> bool {
+        self.fleet_ready_age_secs
+            .is_some_and(|age| age <= FLEET_READY_MAX_AGE_SECS)
+    }
+}
+
+#[derive(Debug)]
+struct Waiter {
+    seq: u64,
+    class: Class,
+    scope: Scope,
+    label: String,
+    since: i64,
+    reason: Option<Blocked>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    holdings: BTreeMap<String, Holding>,
+    waiting: Vec<Waiter>,
+    next_seq: u64,
+}
+
+impl State {
+    fn reserved_mib(&self) -> u64 {
+        self.holdings
+            .values()
+            .fold(0u64, |sum, h| sum.saturating_add(h.mem_mib))
+    }
+
+    fn jobs_in_use(&self) -> u32 {
+        self.holdings
+            .values()
+            .fold(0u32, |sum, h| sum.saturating_add(h.jobs))
+    }
+}
+
+/// The compiler jobs a new holder of `class` runs: what is left of the jobs
+/// budget, never under the class minimum or over its maximum.
+fn job_share(budget: &Budget, class: Class, jobs_in_use: u32) -> u32 {
+    let r = budget.class(class);
+    budget
+        .jobs_budget
+        .saturating_sub(jobs_in_use)
+        .clamp(r.min_jobs, r.max_jobs)
+}
+
+/// The decision for a new local token of `class`, given what is already
+/// reserved and what the host measured. Pure: the tests drive it directly.
+///
+/// An empty ledger never blocks on the budget or on load: a class larger
+/// than the budget must still be able to run alone, and load that none of
+/// our holders made (builds outside the gate) must not hold every build
+/// back. Memory that is not available blocks even then, because admitting
+/// into it is what ends in an out-of-memory kill.
+fn decide(
+    budget: &Budget,
+    holdings: &BTreeMap<String, Holding>,
+    class: Class,
+    live: &Live,
+    now: i64,
+) -> Result<(), Blocked> {
+    let need = budget.class(class).mem_mib;
+    let reserved = holdings
+        .values()
+        .fold(0u64, |sum, h| sum.saturating_add(h.mem_mib));
+    if !holdings.is_empty() && reserved.saturating_add(need) > budget.mem_budget_mib {
+        return Err(Blocked::MemoryBudget {
+            reserved_mib: reserved,
+            need_mib: need,
+            budget_mib: budget.mem_budget_mib,
+        });
+    }
+    if let Some(pressure_pm) = live.mem_pressure_pm
+        && (pressure_pm >= PRESSURE_HARD_PM
+            || (pressure_pm >= PRESSURE_LIGHT_ONLY_PM && class != Class::Light))
+    {
+        return Err(Blocked::MemoryPressure { pressure_pm });
+    }
+    if let Some(available_mib) = live.mem_available_mib {
+        // Holders still ramping up have not taken their memory yet.
+        let ramping = holdings
+            .values()
+            .filter(|h| now.saturating_sub(h.since) < RAMP_SECS)
+            .fold(0u64, |sum, h| sum.saturating_add(h.mem_mib));
+        let need_mib = need
+            .saturating_add(budget.min_free_mem_mib)
+            .saturating_add(ramping);
+        if available_mib < need_mib {
+            return Err(Blocked::MemoryAvailable {
+                available_mib,
+                need_mib,
+            });
+        }
+    }
+    if let Some(load_per_cpu_pm) = live.load_per_cpu_pm
+        && !holdings.is_empty()
+        && load_per_cpu_pm > budget.max_load_per_cpu_pm
+    {
+        return Err(Blocked::Load {
+            load_per_cpu_pm,
+            max_pm: budget.max_load_per_cpu_pm,
+        });
+    }
+    Ok(())
+}
+
+fn clip(label: &str) -> String {
+    label.chars().take(MAX_LABEL).collect()
+}
+
+/// The drone's reservations. Every method takes the one lock briefly and
+/// never across an await.
+#[derive(Debug)]
+pub struct Ledger {
+    budget: Budget,
+    state: Mutex<State>,
+    /// Unix time of the last heartbeat the queen answered while this drone
+    /// was taking work; 0 before the first.
+    fleet_ready_at: std::sync::atomic::AtomicI64,
+}
+
+/// A reservation; dropping it returns the memory and the jobs.
+#[derive(Debug)]
+pub struct Reservation {
+    ledger: Arc<Ledger>,
+    id: String,
+    jobs: u32,
+}
+
+impl Reservation {
+    /// Compiler jobs this holder runs (`CARGO_BUILD_JOBS`).
+    pub fn jobs(&self) -> u32 {
+        self.jobs
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.ledger.state.lock() {
+            state.holdings.remove(&self.id);
+        }
+    }
+}
+
+/// A place in the queue; dropping it gives the place up.
+#[derive(Debug)]
+pub struct Ticket {
+    ledger: Arc<Ledger>,
+    seq: u64,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.ledger.state.lock() {
+            state.waiting.retain(|w| w.seq != self.seq);
+        }
+    }
+}
+
+impl Ledger {
+    pub fn new(budget: Budget) -> Arc<Self> {
+        Arc::new(Self {
+            budget,
+            state: Mutex::default(),
+            fleet_ready_at: std::sync::atomic::AtomicI64::new(0),
+        })
+    }
+
+    /// The queen answered a heartbeat at `now` in which this drone was (or
+    /// was not) taking work.
+    pub fn note_heartbeat(&self, accepting: bool, now: i64) {
+        self.fleet_ready_at.store(
+            if accepting { now } else { 0 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// Record a work unit or lease the queen placed. Never refused: the queen
+    /// admitted it against the caps this drone advertised. `None` only if the
+    /// ledger's lock is poisoned.
+    pub fn reserve_placed(
+        self: &Arc<Self>,
+        id: &str,
+        class: Class,
+        label: &str,
+        now: i64,
+    ) -> Option<Reservation> {
+        let mut state = self.state.lock().ok()?;
+        let mem_mib = self.budget.class(class).mem_mib;
+        let reserved = state.reserved_mib();
+        if !state.holdings.is_empty()
+            && reserved.saturating_add(mem_mib) > self.budget.mem_budget_mib
+        {
+            tracing::warn!(
+                "{id} ({class}) takes local reservations to {} of {} MiB",
+                reserved.saturating_add(mem_mib),
+                self.budget.mem_budget_mib
+            );
+        }
+        let jobs = job_share(&self.budget, class, state.jobs_in_use());
+        state.holdings.insert(
+            id.to_owned(),
+            Holding {
+                id: id.to_owned(),
+                kind: HolderKind::Placed,
+                class,
+                mem_mib,
+                jobs,
+                label: clip(label),
+                since: now,
+            },
+        );
+        Some(Reservation {
+            ledger: Arc::clone(self),
+            id: id.to_owned(),
+            jobs,
+        })
+    }
+
+    /// Join the queue for a local token.
+    pub fn enqueue(
+        self: &Arc<Self>,
+        class: Class,
+        scope: Scope,
+        label: &str,
+        now: i64,
+    ) -> Option<Ticket> {
+        let mut state = self.state.lock().ok()?;
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.saturating_add(1);
+        state.waiting.push(Waiter {
+            seq,
+            class,
+            scope,
+            label: clip(label),
+            since: now,
+            reason: None,
+        });
+        Some(Ticket {
+            ledger: Arc::clone(self),
+            seq,
+        })
+    }
+
+    /// Grant `ticket` its token if it is first in line and fits. The order is
+    /// `deploy`, `main`, `pr`, then arrival; a request never passes one ahead
+    /// of it, so a heavy request is not starved by smaller ones behind it.
+    pub fn try_grant(
+        self: &Arc<Self>,
+        ticket: &Ticket,
+        live: &Live,
+        now: i64,
+    ) -> Result<Reservation, Blocked> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(Blocked::Behind { ahead: 0 });
+        };
+        let Some(me) = state.waiting.iter().position(|w| w.seq == ticket.seq) else {
+            return Err(Blocked::Behind { ahead: 0 });
+        };
+        let mine = (state.waiting[me].scope, state.waiting[me].seq);
+        let ahead = state
+            .waiting
+            .iter()
+            .filter(|w| (w.scope, w.seq) < mine)
+            .count();
+        let class = state.waiting[me].class;
+        let verdict = if ahead > 0 {
+            Err(Blocked::Behind { ahead })
+        } else {
+            decide(&self.budget, &state.holdings, class, live, now)
+        };
+        if let Err(blocked) = verdict {
+            state.waiting[me].reason = Some(blocked.clone());
+            return Err(blocked);
+        }
+        let waiter = state.waiting.remove(me);
+        let jobs = job_share(&self.budget, class, state.jobs_in_use());
+        let id = format!("t-{}", waiter.seq);
+        state.holdings.insert(
+            id.clone(),
+            Holding {
+                id: id.clone(),
+                kind: HolderKind::Token,
+                class,
+                mem_mib: self.budget.class(class).mem_mib,
+                jobs,
+                label: waiter.label,
+                since: now,
+            },
+        );
+        Ok(Reservation {
+            ledger: Arc::clone(self),
+            id,
+            jobs,
+        })
+    }
+
+    /// Memory local tokens hold, MiB: taken off the cap the drone advertises
+    /// to the queen, which cannot see them.
+    pub fn token_reserved_mib(&self) -> u64 {
+        self.state.lock().map_or(0, |state| {
+            state
+                .holdings
+                .values()
+                .filter(|h| h.kind == HolderKind::Token)
+                .fold(0u64, |sum, h| sum.saturating_add(h.mem_mib))
+        })
+    }
+
+    pub fn status(&self, live: Live, now: i64) -> LedgerStatus {
+        let (running, waiting, reserved_mem_mib, jobs_in_use) = match self.state.lock() {
+            Ok(state) => {
+                let mut running: Vec<Holding> = state.holdings.values().cloned().collect();
+                running.sort_by(|a, b| (a.since, &a.id).cmp(&(b.since, &b.id)));
+                let mut order: Vec<&Waiter> = state.waiting.iter().collect();
+                order.sort_by_key(|w| (w.scope, w.seq));
+                let waiting = order
+                    .into_iter()
+                    .map(|w| Waiting {
+                        id: format!("t-{}", w.seq),
+                        class: w.class,
+                        scope: w.scope,
+                        label: w.label.clone(),
+                        since: w.since,
+                        reason: w.reason.clone(),
+                    })
+                    .collect();
+                (running, waiting, state.reserved_mib(), state.jobs_in_use())
+            }
+            Err(_) => (Vec::new(), Vec::new(), 0, 0),
+        };
+        LedgerStatus {
+            budget: self.budget.clone(),
+            reserved_mem_mib,
+            jobs_in_use,
+            running,
+            waiting,
+            live,
+            fleet_ready_age_secs: match self
+                .fleet_ready_at
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                0 => None,
+                at => Some(u64::try_from(now.saturating_sub(at)).unwrap_or(0)),
+            },
+        }
+    }
+}
+
+/// What a client asks on the socket: one JSON line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// Wait for a token, then hold it until the connection closes.
+    Acquire {
+        class: Class,
+        #[serde(default = "default_scope")]
+        scope: Scope,
+        #[serde(default)]
+        label: String,
+    },
+    /// One [`LedgerStatus`] line.
+    Status,
+}
+
+fn default_scope() -> Scope {
+    Scope::Pr
+}
+
+/// What the drone answers to `acquire`: `waiting` lines, then one `granted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Reply {
+    Waiting { reason: String },
+    Granted { id: String, jobs: u32 },
+    Refused { reason: String },
+}
+
+/// The host's memory and load, read at most once per [`LIVE_TTL`] however
+/// many requests wait.
+struct Sampler {
+    host: Arc<dyn Host + Send + Sync>,
+    last: Mutex<Option<(Instant, Live)>>,
+}
+
+impl Sampler {
+    async fn read(self: &Arc<Self>) -> Live {
+        if let Ok(last) = self.last.lock()
+            && let Some((at, live)) = *last
+            && at.elapsed() < LIVE_TTL
+        {
+            return live;
+        }
+        let host = Arc::clone(&self.host);
+        let live = tokio::task::spawn_blocking(move || Live::read(host.as_ref()))
+            .await
+            .unwrap_or_default();
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some((Instant::now(), live));
+        }
+        live
+    }
+}
+
+fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// Listen on `path` and serve tokens from `ledger` until aborted. A token is
+/// taken back after `max_hold` even if its client never closes.
+///
+/// A socket file left by a drone that is gone is replaced; one a live drone
+/// still answers on is an error, so two drones never serve one host's budget.
+pub async fn serve(
+    ledger: Arc<Ledger>,
+    path: &Path,
+    host: Arc<dyn Host + Send + Sync>,
+    max_hold: Duration,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    if UnixStream::connect(path).await.is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("{} is served by another process", path.display()),
+        ));
+    }
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let listener = UnixListener::bind(path)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The owner and its group: a token carries no authority beyond the
+        // go-ahead, but only local builders need one.
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).await?;
+    }
+    let sampler = Arc::new(Sampler {
+        host,
+        last: Mutex::new(None),
+    });
+    Ok(tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let (ledger, sampler) = (Arc::clone(&ledger), Arc::clone(&sampler));
+                    tokio::spawn(async move {
+                        if let Err(e) = connection(stream, ledger, sampler, max_hold).await {
+                            tracing::debug!("local admission connection: {e}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("local admission accept failed: {e}");
+                    tokio::time::sleep(RETRY_EVERY).await;
+                }
+            }
+        }
+    }))
+}
+
+async fn send<T: Serialize>(
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    value: &T,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    write.write_all(&line).await
+}
+
+async fn connection(
+    stream: UnixStream,
+    ledger: Arc<Ledger>,
+    sampler: Arc<Sampler>,
+    max_hold: Duration,
+) -> std::io::Result<()> {
+    let (read, mut write) = stream.into_split();
+    // The client sends one bounded line; afterwards the read half only tells
+    // us when the client is gone.
+    let mut read = BufReader::new(read.take(MAX_REQUEST_BYTES));
+    let mut line = String::new();
+    read.read_line(&mut line).await?;
+    let request: Request = match serde_json::from_str(line.trim()) {
+        Ok(request) => request,
+        Err(e) => {
+            return send(
+                &mut write,
+                &Reply::Refused {
+                    reason: format!("unreadable request: {e}"),
+                },
+            )
+            .await;
+        }
+    };
+    let (class, scope, label) = match request {
+        Request::Status => {
+            let live = sampler.read().await;
+            return send(&mut write, &ledger.status(live, unix_now())).await;
+        }
+        Request::Acquire {
+            class,
+            scope,
+            label,
+        } => (class, scope, label),
+    };
+    let Some(ticket) = ledger.enqueue(class, scope, &label, unix_now()) else {
+        return send(
+            &mut write,
+            &Reply::Refused {
+                reason: "the admission ledger is unavailable".to_owned(),
+            },
+        )
+        .await;
+    };
+    let mut gone = String::new();
+    let mut told: Option<(String, Instant)> = None;
+    let reservation = loop {
+        let live = sampler.read().await;
+        match ledger.try_grant(&ticket, &live, unix_now()) {
+            Ok(reservation) => break reservation,
+            Err(blocked) => {
+                let reason = blocked.to_string();
+                let stale = told
+                    .as_ref()
+                    .is_none_or(|(last, at)| *last != reason || at.elapsed() >= KEEPALIVE_EVERY);
+                if stale {
+                    send(
+                        &mut write,
+                        &Reply::Waiting {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await?;
+                    told = Some((reason, Instant::now()));
+                }
+            }
+        }
+        // Both arms are cancel-safe: the sleep holds nothing, and a
+        // `read_line` dropped mid-line only loses bytes the protocol never
+        // reads (anything after the request is ignored; only end-of-file
+        // matters, and it is seen again on the next pass).
+        tokio::select! {
+            () = tokio::time::sleep(RETRY_EVERY) => {}
+            n = read.read_line(&mut gone) => {
+                if n.unwrap_or(0) == 0 {
+                    // The client gave up; dropping the ticket leaves the queue.
+                    return Ok(());
+                }
+                gone.clear();
+            }
+        }
+    };
+    drop(ticket);
+    send(
+        &mut write,
+        &Reply::Granted {
+            id: reservation.id().to_owned(),
+            jobs: reservation.jobs(),
+        },
+    )
+    .await?;
+    let held = async {
+        loop {
+            gone.clear();
+            if read.read_line(&mut gone).await.unwrap_or(0) == 0 {
+                return;
+            }
+        }
+    };
+    if tokio::time::timeout(max_hold, held).await.is_err() {
+        tracing::warn!(
+            "local token {} held longer than {}s; taken back",
+            reservation.id(),
+            max_hold.as_secs()
+        );
+    }
+    drop(reservation);
+    Ok(())
+}
+
+/// Why a client did not get a token.
+#[derive(Debug, thiserror::Error)]
+pub enum AcquireError {
+    /// No drone answers on the socket.
+    #[error("no drone answers on {path}: {source}")]
+    Unavailable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("the drone refused the request: {0}")]
+    Refused(String),
+    #[error("no token within {waited_secs}s; last reason: {reason}")]
+    TimedOut { waited_secs: u64, reason: String },
+    #[error("the drone closed the connection while the request waited")]
+    Closed,
+    #[error("unreadable answer from the drone: {0}")]
+    Protocol(String),
+}
+
+/// A granted local token. The reservation lasts as long as this value: drop
+/// it (or exit) to release.
+#[derive(Debug)]
+pub struct Token {
+    pub id: String,
+    pub jobs: u32,
+    /// How long the request waited.
+    pub waited: Duration,
+    _stream: UnixStream,
+}
+
+/// The socket a client uses: `BORG_ADMISSION_SOCKET`, else the path a
+/// default `borg drone install` serves on this platform.
+pub fn default_socket() -> PathBuf {
+    if let Some(path) = std::env::var_os("BORG_ADMISSION_SOCKET").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(if cfg!(target_os = "macos") {
+        "/usr/local/var/borg/admission.sock"
+    } else {
+        "/var/lib/borg/admission.sock"
+    })
+}
+
+async fn request(path: &Path, request: &Request) -> Result<BufReader<UnixStream>, AcquireError> {
+    let unavailable = |source| AcquireError::Unavailable {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut stream = UnixStream::connect(path).await.map_err(unavailable)?;
+    let mut line =
+        serde_json::to_vec(request).map_err(|e| AcquireError::Protocol(e.to_string()))?;
+    line.push(b'\n');
+    stream.write_all(&line).await.map_err(unavailable)?;
+    Ok(BufReader::new(stream))
+}
+
+/// Wait up to `wait` for a token from the drone on `path`. `on_wait` hears
+/// each new reason the request is held.
+pub async fn acquire(
+    path: &Path,
+    class: Class,
+    scope: Scope,
+    label: &str,
+    wait: Duration,
+    mut on_wait: impl FnMut(&str),
+) -> Result<Token, AcquireError> {
+    let started = Instant::now();
+    let mut stream = request(
+        path,
+        &Request::Acquire {
+            class,
+            scope,
+            label: clip(label),
+        },
+    )
+    .await?;
+    let mut last_reason = "not answered yet".to_owned();
+    loop {
+        let mut line = String::new();
+        let left = wait.saturating_sub(started.elapsed());
+        let read = tokio::time::timeout(left, stream.read_line(&mut line)).await;
+        let n = match read {
+            Err(_) => {
+                return Err(AcquireError::TimedOut {
+                    waited_secs: started.elapsed().as_secs(),
+                    reason: last_reason,
+                });
+            }
+            Ok(Err(_)) | Ok(Ok(0)) => return Err(AcquireError::Closed),
+            Ok(Ok(n)) => n,
+        };
+        debug_assert!(n > 0);
+        match serde_json::from_str::<Reply>(line.trim()) {
+            Ok(Reply::Waiting { reason }) => {
+                if reason != last_reason {
+                    on_wait(&reason);
+                }
+                last_reason = reason;
+            }
+            Ok(Reply::Granted { id, jobs }) => {
+                return Ok(Token {
+                    id,
+                    jobs,
+                    waited: started.elapsed(),
+                    _stream: stream.into_inner(),
+                });
+            }
+            Ok(Reply::Refused { reason }) => return Err(AcquireError::Refused(reason)),
+            Err(e) => return Err(AcquireError::Protocol(e.to_string())),
+        }
+    }
+}
+
+/// The drone's ledger, for `borg status --units`.
+pub async fn status(path: &Path) -> Result<LedgerStatus, AcquireError> {
+    let mut stream = request(path, &Request::Status).await?;
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_line(&mut line)).await;
+    match read {
+        Ok(Ok(n)) if n > 0 => {
+            serde_json::from_str(line.trim()).map_err(|e| AcquireError::Protocol(e.to_string()))
+        }
+        _ => Err(AcquireError::Closed),
+    }
+}
+
+#[cfg(test)]
+mod tests;

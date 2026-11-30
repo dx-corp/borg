@@ -68,6 +68,17 @@ enum Command {
     /// Run a command on the fleet when capacity is free, otherwise here.
     /// Everything after `--` is the command.
     Run(RunArgs),
+    /// Run cargo with every build admitted first: checks and lints run once
+    /// per tree on the fleet, other builds here under a local token. Install
+    /// it as `cargo` ahead of the real one (the binary answers to that name).
+    Cargo {
+        /// The cargo arguments, as you would type them after `cargo`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Show what is queued and running, how long it has waited, and why a
+    /// unit is not admitted.
+    Status(StatusArgs),
     /// Prepare a hash-only registration request; does not grant fleet access.
     RegisterClient {
         #[arg(long)]
@@ -221,6 +232,27 @@ struct RunArgs {
     /// The command and its arguments.
     #[arg(last = true, required = true)]
     argv: Vec<String>,
+}
+
+#[derive(Args)]
+struct StatusArgs {
+    /// Show work units and local builds (the only view; accepted so the
+    /// command reads as what it shows).
+    #[arg(long)]
+    units: bool,
+    /// Queen base URL. Without it only this host's admission is shown.
+    #[arg(long, env = "BORG_QUEEN")]
+    queen: Option<String>,
+    /// Client token file, for the placement record of your own queued units
+    /// (same defaults as `borg run`).
+    #[arg(long, env = "BORG_CLIENT_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
+    /// The local drone's admission socket.
+    #[arg(long, env = "BORG_ADMISSION_SOCKET")]
+    socket: Option<PathBuf>,
+    /// Print the report as JSON instead of text.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -1228,6 +1260,27 @@ async fn queen_drone_admin(command: QueenDroneCommand) -> Result<()> {
     Ok(())
 }
 
+async fn status(a: StatusArgs) -> Result<()> {
+    let _ = a.units;
+    let token = client_token(a.token_file.as_deref()).map(borg::secret::Secret::new);
+    let socket = a
+        .socket
+        .unwrap_or_else(borg::drone::admission::default_socket);
+    // An empty BORG_QUEEN is "no queen", as it is for `borg cargo`.
+    let queen = a.queen.as_deref().filter(|q| !q.trim().is_empty());
+    let report = borg::unit_status::collect(queen, token.as_ref(), &socket).await;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", borg::unit_status::render_text(&report));
+    }
+    Ok(())
+}
+
+fn exit_byte(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(if code < 0 { 1 } else { u8::MAX })
+}
+
 fn client_token(file: Option<&Path>) -> Option<String> {
     if let Ok(t) = std::env::var("BORG_CLIENT_TOKEN") {
         return Some(t.trim().to_owned()).filter(|t| !t.is_empty());
@@ -1273,8 +1326,7 @@ async fn run_command(a: RunArgs) -> u8 {
         result_file: a.result_file,
         argv: a.argv,
     };
-    let code = borg::run::run(&opts, &mut std::io::stdout()).await;
-    u8::try_from(code).unwrap_or(if code < 0 { 1 } else { u8::MAX })
+    exit_byte(borg::run::run(&opts, &mut std::io::stdout()).await)
 }
 
 fn main() -> Result<std::process::ExitCode> {
@@ -1287,18 +1339,38 @@ fn main() -> Result<std::process::ExitCode> {
 
 async fn borg_main() -> Result<std::process::ExitCode> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let cli = Cli::parse();
-    if let Command::Run(a) = cli.command {
-        return Ok(std::process::ExitCode::from(run_command(a).await));
+    // Installed as `cargo`, the binary is the cargo shim: every argument is
+    // cargo's, so none of them is parsed as a borg option.
+    let mut argv = std::env::args_os();
+    let called_as_cargo = argv.next().is_some_and(|name| {
+        Path::new(&name)
+            .file_stem()
+            .is_some_and(|stem| stem == "cargo")
+    });
+    if called_as_cargo {
+        let args: Vec<String> = argv.map(|a| a.to_string_lossy().into_owned()).collect();
+        return Ok(std::process::ExitCode::from(exit_byte(
+            borg::cargo_shim::main(args).await,
+        )));
     }
-    dispatch(cli.command).await?;
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Run(a) => return Ok(std::process::ExitCode::from(run_command(a).await)),
+        Command::Cargo { args } => {
+            return Ok(std::process::ExitCode::from(exit_byte(
+                borg::cargo_shim::main(args).await,
+            )));
+        }
+        command => dispatch(command).await?,
+    }
     Ok(std::process::ExitCode::SUCCESS)
 }
 
 async fn dispatch(command: Command) -> Result<()> {
     match command {
         Command::Explain(a) => explain(a).await,
-        Command::Run(_) => Ok(()),
+        Command::Run(_) | Command::Cargo { .. } => Ok(()),
+        Command::Status(a) => status(a).await,
         Command::RegisterClient {
             name,
             token_file,

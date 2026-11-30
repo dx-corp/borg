@@ -426,6 +426,39 @@ fn record_status(
     Ok(unit.timeout_secs)
 }
 
+impl RunResult {
+    fn unstarted(opts: &RunOptions) -> Self {
+        Self {
+            schema_version: 1,
+            requested_tree_sha: None,
+            argv: opts.argv.clone(),
+            execution: "none".into(),
+            provenance: None,
+            unit_id: None,
+            host: None,
+            exit_code: 125,
+            infrastructure_error: None,
+            receipt: None,
+        }
+    }
+}
+
+/// Run on the fleet only, never here. `Ok` is the command's own result
+/// (`exit_code`, and `provenance` says whether it ran, joined a running unit
+/// or reused a receipt). `Err` says why the fleet produced no result; the
+/// caller decides what, if anything, runs instead. `borg cargo` uses this so
+/// its fallback can take a local admission token first.
+pub async fn fleet_only(opts: &RunOptions, out: &mut dyn Write) -> Result<RunResult, String> {
+    let mut result = RunResult::unstarted(opts);
+    match remote(opts, out, &mut result).await {
+        Ok(code) => {
+            result.exit_code = code;
+            Ok(result)
+        }
+        Err(Fallback::Local(why)) => Err(why),
+    }
+}
+
 /// Run remotely when possible. `remote_only` prevents every local fallback.
 /// Returns 125 for infrastructure errors and result-file failures.
 pub async fn run(opts: &RunOptions, out: &mut dyn Write) -> i32 {
@@ -443,18 +476,7 @@ pub async fn run(opts: &RunOptions, out: &mut dyn Write) -> i32 {
             return 125;
         }
     };
-    let mut result = RunResult {
-        schema_version: 1,
-        requested_tree_sha: None,
-        argv: opts.argv.clone(),
-        execution: "none".into(),
-        provenance: None,
-        unit_id: None,
-        host: None,
-        exit_code: 125,
-        infrastructure_error: None,
-        receipt: None,
-    };
+    let mut result = RunResult::unstarted(opts);
     result.exit_code = match remote(opts, out, &mut result).await {
         Ok(code) => code,
         Err(Fallback::Local(why)) => {

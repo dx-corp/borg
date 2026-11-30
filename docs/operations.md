@@ -16,6 +16,7 @@ Configuration, scheduling, drone administration, and protocol details for
   - [Build environment contract](#build-environment-contract)
   - [borg run](#borg-run)
   - [Work units (gate and hook runs)](#work-units-gate-and-hook-runs)
+  - [Builds on a shared workstation](#builds-on-a-shared-workstation)
   - [Build-box reclaim](#build-box-reclaim)
   - [Quorum rollout](#quorum-rollout)
   - [Learned profiles](#learned-profiles)
@@ -443,7 +444,8 @@ old as unknown, so probe at least that often):
 | `toolchains` | For each toolchain `rustup toolchain list` shows, `{channel, rustc_version}`: the channel as `rust-toolchain.toml` would name it (`1.95.0`, `stable`, `nightly-2026-01-01`; strip the host triple) and the `release:` line of `rustc +<channel> -vV`. `null` if rustup could not be queried. |
 | `mem_available_mib` | Linux `MemAvailable` from `/proc/meminfo`; macOS (free + inactive + speculative pages) times the page size, in MiB. |
 | `cpu_psi_some_avg10_pm` | Linux `/proc/pressure/cpu` line `some`, `avg10` times ten, rounded; absent where PSI does not exist. |
-| `load_per_cpu_pm` | `/proc/loadavg` 1-minute average divided by the usable CPUs, times 1000. |
+| `load_per_cpu_pm` | The 1-minute load average (`/proc/loadavg`; macOS `sysctl -n vm.loadavg`) divided by the usable CPUs, times 1000. |
+| `mem_psi_some_avg10_pm` | Linux `/proc/pressure/memory` line `some`, `avg10` times ten. macOS has no PSI: `sysctl -n kern.memorystatus_vm_pressure_level` is reported on the same scale, normal (1) as 0, warning (2) as 150 and critical (4) as 1000; any other value is absent. |
 | `cpu_busy_pm` | Share of the CPUs busy since the previous heartbeat, from `usage_usec` in `/sys/fs/cgroup/cpu.stat`, in permille. |
 | `tools` | For each of `git`, `gh`, `node`, `npm`, `pnpm`, `python3`, `docker`, `cargo`, `rustc`, `bazel`, `go`, `uv`, `mise`, `jq`, `cosign`: resolve the executable on the job user's `PATH` (as the job user, with the job environment) and record the first line of `<tool> --version` (`go version` for `go`), trimmed, at most 80 characters. `"missing"` when it is not on `PATH`, `"unknown"` when it is but prints nothing. The map is absent when the probe did not run. |
 
@@ -583,6 +585,126 @@ capacity left after CI runner demand. Among queued units the order is the one
 runner leases use: `deploy` before `main` before `pr`, older first within a
 scope, and `pr` units are the first held back when a drone is under CPU
 pressure (see [Admission by CPU pressure](#admission-by-cpu-pressure)).
+
+### Builds on a shared workstation
+
+A workstation where people and agents run `cargo` by hand needs every build
+admitted, not only the ones the queen places. `borg cargo` is `cargo` with
+that admission in front, and the drone on the same host is what admits.
+
+```sh
+borg cargo clippy -p example --all-targets   # or install it as `cargo`, below
+borg status --units                          # queued, running, waits, and why not admitted
+```
+
+**What `borg cargo` does with an invocation:**
+
+| Invocation | What happens |
+| --- | --- |
+| Does not compile (`fmt`, `metadata`, `tree`, `--version`, help), or is started by an admitted build | The real cargo runs at once. |
+| `check`, `clippy` (`BORG_CARGO_FLEET` changes the list) | Submitted as a work unit, like `borg run --publish`, for the tree of the tracked files as they are on disk now, uncommitted edits included. Identical invocations for an identical tree run once; the others join it or reuse its receipt. |
+| `build`, `test`, `nextest`, `doc`, `bench`, `install`, `rustc`, `rustdoc`, `fix`, and a `check` or `clippy` with `--fix`, `--message-format`, `--target-dir` or `--timings`, or with `RUSTFLAGS` and similar exported | Runs here, in the caller's checkout and environment, after the drone grants a local token. |
+| `run` | The build runs here under a token; the program then runs without one, so a long-lived program holds no build capacity. |
+| A fleet invocation with an untracked file that is not ignored in the checkout | Runs here under a local token: the tree would not hold the file, and nothing git was not given is uploaded. `git add` the file to share the check. |
+| A fleet invocation the fleet cannot or did not finish (no queen, this host's drone is not taking fleet work, no drone took it within `BORG_CARGO_PICKUP_SECS`, the unit failed for an infrastructure reason) | Runs here under a local token. |
+
+A work unit runs in a fresh checkout on the drone with the drone's
+environment and its retained per-slot target, and its two output streams
+arrive as one. That is why only compiles whose whole result is their verdict
+go to the fleet by default. `BORG_CARGO_LOCAL=1` keeps one invocation here.
+
+There is no path around admission. When no drone answers on the admission
+socket, the build is refused with exit 125 and the command that starts the
+drone. `BORG_CARGO_BYPASS=1` runs the real cargo without admission and says so
+on standard error; it exists for the build that repairs the drone.
+
+Other settings: `BORG_RUN_SCOPE=main` submits ahead of pull-request work, on
+the fleet and in the local queue (the client token's maximum scope applies on
+the fleet). `BORG_CARGO_CLASS=light|medium|heavy` sizes a build;
+otherwise a build that names a package in `BORG_CARGO_HEAVY_PACKAGES` or the
+whole workspace is `heavy` and any other is `medium`. `--workspace`, `--all`
+and a `test` or `nextest` with no `-p` on a virtual workspace are refused
+(exit 2) unless `CARGO_ALLOW_WORKSPACE=1`. `BORG_CARGO_PICKUP_SECS` (900)
+bounds the wait for a drone to take a unit, `BORG_CARGO_WAIT_SECS` (10800) the
+wait for a local token, and `BORG_CARGO_TIMEOUT` (2700, 0 for none) the build. Every gated build gets `CARGO_INCREMENTAL=0`,
+`CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0` unless the caller
+exports its own value; on the fleet they are part of the unit's command, so a
+different profile is a different unit.
+
+**Local admission in the drone.** `local_admission` in the drone config (off
+by default; `borg drone install` turns it on for a new macOS drone, with the
+socket at `<data>/admission.sock`):
+
+```toml
+[local_admission]
+enabled = true
+socket = "/usr/local/var/borg/admission.sock"
+mem_budget_mib = 102400      # default: 80% of the host's memory
+jobs_budget = 16             # default: the host's CPUs
+min_free_mem_mib = 8192
+max_load_per_cpu_pm = 2000
+
+[local_admission.classes]
+heavy = { mem_mib = 28672, min_jobs = 4, max_jobs = 8 }
+```
+
+The class defaults are `light` 4096 MiB and 2 to 4 jobs, `medium` 12288 MiB
+and 2 to 6, `heavy` 28672 MiB and 4 to 8.
+
+The drone keeps one ledger for everything it lets run. A work unit or lease
+the queen placed reserves its class's memory while it runs; it is recorded,
+never refused, because the queen admitted it. A local token is granted in
+order (`deploy`, `main`, `pr`, oldest first; nothing passes a request ahead
+of it) when all of these hold:
+
+* its class's memory fits what is left of `mem_budget_mib` (an empty ledger
+  always admits, so a class larger than the budget can run alone);
+* the host has that memory available, plus `min_free_mem_mib`, plus the
+  reservations of holders admitted in the last two minutes, which have not
+  reached their peak;
+* the host's memory pressure is below 100 permille (below 250 for `light`);
+* the load per CPU is at most `max_load_per_cpu_pm`, unless nothing is
+  admitted (load from builds outside the gate does not hold every build back).
+
+An unmeasured fact blocks nothing. Each holder is told how many compiler jobs
+to run (`CARGO_BUILD_JOBS`): what is left of `jobs_budget`, within its class's
+range. The drone lowers the memory cap it sends the queen to the budget less
+what local tokens hold, so the queen does not place units into that room.
+
+A token is the client's open connection to the socket. It is released when
+the client closes it or dies, and taken back after `max_job_secs`. The socket
+has mode 0660: it grants a go-ahead and nothing else. Its path is at most 103
+bytes, the limit of a Unix socket path on macOS. A `borg cargo` that is killed
+outright (`SIGKILL`) releases its token while the cargo it started may still
+be finishing; `SIGTERM` and `SIGHUP` stop cargo first.
+
+`borg status --units` asks the same socket. It also says whether the queen
+can place units on this drone now: `borg cargo` submits to the fleet only
+while the queen has answered the drone within 90 seconds and the drone is
+taking work, so a queen that is down or a drone that is draining costs a
+check no wait.
+
+Admission reserves memory; it does not enforce a limit. On macOS there are no
+cgroups, so a build that uses more than its class reserved is not stopped,
+and `host_memory_guard_mib` has no effect. Build-box reclaim is Linux only; a
+macOS drone removes a slot's retained cargo targets of earlier ISO weeks when a
+unit next takes the slot (unless `reclaim` is off or `dry_run`), and nothing
+else.
+
+**Install on a Mac.** The drone first, then the shim:
+
+```sh
+sudo borg drone install --run-as "$USER" --queen <url> --token-file <host>.token \
+  --max-leases 6 --runner-env RUSTUP_HOME="$HOME/.rustup" --runner-env PATH="<the PATH builds need>"
+rust/tools/borg/scripts/install-cargo-shim.sh --zshenv
+```
+
+`--run-as` must be the user whose checkouts are built, so tokens and units
+see the same toolchains. A unit's `HOME` is private to its slot, so name
+`RUSTUP_HOME` (and a compiler cache wrapper, with `--runner-env RUSTC_WRAPPER=...`)
+for it. The shim is a symlink named `cargo` to the borg binary in a directory
+of its own, put first on `PATH`; the script refuses to install it while no
+drone answers.
 
 ### Build-box reclaim
 

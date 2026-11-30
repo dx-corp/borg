@@ -7,6 +7,7 @@
 //! cleanup, which after each job is unconditional. On shutdown it stops
 //! accepting work and lets in-flight jobs finish, up to a timeout.
 
+pub mod admission;
 pub mod caches;
 pub mod capabilities;
 pub mod cleanup;
@@ -151,6 +152,9 @@ pub struct Drone {
     /// The version reported to the queen, with the binary's hash once
     /// measured (see `selfupdate::running_build_version`).
     reported_version: Arc<std::sync::OnceLock<String>>,
+    /// Memory reservations and job shares of everything running here, when
+    /// `local_admission` is on; see [`admission`].
+    ledger: Option<Arc<admission::Ledger>>,
 }
 
 impl Drone {
@@ -227,6 +231,18 @@ impl Drone {
             reclaim::Commands::new(Arc::clone(&exec), setpriv),
         );
         let standbys = Standbys::load(cfg.state_dir.clone());
+        let ledger = cfg.local_admission.enabled.then(|| {
+            let budget = cfg.local_admission.resolve(
+                probe::mem_mib(host.as_ref()).unwrap_or(0),
+                host.available_parallelism().unwrap_or(1),
+            );
+            tracing::info!(
+                "local admission: {} MiB memory budget, {} compiler jobs",
+                budget.mem_budget_mib,
+                budget.jobs_budget
+            );
+            admission::Ledger::new(budget)
+        });
         let host_view = cfg.host_metrics_url.as_deref().and_then(|url| {
             hostview::HostView::new(url)
                 .map_err(|e| tracing::warn!("host view {url}: {e}"))
@@ -251,6 +267,7 @@ impl Drone {
             guard_killed: Arc::default(),
             groups_without_docker,
             reported_version: Arc::default(),
+            ledger,
             client: Arc::new(client),
             host,
             exec,
@@ -487,7 +504,7 @@ impl Drone {
         env_facts.capabilities = self.capability_cache.snapshot();
         let req = HeartbeatRequest {
             capacity,
-            caps: self.cfg.host_caps(),
+            caps: self.advertised_caps(),
             accepting,
             takes_leases: Some(self.cfg.accept_leases),
             active_leases: self.lease_ids(),
@@ -530,6 +547,11 @@ impl Drone {
             .blocked();
         self.measure_version().await;
         let defer = self.after_heartbeat(&req, resp.desired_version.as_deref());
+        if let Some(ledger) = &self.ledger {
+            // Local clients submit to the fleet only while this drone could
+            // be given the unit.
+            ledger.note_heartbeat(accepting && !defer, now);
+        }
         if let Some(credential) = resp.mirror_credential {
             self.caches.set_mirror_credential(credential);
         }
@@ -652,6 +674,20 @@ impl Drone {
         true
     }
 
+    /// The caps sent to the queen. With local admission on, the memory cap is
+    /// the local budget (or the owner's cap if lower) less what local tokens
+    /// hold: the queen cannot see those builds, so it is shown less room.
+    fn advertised_caps(&self) -> crate::allocator::HostCaps {
+        let mut caps = self.cfg.host_caps();
+        if let Some(ledger) = &self.ledger {
+            let budget = ledger.budget().mem_budget_mib;
+            let cap = caps.max_mem_mib.map_or(budget, |owner| owner.min(budget));
+            // Never 0: the queen reads that as an invalid cap, not "full".
+            caps.max_mem_mib = Some(cap.saturating_sub(ledger.token_reserved_mib()).max(1));
+        }
+        caps
+    }
+
     /// Admit `id` and give it a slot for its class, a cancel switch and the
     /// shared job machinery. `None` when it may not start now.
     fn claim(&self, id: &str, class: Class, unit: bool) -> Option<LeaseContext> {
@@ -672,7 +708,16 @@ impl Drone {
             tracing::warn!("no free slot for {id}; leaving it unstarted");
             return None;
         };
+        let reservation = self.ledger.as_ref().and_then(|ledger| {
+            ledger.reserve_placed(
+                id,
+                class,
+                if unit { "work unit" } else { "runner lease" },
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            )
+        });
         Some(LeaseContext {
+            reservation,
             cfg: Arc::clone(&self.cfg),
             host: Arc::clone(&self.host),
             cpu_meter: Arc::clone(&self.cpu_meter),
@@ -923,6 +968,7 @@ impl Drone {
         let reclaim_background = self.reclaimer.as_ref().map(reclaim::Reclaimer::spawn);
         let network_background = self.spawn_network_probe();
         let guard_background = self.spawn_memory_guard();
+        let admission_background = self.spawn_local_admission().await;
         let held = Arc::clone(&self.held);
         let credwipe_background = self
             .credwipe
@@ -1001,6 +1047,35 @@ impl Drone {
         if let Some(g) = guard_background {
             g.abort();
         }
+        if let Some(a) = admission_background {
+            a.abort();
+        }
+    }
+
+    /// Serve local tokens on `local_admission.socket`, when configured;
+    /// [`Self::run`] does this itself. A socket that cannot be served is
+    /// logged, not fatal: units still run and are still accounted, and
+    /// clients are told no drone answers.
+    pub async fn spawn_local_admission(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let ledger = self.ledger.as_ref()?;
+        let path = self.cfg.local_admission.socket.as_ref()?;
+        let served = admission::serve(
+            Arc::clone(ledger),
+            path,
+            Arc::clone(&self.host),
+            Duration::from_secs(self.cfg.max_job_secs),
+        )
+        .await;
+        match served {
+            Ok(task) => {
+                tracing::info!("local admission: serving tokens on {}", path.display());
+                Some(task)
+            }
+            Err(e) => {
+                tracing::error!("local admission: cannot serve {}: {e}", path.display());
+                None
+            }
+        }
     }
 }
 
@@ -1040,6 +1115,9 @@ struct LeaseContext {
     guard_killed: Arc<Mutex<HashSet<String>>>,
     /// The job user's groups without `docker` (see `docker_proxy`).
     groups_without_docker: Option<Vec<u32>>,
+    /// This job's memory reservation and job share, with local admission on.
+    /// Declared before the slot and `held`, so it is released first.
+    reservation: Option<admission::Reservation>,
     /// Dropped before `held`, so the slot is free whenever the id is.
     slot: SlotGuard,
     held: HeldGuard,
