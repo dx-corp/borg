@@ -142,6 +142,7 @@ mod tests {
             expires_at: i64::MAX,
             min_free_disk_bytes: None,
             memory: None,
+            reserve_mem_mib: None,
         }
     }
 

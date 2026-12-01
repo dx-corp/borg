@@ -209,6 +209,7 @@ dependencies = [
  "jsonwebtoken",
  "rand 0.8.6",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

@@ -4,14 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::allocator::{
-    ActiveLease, DiskLedger, DroneState, LeaseState, Promotion, ServedAge, StandbyStarts, Unmet,
-    admissible_slots, max_slots,
+    ActiveLease, DiskLedger, DroneState, LeaseState, MintMem, Promotion, ServedAge, StandbyStarts,
+    Unmet, admissible_slots, max_slots,
 };
 use crate::classes::{Class, Classes, Scope, disk_labels_mib};
 use crate::probe::Capacity;
 use crate::store::{LeaseRow, LeaseStatus};
 
-/// A lease row as the allocator sees it; its disk labels set its floor.
+/// A lease row as the allocator sees it; its disk labels set its floor and
+/// its job's learned reservation, if it has one, its memory.
 pub(crate) fn as_active(l: &LeaseRow) -> ActiveLease {
     ActiveLease {
         drone_id: l.drone.clone(),
@@ -23,6 +24,7 @@ pub(crate) fn as_active(l: &LeaseRow) -> ActiveLease {
             _ => LeaseState::Pending,
         },
         disk_mib: disk_labels_mib(&l.labels),
+        mem_mib: l.reserve_mib,
     }
 }
 
@@ -207,6 +209,8 @@ pub(super) fn served_ages(
 /// pass places `k` there. Kept: standbys of a class with queued deploy work
 /// (`queued`, they are being promoted) and any whose runner `idle` says has
 /// come online or taken a job. Nothing is ended where it would not make room.
+/// Room is counted at the size a deploy runner of `k` is minted at (`mint`),
+/// as the allocator places it, on a drone whose budget fits the whole class.
 /// `held` is every lease after this pass's grants; it is updated in place.
 pub(super) fn standbys_to_yield(
     unmet: &[Unmet],
@@ -214,9 +218,15 @@ pub(super) fn standbys_to_yield(
     active: &[LeaseRow],
     drones: &[DroneState],
     held: &mut Vec<ActiveLease>,
-    classes: &Classes,
+    (classes, mint): (&Classes, &MintMem),
     idle: impl Fn(&LeaseRow) -> bool,
 ) -> Vec<(String, Class)> {
+    // The waiting job is a deploy runner's: sized as the allocator mints one.
+    let mint: MintMem = mint
+        .iter()
+        .filter(|((_, scope), _)| *scope == Scope::Deploy)
+        .map(|(&key, &mib)| (key, mib))
+        .collect();
     // Jobs per class still to make room for: one release covers the slots
     // it opens, so one waiting job never empties several drones.
     let mut left: BTreeMap<Class, u32> = BTreeMap::new();
@@ -224,7 +234,7 @@ pub(super) fn standbys_to_yield(
         *left.entry(u.class).or_default() += u.count;
     }
     let slots = |drone: &DroneState, held: &[ActiveLease], k: Class| {
-        admissible_slots(drone, held, k, classes)
+        admissible_slots(drone, held, k, (classes, &mint))
     };
     let mut ended: Vec<(String, Class)> = Vec::new();
     for drone in drones.iter().filter(|d| d.trust.serves_deploy()) {
@@ -348,6 +358,7 @@ mod tests {
             state,
             created_at: 0,
             expires_at: i64::MAX,
+            reserve_mib: None,
         }
     }
 
@@ -439,6 +450,7 @@ mod tests {
             scope: Scope::Deploy,
             state: LeaseState::Held,
             disk_mib: None,
+            mem_mib: None,
         });
         let promote = [Promotion {
             class: Class::Medium,
@@ -448,6 +460,40 @@ mod tests {
             promotions(&promote, &active, &held, &fresh, &drones),
             BTreeSet::from(["newer".to_owned()])
         );
+    }
+
+    /// A heavy publish known to need 24 GiB and a light standby leave 3.4
+    /// GiB. Ending the standby leaves 5.4 GiB: no medium slot at its class
+    /// size (8 GiB), but room for the medium deploy runner the allocator
+    /// mints at 4 GiB for the queued job.
+    #[test]
+    fn an_idle_standby_yields_room_that_fits_the_waiting_job_at_its_mint_size() {
+        let active = vec![
+            LeaseRow {
+                reserve_mib: Some(24 * 1024),
+                ..row("heavy", Class::Heavy, LeaseStatus::Running)
+            },
+            row("standby", Class::Light, LeaseStatus::Standby),
+        ];
+        let drones = [deploy_1()];
+        let yielded = |mint: &MintMem| {
+            let mut held: Vec<ActiveLease> = active.iter().map(as_active).collect();
+            standbys_to_yield(
+                &[unmet(Class::Medium)],
+                &BTreeSet::from([Class::Medium]),
+                &active,
+                &drones,
+                &mut held,
+                (&classes(), mint),
+                |_| true,
+            )
+        };
+        assert!(yielded(&MintMem::new()).is_empty());
+        // A main runner's mint size says nothing about a deploy runner's.
+        let main = MintMem::from([((Class::Medium, Scope::Main), 4096)]);
+        assert!(yielded(&main).is_empty());
+        let deploy = MintMem::from([((Class::Medium, Scope::Deploy), 4096)]);
+        assert_eq!(yielded(&deploy), [("standby".to_owned(), Class::Medium)]);
     }
 
     /// The live shape: one heavy publish running and a medium standby leave
@@ -467,7 +513,7 @@ mod tests {
             &active,
             &drones,
             &mut held,
-            &classes(),
+            (&classes(), &MintMem::new()),
             |_| true,
         );
         assert_eq!(ended, [("standby".to_owned(), Class::Light)]);
@@ -507,7 +553,7 @@ mod tests {
                 active,
                 &drones,
                 &mut held,
-                &classes(),
+                (&classes(), &MintMem::new()),
                 |_| idle,
             )
         };
@@ -665,7 +711,7 @@ mod tests {
             &active,
             &drones,
             &mut held,
-            &classes(),
+            (&classes(), &MintMem::new()),
             |_| true,
         );
         assert_eq!(ended.len(), 1, "{ended:?}");
@@ -690,7 +736,7 @@ mod tests {
                 &active,
                 drones,
                 &mut held,
-                &classes(),
+                (&classes(), &MintMem::new()),
                 |_| true,
             )
         };

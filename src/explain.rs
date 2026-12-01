@@ -262,6 +262,7 @@ mod tests {
             admission: None,
             pr_turn: PrTurn::default(),
             larger_hold: LargerHold::default(),
+            mint_mem_mib: Default::default(),
         })
         .decisions
         .remove(0);

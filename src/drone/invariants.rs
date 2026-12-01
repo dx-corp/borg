@@ -22,10 +22,19 @@
 //!   a host that cannot reach Docker Hub, or shares a rate-limited egress
 //!   address, needs `probe_image` set to a mirror it can reach.
 //!
+//! * `slots`: not every slot directory is fouled. A fouled slot holds files
+//!   the drone could not remove, as root through Docker either, and no lease
+//!   takes it (see `drone::slots`). With every slot fouled the drone can
+//!   start nothing, so it says so here instead of leaving each lease the
+//!   queen sends unstarted: build-heavy-1 and gha-heavy-pve50-1 idled that
+//!   way for about eight hours on 2026-12-01 with 150 jobs queued. This one
+//!   is the drone's own state, so it is reported with `enabled` off too.
+//!
 //! Whether the binary matches the fleet's is not decided here: a drone does
 //! not know the fleet's build. The queen exports every drone's build in
 //! `borg_drone_info` and alerts on a drone behind the fleet.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +73,11 @@ impl Default for InvariantSettings {
 }
 
 impl InvariantSettings {
+    /// The busybox image the container network probe keeps on the host.
+    pub(crate) fn probe_image(&self) -> &str {
+        &self.probe_image
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         let plain = |s: &str| {
             !s.is_empty()
@@ -121,6 +135,21 @@ pub(crate) fn fast_checks(
         ));
     }
     out
+}
+
+/// The `slots` check: `Some` when every one of `capacity` slots is fouled.
+pub(crate) fn slots(fouled: usize, capacity: usize, work_root: &Path) -> Option<InvariantFailure> {
+    (capacity > 0 && fouled >= capacity).then(|| {
+        failure(
+            "slots",
+            format!(
+                "all {capacity} slot directories under {} hold files the drone cannot remove, \
+                 so no lease can start; the drone log says why for each slot (\"still fouled\"). \
+                 Removing them as root frees the slots within a heartbeat",
+                work_root.display()
+            ),
+        )
+    })
 }
 
 /// Upper bound on a failure's detail. The queen keeps at most 300 characters
@@ -325,8 +354,6 @@ pub(crate) fn log_change(previous: &[InvariantFailure], now: &[InvariantFailure]
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
     use crate::drone::cleanup::testing::FakeExec;
     use crate::drone::exec::Output;
@@ -614,5 +641,24 @@ mod tests {
             ..InvariantSettings::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn only_a_drone_with_every_slot_fouled_fails_the_slots_check() {
+        let root = Path::new("/var/lib/borg/work");
+        assert!(slots(0, 16, root).is_none());
+        assert!(slots(15, 16, root).is_none(), "one slot still takes leases");
+        assert!(slots(0, 0, root).is_none(), "a drone without slots");
+        let all = slots(16, 16, root).unwrap();
+        assert_eq!(all.check, "slots");
+        assert!(
+            all.detail
+                .contains("all 16 slot directories under /var/lib/borg/work")
+        );
+        assert!(
+            all.detail.chars().count() <= MAX_DETAIL_CHARS,
+            "{}",
+            all.detail
+        );
     }
 }

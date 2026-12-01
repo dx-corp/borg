@@ -453,6 +453,31 @@ pub struct LeaseRow {
     pub state: LeaseStatus,
     pub created_at: i64,
     pub expires_at: i64,
+    /// Memory the lease reserves, MiB, when the queen sized it by its job
+    /// ([`crate::jobmem`]); `None` reserves its class size.
+    pub reserve_mib: Option<u64>,
+}
+
+impl LeaseRow {
+    /// A pending lease of `class` and `scope` on `drone`, its runner named
+    /// after it, with no secret, times or reservation: a base to build a
+    /// row from with `..`, so a new field breaks no caller.
+    pub fn new(id: &str, drone: &str, class: Class, scope: Scope) -> Self {
+        Self {
+            id: id.to_owned(),
+            drone: drone.to_owned(),
+            class,
+            scope,
+            labels: Vec::new(),
+            runner_name: format!("runner-{id}"),
+            runner_id: 0,
+            jit_config: None,
+            state: LeaseStatus::Pending,
+            created_at: 0,
+            expires_at: 0,
+            reserve_mib: None,
+        }
+    }
 }
 
 /// A lease cancelled for higher-priority demand, and the job it was running.
@@ -706,6 +731,9 @@ impl Store {
             "ALTER TABLE host_lost ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0",
             // 1 once the lease's drone reported its result, whatever was decided.
             "ALTER TABLE host_lost ADD COLUMN reported INTEGER NOT NULL DEFAULT 0",
+            // What the lease reserves when the queen sized it by its job; NULL
+            // is its class size.
+            "ALTER TABLE leases ADD COLUMN reserve_mib INTEGER",
         ] {
             // sqlx-runtime-query: one-off additive migration, no data involved
             if let Err(e) = sqlx::query(ddl).execute(&mut *conn).await
@@ -1525,8 +1553,8 @@ impl Store {
     pub async fn insert_lease(&self, l: &LeaseRow) -> Result<(), StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
-            "INSERT INTO leases (id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO leases (id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&l.id)
         .bind(&l.drone)
@@ -1539,9 +1567,30 @@ impl Store {
         .bind(l.state.as_str())
         .bind(l.created_at)
         .bind(l.expires_at)
+        .bind(l.reserve_mib.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Set what an active lease reserves: `Some` MiB for its job's learned
+    /// reservation, `None` for its class size. Returns whether it changed a
+    /// lease (false once the lease has ended).
+    pub async fn set_lease_reserve(
+        &self,
+        id: &str,
+        reserve_mib: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let done = sqlx::query(
+            "UPDATE leases SET reserve_mib = ?
+             WHERE id = ? AND state IN ('standby', 'pending', 'running')",
+        )
+        .bind(reserve_mib.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     pub(crate) fn lease_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<LeaseRow, StoreError> {
@@ -1559,6 +1608,9 @@ impl Store {
             state: LeaseStatus::parse(&r.get::<String, _>("state"))?,
             created_at: r.get("created_at"),
             expires_at: r.get("expires_at"),
+            reserve_mib: r
+                .get::<Option<i64>, _>("reserve_mib")
+                .and_then(|v| u64::try_from(v).ok()),
         })
     }
 
@@ -1566,7 +1618,7 @@ impl Store {
     pub async fn active_leases(&self) -> Result<Vec<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at FROM leases WHERE state IN ('standby', 'pending', 'running') ORDER BY created_at, id",
+            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib FROM leases WHERE state IN ('standby', 'pending', 'running') ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1575,7 +1627,7 @@ impl Store {
 
     pub async fn lease(&self, id: &str) -> Result<Option<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let row = sqlx::query("SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at FROM leases WHERE id = ?")
+        let row = sqlx::query("SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib FROM leases WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -1616,6 +1668,12 @@ impl Store {
 
     /// Record a drone's result for its own lease. Returns false if `drone`
     /// does not own `id`. Re-reporting a finished lease is accepted.
+    ///
+    /// The first result of a lease the queen already ended without one
+    /// still counts: an ephemeral runner deregisters when its job ends, so
+    /// a pass can mark the lease done while its drone is still cleaning up,
+    /// and the result that follows carries the only record of the job's
+    /// peak memory and of an OOM kill. Its end time stays the queen's.
     pub async fn finish_lease(
         &self,
         id: &str,
@@ -1635,8 +1693,11 @@ impl Store {
         }
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let ended = sqlx::query(
-            "UPDATE leases SET state = 'done', finished_at = ?, jit_config = NULL, exit_code = ?, duration_secs = ?, peak_rss_mib = ?, oom_killed = ?
-             WHERE id = ? AND state IN ('standby', 'pending', 'running', 'expired')",
+            "UPDATE leases SET state = 'done',
+               finished_at = CASE WHEN state = 'done' THEN COALESCE(finished_at, ?1) ELSE ?1 END,
+               jit_config = NULL, exit_code = ?2, duration_secs = ?3, peak_rss_mib = ?4, oom_killed = ?5
+             WHERE id = ?6 AND (state IN ('standby', 'pending', 'running', 'expired')
+               OR (state = 'done' AND exit_code IS NULL))",
         )
         .bind(now)
         .bind(i64::from(result.exit_code))
@@ -1787,7 +1848,7 @@ impl Store {
     pub async fn undelivered(&self, drone: &str) -> Result<Vec<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at FROM leases WHERE drone = ? AND state = 'pending' AND jit_config IS NOT NULL ORDER BY created_at, id",
+            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib FROM leases WHERE drone = ? AND state = 'pending' AND jit_config IS NOT NULL ORDER BY created_at, id",
         )
         .bind(drone)
         .fetch_all(&self.pool)
@@ -1799,7 +1860,7 @@ impl Store {
     pub async fn standby_leases(&self, drone: &str) -> Result<Vec<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at FROM leases WHERE drone = ? AND state = 'standby' ORDER BY created_at, id",
+            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib FROM leases WHERE drone = ? AND state = 'standby' ORDER BY created_at, id",
         )
         .bind(drone)
         .fetch_all(&self.pool)
@@ -1870,6 +1931,7 @@ mod tests {
             state: LeaseStatus::Pending,
             created_at: 100,
             expires_at: 400,
+            reserve_mib: None,
         }
     }
 
@@ -1877,6 +1939,27 @@ mod tests {
         let s = Store::open_in_memory().await.unwrap();
         s.enroll(drone, &format!("hash-{drone}"), 1).await.unwrap();
         s
+    }
+
+    impl Store {
+        /// What a finished lease teaches job memory: its peak, whether it
+        /// was OOM-killed, and when it ended.
+        async fn job_memory_rows(&self, id: &str) -> (Option<u64>, bool, i64) {
+            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+            let r = sqlx::query(
+                "SELECT peak_rss_mib, oom_killed, finished_at FROM leases WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+            (
+                r.get::<Option<i64>, _>("peak_rss_mib")
+                    .and_then(|v| u64::try_from(v).ok()),
+                r.get("oom_killed"),
+                r.get("finished_at"),
+            )
+        }
     }
 
     /// A database created before the newest columns existed must open, migrate
@@ -1999,14 +2082,55 @@ VALUES ('l1', 'd1', 'medium', 'pr', '[\"a\"]', 'borg-d1-l1', 7, 'jit', 'pending'
             Finish::Ended
         );
         // A retried result is accepted and changes nothing.
+        let retried = LeaseResult {
+            peak_rss_mib: Some(999),
+            oom_killed: true,
+            ..r.clone()
+        };
         assert_eq!(
-            s.finish_lease("l1", "d1", &r, 600).await.unwrap(),
+            s.finish_lease("l1", "d1", &retried, 600).await.unwrap(),
             Finish::AlreadyEnded
         );
+        let kept = s.job_memory_rows("l1").await;
+        assert_eq!(kept, (Some(100), false, 500));
         let l = s.lease("l1").await.unwrap().unwrap();
         assert_eq!(l.state, LeaseStatus::Done);
         assert!(l.jit_config.is_none(), "secret dropped when the lease ends");
         assert!(s.active_leases().await.unwrap().is_empty());
+    }
+
+    /// The queen ends a lease whose runner deregistered before its drone has
+    /// reported. The result that follows is the lease's first: its peak
+    /// memory and OOM kill are kept, at the end time the queen recorded.
+    #[tokio::test]
+    async fn the_first_result_of_a_lease_the_queen_already_ended_is_kept() {
+        let s = store_with("d1").await;
+        s.insert_lease(&lease("l1", "d1")).await.unwrap();
+        s.set_state("l1", LeaseStatus::Running, 100).await.unwrap();
+        s.set_state("l1", LeaseStatus::Done, 400).await.unwrap();
+        assert_eq!(s.job_memory_rows("l1").await, (None, false, 400));
+        let killed = LeaseResult {
+            exit_code: 137,
+            duration_secs: 5,
+            peak_rss_mib: Some(7000),
+            oom_killed: true,
+        };
+        assert_eq!(
+            s.finish_lease("l1", "d1", &killed, 500).await.unwrap(),
+            Finish::Ended
+        );
+        assert_eq!(s.job_memory_rows("l1").await, (Some(7000), true, 400));
+        // Only the first: a retry changes nothing.
+        let retried = LeaseResult {
+            peak_rss_mib: Some(1),
+            oom_killed: false,
+            ..killed
+        };
+        assert_eq!(
+            s.finish_lease("l1", "d1", &retried, 600).await.unwrap(),
+            Finish::AlreadyEnded
+        );
+        assert_eq!(s.job_memory_rows("l1").await, (Some(7000), true, 400));
     }
 
     #[tokio::test]

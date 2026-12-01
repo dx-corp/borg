@@ -236,7 +236,8 @@ pub struct EnvFacts {
 /// One broken host invariant, as the drone reports it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct InvariantFailure {
-    /// Stable key: `ip_forward`, `docker_daemon`, `container_network`, `disk`.
+    /// Stable key: `ip_forward`, `docker_daemon`, `container_network`, `disk`,
+    /// `slots`.
     pub(crate) check: String,
     /// What failed, for people.
     pub(crate) detail: String,

@@ -33,6 +33,7 @@ fn input(drones: Vec<DroneState>, count: u32) -> AllocatorInput {
         admission: None,
         pr_turn: PrTurn::default(),
         larger_hold: LargerHold::default(),
+        mint_mem_mib: Default::default(),
     }
 }
 
@@ -147,6 +148,7 @@ fn records_reservation_and_whether_backfill_preserves_the_reserved_job() {
             scope: Scope::Main,
             state: LeaseState::Running,
             disk_mib: None,
+            mem_mib: None,
         });
         i.queue_ages.push(QueueAge {
             class: Class::Heavy,
@@ -235,6 +237,7 @@ fn starvation_never_reserves_a_host_that_declines_the_demand() {
         scope: Scope::Main,
         state: LeaseState::Running,
         disk_mib: None,
+        mem_mib: None,
     });
     i.queue_ages.push(QueueAge {
         class: Class::Heavy,

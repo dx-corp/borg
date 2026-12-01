@@ -3,6 +3,7 @@ use super::*;
 mod admitting;
 mod deploy_turns;
 mod disk_reserve;
+mod job_memory;
 mod reservations;
 
 /// 28 GiB host with 16 vCPU and Docker, already net of the OS reserve.
@@ -50,6 +51,7 @@ fn input(demand: &[(Class, Scope, u32)], drones: Vec<DroneState>) -> AllocatorIn
         admission: None,
         pr_turn: PrTurn::default(),
         larger_hold: LargerHold::default(),
+        mint_mem_mib: Default::default(),
     }
 }
 
@@ -67,6 +69,7 @@ fn lease(drone: &str, class: Class, scope: Scope, state: LeaseState) -> ActiveLe
         scope,
         state,
         disk_mib: None,
+        mem_mib: None,
     }
 }
 
@@ -1993,13 +1996,7 @@ fn memory_in_use_beyond_commitments_shrinks_the_room() {
     // class: the room is the budget less 14 GiB, as without live facts.
     let mut i = queen_input(&[(Class::Medium, Scope::Main, 2)], vec![host("a")]);
     i.drones[0].live.mem_used_mib = Some(3 * 1024);
-    i.leases = vec![ActiveLease {
-        drone_id: "a".into(),
-        class: Class::Heavy,
-        scope: Scope::Main,
-        state: LeaseState::Running,
-        disk_mib: None,
-    }];
+    i.leases = vec![lease("a", Class::Heavy, Scope::Main, LeaseState::Running)];
     assert_eq!(count(&allocate(&i), Class::Medium, Scope::Main), 1);
 }
 
@@ -2048,13 +2045,7 @@ fn drones_on_one_node_share_its_free_memory() {
         vec![on_node("a", 28 * 1024), on_node("b", 28 * 1024)],
     );
     i.drones[0].live.mem_used_mib = Some(2 * 1024);
-    i.leases = vec![ActiveLease {
-        drone_id: "a".into(),
-        class: Class::Heavy,
-        scope: Scope::Main,
-        state: LeaseState::Running,
-        disk_mib: None,
-    }];
+    i.leases = vec![lease("a", Class::Heavy, Scope::Main, LeaseState::Running)];
     assert_eq!(count(&allocate(&i), Class::Heavy, Scope::Main), 0);
     // Different nodes do not share.
     i.drones[1].live.host = Some(HostMemory {
@@ -2070,7 +2061,7 @@ fn shared_node_memory_bounds_idle_slots() {
     let idle = idle_after(
         &[on_node("a", 20 * 1024), on_node("b", 20 * 1024)],
         &[],
-        &queen_classes(),
+        (&queen_classes(), &MintMem::new()),
         None,
     );
     let heavy = idle
@@ -2846,7 +2837,7 @@ fn idle_slots_leave_out_disk_already_promised() {
         Scope::Main,
         LeaseState::Pending,
     )];
-    let idle = idle_after(&i.drones, &held, &i.classes, None);
+    let idle = idle_after(&i.drones, &held, (&i.classes, &MintMem::new()), None);
     let heavy = idle
         .iter()
         .find(|c| c.class == Class::Heavy)

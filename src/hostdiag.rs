@@ -913,6 +913,7 @@ mod tests {
             state: LeaseStatus::Running,
             created_at,
             expires_at: created_at + 600,
+            reserve_mib: None,
         }
     }
 

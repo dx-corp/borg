@@ -34,7 +34,7 @@ use crate::burst::{
     Action as BurstAction, BurstSettings, BurstState, BurstView, BurstVm,
     Decision as BurstDecision, ObservedDrone, ZONE_COOLDOWN_SECS,
 };
-use crate::classes::{Class, Scope, disk_labels_mib};
+use crate::classes::{Class, Scope};
 use crate::config::{QueenConfig, StandbySettings};
 use crate::envcontract::{
     CheckKind, CheckState, Mode, Need, blocked_classes, capability_states, fresh_disk_admissions,
@@ -47,6 +47,7 @@ use crate::health::{DroneHealth, DroneInfo, Outcome, OutcomeKind, evaluate};
 use crate::homeostasis::{Controller, KeyInput, KeyReport};
 use crate::hostlost::HostLostRerunner;
 use crate::janitor::Janitor;
+use crate::jobmem::JobMemoryView;
 use crate::mirror_auth::MirrorAuth;
 use crate::preempt::{PreemptInput, Running, select as select_victims};
 use crate::probe::Capacity;
@@ -93,6 +94,8 @@ pub struct Snapshot {
     pub homeostasis: Vec<KeyReport>,
     /// Learned per-drone, per-class profiles (empty when off).
     pub profiles: Vec<ClassProfile>,
+    /// Learned per-job memory reservations at the last pass.
+    pub job_memory: JobMemoryView,
     /// The gated rollout after the last pass; `None` when not gated.
     pub rollout: Option<RolloutView>,
     pub wake: WakeView,
@@ -355,6 +358,8 @@ pub struct Queen {
     mirror_auth: Option<MirrorAuth>,
     homeostasis: std::sync::Mutex<Controller>,
     profile_cache: std::sync::Mutex<Option<(i64, Vec<ClassProfile>)>>,
+    /// Learned per-job memory, between refreshes; see [`crate::jobmem`].
+    job_memory_cache: std::sync::Mutex<crate::jobmem::Cached>,
     wake: std::sync::Mutex<WakePlanner>,
     unit_joins: AtomicU64,
     unit_receipts: AtomicU64,
@@ -454,6 +459,7 @@ fn split_running<'a>(
                     scope: l.scope,
                     started_at,
                     preempted: preempted.contains(l.id.as_str()),
+                    mem_mib: l.reserve_mib,
                 });
             }
             None => others.push(as_active(l)),
@@ -490,6 +496,7 @@ impl Queen {
             mirror_auth: None,
             homeostasis: std::sync::Mutex::new(Controller::new()),
             profile_cache: std::sync::Mutex::new(None),
+            job_memory_cache: std::sync::Mutex::new(None),
             wake: std::sync::Mutex::new(WakePlanner::new()),
             unit_joins: AtomicU64::new(0),
             unit_receipts: AtomicU64::new(0),
@@ -726,7 +733,7 @@ impl Queen {
             let mut w = self.watch.lock().expect("fleet watch lock");
             offline_static_runners(&runners, &prefix, now_ts, &mut w.offline_since)
         };
-        let active = self.reconcile(&ours, now_ts).await?;
+        let mut active = self.reconcile(&ours, now_ts).await?;
         self.reap(&ours, &active).await;
 
         let mut jobs = Vec::new();
@@ -828,6 +835,10 @@ impl Queen {
             |j| self.summarize(j, now),
         );
         let schedulable_slots = self.class_slots(&drones);
+        // Size leases by their jobs before anything counts their room.
+        let job_memory = self
+            .size_leases(now_ts, &mut active, &observed, &jobs, &drones)
+            .await;
         if let Err(e) = self.advance_units(now_ts, &fresh_names).await {
             tracing::warn!("unit pass failed: {e}");
         }
@@ -854,6 +865,7 @@ impl Queen {
             admission: self.cfg.admission.as_ref().map(|a| a.thresholds()),
             pr_turn: self.pr_turn(),
             larger_hold: LargerHold::default(),
+            mint_mem_mib: job_memory.applied_mint(),
         };
         let mut unit_reserved = Vec::new();
         let mut deploy_grants = Vec::new();
@@ -868,13 +880,11 @@ impl Queen {
             deploy_grants = deploy.grants;
             deploy_decisions = deploy.decisions;
             let mut held = placement_leases.clone();
-            spent_bids.extend(deploy_grants.iter().map(|g| ActiveLease {
-                drone_id: g.drone_id.clone(),
-                class: g.class,
-                scope: g.scope,
-                state: LeaseState::Pending,
-                disk_mib: disk_labels_mib(&g.labels),
-            }));
+            spent_bids.extend(
+                deploy_grants
+                    .iter()
+                    .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
+            );
             held.extend(spent_bids.iter().cloned());
             let units = self
                 .place_units(
@@ -901,15 +911,11 @@ impl Queen {
                 &self.unit_leases().await,
             );
             runner_input.leases = placement_leases.clone();
-            runner_input
-                .leases
-                .extend(deploy_grants.iter().map(|g| ActiveLease {
-                    drone_id: g.drone_id.clone(),
-                    class: g.class,
-                    scope: g.scope,
-                    state: LeaseState::Pending,
-                    disk_mib: disk_labels_mib(&g.labels),
-                }));
+            runner_input.leases.extend(
+                deploy_grants
+                    .iter()
+                    .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
+            );
             // A starving unit needs contiguous room as existing work drains.
             // Do not refill its eligible reserved host with new CI this tick.
             spend_bids(&mut runner_input.drones, &spent_bids);
@@ -959,13 +965,7 @@ impl Queen {
         let runner_spent: Vec<ActiveLease> = allocation
             .grants
             .iter()
-            .map(|g| ActiveLease {
-                drone_id: g.drone_id.clone(),
-                class: g.class,
-                scope: g.scope,
-                state: LeaseState::Pending,
-                disk_mib: disk_labels_mib(&g.labels),
-            })
+            .map(|g| ActiveLease::of_grant(g, LeaseState::Pending))
             .collect();
         held.extend(runner_spent.iter().cloned());
         // Deploy grants already occur in spent_bids; add only later CI grants.
@@ -1013,17 +1013,16 @@ impl Queen {
         // alarm and burst judge room after placement; otherwise a pass that
         // fills the last free slots reads as idle capacity and no demand.
         let mut held_after = placement_leases;
-        held_after.extend(allocation.grants.iter().map(|g| ActiveLease {
-            drone_id: g.drone_id.clone(),
-            class: g.class,
-            scope: g.scope,
-            state: LeaseState::Pending,
-            disk_mib: disk_labels_mib(&g.labels),
-        }));
+        held_after.extend(
+            allocation
+                .grants
+                .iter()
+                .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
+        );
         let idle_after = crate::allocator::idle_after(
             &runner_input.drones,
             &held_after,
-            &runner_input.classes,
+            (&runner_input.classes, &runner_input.mint_mem_mib),
             runner_input.admission,
         );
         let deploy_live = capacity_alarm::live_deploy_drones(
@@ -1102,6 +1101,10 @@ impl Queen {
                 state: LeaseStatus::Pending,
                 created_at: now_ts,
                 expires_at: now_ts + self.cfg.lease_ttl_secs,
+                // A grant sized under its class reserves that until its
+                // job is known; see `size_leases`.
+                reserve_mib: (grant.mem_mib < self.cfg.classes.spec(grant.class).mem_mib)
+                    .then_some(grant.mem_mib),
             };
             if let Err(e) = self.store.insert_lease(&row).await {
                 // Do not leave an unowned registration behind.
@@ -1136,7 +1139,24 @@ impl Queen {
         // lease expires `lease_ttl_secs` after `now_ts`: run first, a batch of
         // four creates could publish grants already past their startup window.
         let burst = self
-            .burst_pass(now_ts, &drone_rows, &held_after, &burst_unmet, &idle_after)
+            .burst_pass(
+                now_ts,
+                &drone_rows,
+                &held_after,
+                &burst_unmet,
+                &job_memory::burst_idle(
+                    &idle_after,
+                    || {
+                        crate::allocator::idle_after(
+                            &runner_input.drones,
+                            &held_after,
+                            (&runner_input.classes, &Default::default()),
+                            runner_input.admission,
+                        )
+                    },
+                    &queued_units,
+                ),
+            )
             .await;
         if let Some(e) = lease_error {
             return Err(e.into());
@@ -1163,7 +1183,7 @@ impl Queen {
             &active,
             &placement_drones,
             &mut held_after,
-            &self.cfg.classes,
+            (&self.cfg.classes, &runner_input.mint_mem_mib),
             |l| {
                 ours.get(l.runner_name.as_str())
                     .is_none_or(|r| !r.busy && r.status != "online")
@@ -1238,6 +1258,7 @@ impl Queen {
                 others: &others,
                 running: &running,
                 unmet: &preempt_unmet,
+                mint: &runner_input.mint_mem_mib,
                 queue_ages: &preempt_ages,
                 now: now_ts,
             });
@@ -1285,6 +1306,7 @@ impl Queen {
             s.admission = allocation.admission.clone();
             s.homeostasis = homeostasis;
             s.profiles = profiles;
+            s.job_memory = job_memory.view;
             s.wake = wake;
             s.static_runners = statics;
             s.static_offline = static_offline;
@@ -1412,6 +1434,7 @@ impl Queen {
                         state: LeaseStatus::Standby,
                         created_at: now_ts,
                         expires_at: i64::MAX,
+                        reserve_mib: None,
                     };
                     if let Err(e) = self.store.insert_lease(&row).await {
                         let _ = self.github.delete_runner(minted.runner_id).await;
@@ -1423,6 +1446,7 @@ impl Queen {
                         scope: Scope::Deploy,
                         state: LeaseState::Standby,
                         disk_mib: None,
+                        mem_mib: None,
                     });
                 }
             }
@@ -1476,6 +1500,7 @@ impl Queen {
                             LeaseState::Held
                         },
                         disk_mib: None,
+                        mem_mib: None,
                     })
                 })
                 .collect(),
@@ -1837,6 +1862,7 @@ impl Queen {
                     admission,
                     pr_turn: PrTurn::default(),
                     larger_hold: LargerHold::with_elsewhere(policy.larger.to_vec()),
+                    mint_mem_mib: Default::default(),
                 },
                 &reservations,
                 &backlog,
@@ -1897,6 +1923,7 @@ impl Queen {
                     scope: g.scope,
                     state: LeaseState::Held,
                     disk_mib: None,
+                    mem_mib: None,
                 };
                 base.push(lease.clone());
                 placed.leases.push(lease);
@@ -2941,6 +2968,7 @@ mod capacity_alarm;
 mod coverage;
 mod families;
 mod hostlost;
+mod job_memory;
 mod pinned;
 mod rollout_pass;
 #[cfg(test)]

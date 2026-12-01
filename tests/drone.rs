@@ -843,7 +843,7 @@ async fn with_a_job_user_the_runner_and_its_file_operations_go_through_setpriv()
         "run.sh is started through setpriv: {calls}"
     );
     assert!(
-        has("rm -rf -- ") && has("/work/slot-15"),
+        (has("rm -rf --one-file-system -- ") || has("rm -rf -x -- ")) && has("/work/slot-15"),
         "cleanup removes the slot as the job user: {calls}"
     );
 

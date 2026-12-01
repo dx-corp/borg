@@ -194,7 +194,7 @@ async fn run(ctx: &LeaseContext, grant: &UnitGrant, output: &Arc<Mutex<Output>>)
     };
     // Held until this function returns, so the memory is free before the
     // slot cleanup and the result report that follow it.
-    let reservation = match super::reserve_memory(ctx, &grant.unit_id, "work unit", |why| {
+    let reservation = match super::reserve_memory(ctx, &grant.unit_id, "work unit", None, |why| {
         output_note(
             output,
             &format!("[borg] waiting for memory on this host: {why}"),

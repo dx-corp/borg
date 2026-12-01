@@ -741,3 +741,93 @@ fn a_drone_is_fleet_ready_only_while_the_queen_keeps_answering_it() {
     .unwrap();
     assert!(!old.fleet_ready());
 }
+
+/// A lease grant as the queen sends it, sized by its job or not.
+fn lease_grant(id: &str, reserve_mem_mib: Option<u64>) -> crate::api::LeaseGrant {
+    let mut grant = serde_json::json!({
+        "lease_id": id, "class": "heavy", "scope": "main", "labels": [],
+        "runner_name": format!("borg-host-{id}"), "jit_config": "jit", "expires_at": 0,
+    });
+    if let Some(mib) = reserve_mem_mib {
+        grant["reserve_mem_mib"] = mib.into();
+    }
+    // Through the wire both ways: what the queen serializes, the drone reads.
+    let parsed: crate::api::LeaseGrant = serde_json::from_value(grant).unwrap();
+    serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap()
+}
+
+fn reserve_lease(
+    ledger: &Arc<Ledger>,
+    grant: &crate::api::LeaseGrant,
+) -> Result<Reservation, Blocked> {
+    ledger.reserve_placed_sized(
+        &grant.lease_id,
+        grant.class,
+        grant.reserve_mem_mib,
+        "runner lease",
+        0,
+    )
+}
+
+#[test]
+fn a_lease_the_queen_sized_by_its_job_reserves_the_same_number_here() {
+    let ledger = Ledger::new(mac());
+    // The queen holds 4 GiB for this heavy lease; so does the ledger, not
+    // the 28 GiB this host reserves for the class.
+    let sized = lease_grant("l-1", Some(4096));
+    assert_eq!(sized.reserve_mem_mib, Some(4096));
+    let _one = reserve_lease(&ledger, &sized).unwrap();
+    assert_eq!(ledger.status(roomy(), 0).reserved_mem_mib, 4096);
+    // A grant without a size (an older queen, or `job_memory` off) reserves
+    // the class's memory by this host's table, as before.
+    let by_class = lease_grant("l-2", None);
+    assert_eq!(by_class.reserve_mem_mib, None);
+    let _two = reserve_lease(&ledger, &by_class).unwrap();
+    assert_eq!(ledger.status(roomy(), 0).reserved_mem_mib, 4096 + 28_672);
+    // Sized leases fit where class-sized ones would not: 100 GiB holds the
+    // two above and seventeen more at 4 GiB, and then the budget still binds.
+    let more: Vec<Reservation> = (0..17)
+        .map(|i| reserve_lease(&ledger, &lease_grant(&format!("m-{i}"), Some(4096))).unwrap())
+        .collect();
+    assert_eq!(
+        reserve_lease(&ledger, &lease_grant("l-3", Some(4096))).unwrap_err(),
+        Blocked::MemoryBudget {
+            reserved_mib: 102_400,
+            need_mib: 4096,
+            budget_mib: 102_400,
+        }
+    );
+    drop(more);
+}
+
+#[test]
+fn a_running_lease_follows_the_queens_sizing_of_its_job() {
+    let ledger = Ledger::new(mac());
+    let _lease = reserve_lease(&ledger, &lease_grant("l-1", Some(4096))).unwrap();
+    let reserved = || ledger.status(roomy(), 0).reserved_mem_mib;
+    // Its runner took a job the queen knows needs 30 GiB.
+    assert!(ledger.resize_placed("l-1", Some(30_000)));
+    assert_eq!(reserved(), 30_000);
+    assert!(!ledger.resize_placed("l-1", Some(30_000)), "no change");
+    // A job nothing is known about: the class's memory by this host's table.
+    assert!(ledger.resize_placed("l-1", None));
+    assert_eq!(reserved(), 28_672);
+    // Not a lease this ledger holds.
+    assert!(!ledger.resize_placed("l-9", Some(1)));
+    // A local token is the caller's own build: the queen never sizes it.
+    let _token = grant(&ledger, Class::Light, &roomy(), 0).unwrap();
+    let token_id = ledger
+        .status(roomy(), 0)
+        .running
+        .iter()
+        .find(|h| h.kind == HolderKind::Token)
+        .map(|h| h.id.clone())
+        .unwrap();
+    assert!(!ledger.resize_placed(&token_id, Some(1)));
+    // A lease that grows past the budget keeps it: later work waits.
+    assert!(ledger.resize_placed("l-1", Some(120_000)));
+    assert!(matches!(
+        ledger.reserve_placed("u-1", Class::Light, "unit", 0),
+        Err(Blocked::MemoryBudget { .. })
+    ));
+}

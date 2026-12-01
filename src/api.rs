@@ -24,11 +24,12 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 mod handoff;
+mod job_memory;
 mod sanitize;
 mod serve;
 mod wire;
 pub use serve::{RUNTIME_SHUTDOWN, SHUTDOWN_GRACE, block_on_bounded, serve, serve_with_grace};
-pub use wire::{LeaseGrant, ResultRequest};
+pub use wire::{LeaseGrant, LeaseReserve, ResultRequest};
 
 use crate::allocator::{
     ActiveLease, AdmissionState, DroneState, HostCaps, Reservation, Unmet, admissible_slots,
@@ -229,6 +230,12 @@ pub struct HeartbeatResponse {
     /// memory only and never log it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_credential: Option<crate::mirror_auth::MirrorCredential>,
+    /// What each lease this drone runs reserves now: the drone's local
+    /// admission ledger follows it. A lease with no size holds its class's
+    /// memory, which is every lease with `job_memory` off. Absent from older
+    /// queens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lease_reserve: Vec<wire::LeaseReserve>,
 }
 
 #[derive(Debug)]
@@ -684,7 +691,8 @@ async fn heartbeat(
                 runner_name: l.runner_name,
                 jit_config: l.jit_config?,
                 expires_at: l.expires_at,
-                memory: lease_memory(&queen, l.class),
+                memory: job_memory::lease_memory(&queen, l.class, None),
+                reserve_mem_mib: None,
                 min_free_disk_bytes: Some(
                     queen
                         .config()
@@ -743,10 +751,12 @@ async fn heartbeat(
                 jit_config: l.jit_config?,
                 expires_at: l.expires_at,
                 min_free_disk_bytes: None,
-                memory: lease_memory(&queen, l.class),
+                memory: job_memory::lease_memory(&queen, l.class, l.reserve_mib),
+                reserve_mem_mib: job_memory::applied_reserve(&queen, l.reserve_mib),
             })
         })
         .collect();
+    let lease_reserve = job_memory::lease_reserves(&queen, &drone, &req.active_leases).await?;
     let mirror_credential = match queen.mirror_auth() {
         Some(mirror) => match mirror.credential().await {
             Ok(credential) => Some(credential),
@@ -788,14 +798,8 @@ async fn heartbeat(
         start_standby,
         drop_standby,
         mirror_credential,
+        lease_reserve,
     }))
-}
-
-/// The memory limit a lease of `class` runs under, if limits are on.
-fn lease_memory(queen: &Queen, class: Class) -> Option<crate::drone::memlimit::LeaseMemory> {
-    let cfg = queen.config();
-    let mem = cfg.classes.spec(class).mem_mib;
-    cfg.lease_memory.as_ref().map(|m| m.limit(mem))
 }
 
 async fn lease_result(
@@ -827,6 +831,9 @@ async fn lease_result(
                 .store()
                 .record_health_event(now, &drone, "oom_killed", &reason)
                 .await?;
+            // The job's next run is sized by this kill, not by what was
+            // learned before it.
+            queen.forget_job_memory();
         }
         // A drone that reports its lease's result was not lost, whether or
         // not the rerunner already decided the record.
@@ -1142,6 +1149,10 @@ pub struct Status {
     pub health_systemic: bool,
     pub homeostasis: Vec<KeyReport>,
     pub profiles: Vec<crate::profile::ClassProfile>,
+    /// Learned per-job memory reservations: what a new runner reserves, what
+    /// the active leases hold against their class sizes, reserved against
+    /// used memory over the last day, and the jobs furthest from their class.
+    pub job_memory: crate::jobmem::JobMemoryView,
     pub wake: crate::wake::WakeView,
     /// Build-box reclaim: bytes ever really deleted and the newest audit
     /// entries.
@@ -1272,6 +1283,13 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
     let active = queen.store().active_leases().await?;
 
     let mut held: Vec<ActiveLease> = active.iter().map(crate::queen::as_active).collect();
+    // What a runner minted at the last pass reserved, so free slots are
+    // counted by the size the next grant takes.
+    let mint = if cfg.job_memory.applies() {
+        snap.job_memory.mint_mem()
+    } else {
+        crate::allocator::MintMem::new()
+    };
     // Placed work units hold capacity like running leases.
     if cfg.units.enabled {
         use crate::units::UnitState;
@@ -1328,7 +1346,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
                 } else {
                     // The room the allocator would place in: memory, vCPU
                     // and caps, and no more than the disk admits.
-                    admissible_slots(&state, &held, class, &cfg.classes)
+                    admissible_slots(&state, &held, class, (&cfg.classes, &mint))
                 };
                 free_slots_here.insert(class, free);
                 theoretical_here.insert(
@@ -1438,7 +1456,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
     let admitting = crate::allocator::admitting_by_drone(
         &states,
         &held,
-        &cfg.classes,
+        (&cfg.classes, &mint),
         cfg.admission.as_ref().map(|a| a.thresholds()),
     );
     free_by_class.clear();
@@ -1575,6 +1593,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         health_systemic: snap.health_systemic,
         homeostasis: snap.homeostasis,
         profiles: snap.profiles,
+        job_memory: snap.job_memory,
         wake: snap.wake,
         // Disabled units show only `enabled: false`: old records are not
         // live state, and no unit is placed or served.
@@ -2059,6 +2078,7 @@ pub fn render_metrics(status: &Status) -> String {
                 .collect(),
         );
     }
+    job_memory::metrics(&status.job_memory, &mut gauge);
     gauge(
         "borg_drone_free_mem_mib",
         "Memory budget left on a drone after its active leases.",
@@ -2326,7 +2346,8 @@ pub fn render_metrics(status: &Status) -> String {
     gauge(
         "borg_drone_host_invariant_failing",
         "1 for each host invariant a drone reports broken (ip_forward, docker_daemon, \
-         container_network, disk); it takes no leases while one other than disk fails.",
+         container_network, disk, slots); it takes no leases while one other than disk fails. \
+         slots: every slot directory holds files the drone cannot remove.",
         status
             .drones
             .iter()

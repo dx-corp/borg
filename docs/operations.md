@@ -20,6 +20,7 @@ Configuration, scheduling, drone administration, and protocol details for
   - [Build-box reclaim](#build-box-reclaim)
   - [Quorum rollout](#quorum-rollout)
   - [Learned profiles](#learned-profiles)
+  - [Learned job memory](#learned-job-memory)
   - [Owned hosts before burst](#owned-hosts-before-burst)
   - [Warm-floor controller](#warm-floor-controller)
   - [Host health](#host-health)
@@ -974,6 +975,87 @@ gets work only when nothing better has room, and above the admission
 thresholds it gets none. Light work keeps packing onto the tightest fit.
 `/explain` shows each candidate's `host` term next to `bid` and `profile`.
 
+### Learned job memory
+
+A class reserves one size for every job that asks for it, and most jobs use a
+fraction of it. The queen learns what each job needs from the leases that ran
+it, and reserves that instead, so the same drones run more jobs at once. A job
+is its repository and GitHub job name.
+
+A job's reservation is the 95th percentile of its peak memory over the last 14
+days, times 1.25, at least 512 MiB, once it has five finished leases with a
+memory reading. A lease that was OOM-killed says the job needed more than it
+was seen to use: later runs reserve at least the class size, and twice the
+killed lease's peak. The retry of an OOM-killed job is sized that way from the
+next pass: the queen takes the job from GitHub's listing of the lease's runner
+when the drone's result names none, and keeps the first result of a lease it
+had already ended (a runner deregisters before its drone reports).
+
+GitHub, not the queen, chooses which queued job a new runner takes, so a lease
+is sized in two steps:
+
+| When | What the lease reserves |
+| --- | --- |
+| Minted | The most any queued job it could take is known to need, never more than the class size. A runner takes the jobs whose labels it carries: a deploy runner deploy jobs, a main runner main jobs, a pull-request runner pull-request and main jobs. One such queued job nothing is known about keeps the class size for every runner minted meanwhile. So does a warm runner with no such job queued. |
+| Its job is known (GitHub reports the job in progress on its runner, one pass later) | What that job needs: less than the class for most jobs, more for the few that outgrow it, up to the drone's budget and the lease's memory limit. A drone without a delegated cgroup enforces no limit, so a job seen to peak above the limit reserves up to that peak. An unknown job goes back to the class size. |
+
+The class still sets the vCPU share, the labels and the memory limit
+(`lease_memory`, the class size plus headroom, so the limit is never below
+what a lease reserves). A drone hosts a class only if its budget fits the
+class size, whatever the queued jobs need. The grant carries the reservation
+(`reserve_mem_mib`) and each heartbeat answer lists what the drone's running
+leases reserve now (`lease_reserve`), so a drone with
+[local admission](#builds-on-a-shared-workstation) holds the same number in
+its ledger. That drone still caps the leases of a class by its own class table
+(`max_class_leases`).
+
+Everything that counts room counts it the same way. Preemption cancels a job
+only if what the other leases reserve leaves the starving runner its mint
+size. An idle standby yields when its room fits the waiting deploy runner at
+its mint size. Work units keep their class size, so the burst rule counts a
+class's idle slots at the class size while units of that class wait.
+
+```toml
+[job_memory]
+enabled = true       # false: every lease reserves its class size, at once
+dry_run = false      # true: learn and report, reserve class sizes
+window_days = 14
+min_samples = 5
+percentile = 95
+margin_pct = 125
+floor_mib = 512
+oom_factor_pct = 200
+refresh_secs = 300
+```
+
+With `enabled = false` or `dry_run = true` a lease sized earlier goes back to
+its class size at the next grant, heartbeat and pass, and the heartbeat tells
+the drone's ledger so.
+
+`/status` reports it under `job_memory`: what a runner minted at the last pass
+reserved per class and scope (`mint`), what the active leases hold next to what
+their class sizes would (`active`), reserved against used memory-time and OOM
+kills over the last day's finished leases (`recent`), and the 50 learned jobs
+furthest from their class size with their samples, percentile and reservation
+(`jobs`). In dry-run the same fields say what would be reserved. `/metrics`:
+
+| Metric | Meaning |
+| --- | --- |
+| `borg_job_memory_applied` | 1 while leases reserve learned sizes (on and not dry-run). |
+| `borg_job_memory_jobs_learned` | Jobs with a learned reservation. |
+| `borg_job_memory_mint_mib{class,scope}` | What a runner minted at the last pass reserved, where under the class size. |
+| `borg_job_memory_active_leases{class,coverage}` | Active leases; `coverage="learned"` counts those running a job with a learned reservation. |
+| `borg_job_memory_active_reserved_mib{class,sizing}` | What the active leases reserve by `sizing="class"` and `sizing="learned"`. |
+| `borg_job_memory_recent_mib_seconds{class,kind}` | Memory-time of the last day's finished leases: `reserved`, `class` and `used` (at each lease's peak). |
+| `borg_job_memory_recent_leases{class,coverage}` | The last day's finished leases with a known job; `coverage="learned"` ended on a learned reservation. |
+| `borg_job_memory_recent_oom_kills{class}` | OOM kills among them. |
+
+The peak a drone reports is sampled, and without the per-lease Docker endpoint
+it leaves out the job's containers, so a reservation can sit under what a job
+really used. The allocator still charges a drone the larger of what its leases
+reserve and what it measures in use, and the memory limit and the host memory
+guard still apply.
+
 ### Owned hosts before burst
 
 Paid burst drones (names matching `drone_expiry.burst_prefixes`) carry a cost
@@ -1135,7 +1217,7 @@ Production Prometheus scrapes `/metrics` through the tailnet (job
 | `borg_static_runner_offline_seconds{runner}` | Seconds since this queen first saw the runner offline. |
 | `borg_burst_never_enrolled_timestamp_seconds{drone,vm,zone}` | End time of each burst VM that ended in the last 24 hours without its drone ever heartbeating (`burst.never_enrolled` in `/status`). |
 | `borg_drone_info{drone,version,trust}` | The version each drone reports: `<package>+<first 12 hex of the binary's sha256>`, so a drone that missed a roll shows a different `version` from the fleet. Rollout targets without `+` match every build of a release. |
-| `borg_drone_host_invariant_failing{drone,check}` | 1 per host invariant the drone reports broken (`ip_forward`, `docker_daemon`, `container_network`, `disk`; `drone::invariants`). The drone takes no leases while any but `disk` fails (disk has its own admission). The container network check runs a `busybox` container on the default bridge that must resolve and connect to `host_invariants.probe_host:probe_port` (github.com:443) at startup and every `interval_secs` (600). A failed probe is run again after 60 seconds, so a probe that did not finish keeps the drone out for about a minute; it still takes no leases until a probe passes. A probe that did not finish reports why in `host_invariant_failures[].detail` (at most 300 characters): timed out after 120 s, or the exit code (125 means docker could not run the container, an image pull or daemon error), then the first three stderr lines. The image comes from `host_invariants.probe_image` (`busybox:1.37`, which is Docker Hub unless the daemon has a registry mirror), pulled when missing; point it at a mirror a host without Docker Hub access can reach. |
+| `borg_drone_host_invariant_failing{drone,check}` | 1 per host invariant the drone reports broken (`ip_forward`, `docker_daemon`, `container_network`, `disk`, `slots`; `drone::invariants`). The drone takes no leases while any but `disk` fails (disk has its own admission). `slots` means every slot directory holds files the drone could not remove, as root through Docker either, so it can start nothing (see [slots](#slots-path-remapping-and-compile-cache-keys)). The container network check runs a `busybox` container on the default bridge that must resolve and connect to `host_invariants.probe_host:probe_port` (github.com:443) at startup and every `interval_secs` (600). A failed probe is run again after 60 seconds, so a probe that did not finish keeps the drone out for about a minute; it still takes no leases until a probe passes. A probe that did not finish reports why in `host_invariant_failures[].detail` (at most 300 characters): timed out after 120 s, or the exit code (125 means docker could not run the container, an image pull or daemon error), then the first three stderr lines. The image comes from `host_invariants.probe_image` (`busybox:1.37`, which is Docker Hub unless the daemon has a registry mirror), pulled when missing; point it at a mirror a host without Docker Hub access can reach. |
 | `borg_drone_active_leases{drone}` / `borg_drone_accepting{drone}` | Leases the drone runs, and whether it takes new ones: a drone with free capacity 0 and no leases while its class has queued jobs is stuck. |
 
 ### Tailnet enrollment
@@ -2347,6 +2429,36 @@ leases always get distinct slots, and a slot is fully cleaned before it is
 reused, so the next lease in a slot sees exactly the same absolute paths. The
 lease-to-slot mapping is logged (`lease X -> slot N`) and kept in drone state.
 Jobs see `BORG_SLOT`.
+
+Container jobs leave root-owned files in a slot (`_work/_tool/node`,
+`_work/_temp/<uuid>`, `_work/.pnpm-store`) that the job user cannot delete.
+A slot the job user cannot remove after a lease, or at startup, is fouled: no
+lease takes it. A retry that runs beside the heartbeats, one at a time and
+never before the first heartbeat, then empties each fouled slot as root in a
+container and lets the job user remove it:
+`docker run --rm --pull=never --network=none --user=0:0 --read-only --cap-drop=ALL --cap-add=DAC_OVERRIDE --cap-add=FOWNER --security-opt=no-new-privileges --mount type=bind,source=<work_root>,target=/work,bind-recursive=disabled --entrypoint=sh <image id> -c '<script>' borg-slot-rm <device:inode> slot-<N>`.
+A lease's own cleanup and the startup sweep never start that container, so a
+unit's result and an updated drone's first heartbeat do not wait for it.
+
+| Guard | What it does |
+|---|---|
+| Which directory | The job user owns the work root and its parent, so it could swap either for a symlink to any host directory. The drone opens the work root one component at a time and follows no symlink, except one in a directory only root can change all the way down from `/` (an operator's `/var/lib/borg-job -> /mnt/disk/borg-job`). It passes that directory's device and inode to the container, whose script deletes nothing unless the directory mounted at `/work` is that one. `find` follows no symlink. |
+| Which image | Jobs share the Docker image store and can retag, load and delete images, so a tag is never trusted. The image is the repository of `host_invariants.probe_image` at a digest pinned in the drone (`busybox:1.37`'s index), or the operator's own digest when `probe_image` has one. It is pulled by that digest when missing (one attempt per ten minutes), accepted only when Docker reports that digest for it, and run by its image id. A drone that has run one id refuses another until it restarts. |
+| Other filesystems | Neither pass deletes across a mount. The job user's pass is `rm -rf --one-file-system`; without a job user the drone refuses a tree that `/proc/self/mountinfo` shows a mount inside (Linux). The container's mount is not recursive (Docker 25 or newer), so a filesystem mounted inside a slot is never in the container: its contents are left alone and the stale mount is detached when its mount point is removed. |
+| The container | It is killed after five minutes. `docker rm -f` is bounded (60 s) and a listing must then show no removal container for the slot; until it does, nothing removes the directory and the slot stays fouled, at startup too. |
+
+A slot that still cannot be removed (no Docker or one older than 25, the image
+neither on the host nor pullable, a rootless daemon, a swapped work root) stays
+fouled, and the drone logs `slot N is still fouled, no lease takes it: <why>`
+once per reason. When every slot of a drone is fouled it reports the `slots`
+host invariant (`borg_drone_host_invariant_failing{check="slots"}`), stops
+accepting, and logs `host invariant slots failed, taking no leases`. Removing
+the directories as root frees the slots within a heartbeat (`slot N removed;
+leases may use it again`).
+
+`BORG_DOCKER_IT=1 cargo test -p borg --lib against_a_real_dockerd` runs the
+removal against a real daemon and real ownership on a Linux host, as a user
+that is not root.
 
 Jobs also get `BORG_RUSTFLAGS` and `RUSTFLAGS`: `--remap-path-prefix` flags that
 map **every** slot directory onto `/borg/work`, and `CARGO_HOME`, its registry

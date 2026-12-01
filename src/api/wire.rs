@@ -27,6 +27,22 @@ pub struct LeaseGrant {
     /// see [`crate::drone::memlimit`]. Older queens omit it: no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<LeaseMemory>,
+    /// Memory the queen holds for this lease, MiB, when it sized the lease by
+    /// the queued jobs instead of its class ([`crate::jobmem`]). A drone with
+    /// local admission reserves this in its ledger, so both count the same
+    /// number. Absent: the class's memory, by the drone's own table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_mem_mib: Option<u64>,
+}
+
+/// What a lease the drone already runs reserves now: the queen sizes a lease
+/// again once it knows the job its runner took.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseReserve {
+    pub lease_id: String,
+    /// MiB; absent for the class's memory, by the drone's own table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mib: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

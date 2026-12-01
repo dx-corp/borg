@@ -49,7 +49,7 @@ fn running_leases_keep_their_disk_reserve_out_of_new_admissions() {
         .flat_map(|d| &d.candidates)
         .all(|c| c.rejection_reasons.contains(&Rejection::Disk));
     assert!(refused, "{:?}", a.decisions);
-    let idle = idle_after(&i.drones, &i.leases, &i.classes, None);
+    let idle = idle_after(&i.drones, &i.leases, (&i.classes, &MintMem::new()), None);
     assert!(idle.iter().all(|c| c.idle_slots == 0), "{idle:?}");
 
     // 78 GiB less the 64 reserved holds one more light floor; that lease's
@@ -161,18 +161,33 @@ fn a_reserve_above_the_floor_is_what_a_new_lease_needs_and_holds() {
     let pending = lease("borg-main-1", Class::Medium, Scope::Main, LeaseState::Held);
     assert_eq!(pending.disk_hold_on(&drone), 16 * 1024);
     assert!(!drone.disk_admits(std::slice::from_ref(&pending), Class::Medium));
-    let idle = idle_after(std::slice::from_ref(&drone), &[], &Classes::default(), None);
+    let idle = idle_after(
+        std::slice::from_ref(&drone),
+        &[],
+        (&Classes::default(), &MintMem::new()),
+        None,
+    );
     let medium = idle
         .iter()
         .find(|c| c.class == Class::Medium)
         .expect("medium");
     assert_eq!(medium.idle_slots, 1);
     assert_eq!(
-        admissible_slots(&drone, &[], Class::Medium, &Classes::default()),
+        admissible_slots(
+            &drone,
+            &[],
+            Class::Medium,
+            (&Classes::default(), &MintMem::new())
+        ),
         1
     );
     assert_eq!(
-        admissible_slots(&drone, &[pending], Class::Medium, &Classes::default()),
+        admissible_slots(
+            &drone,
+            &[pending],
+            Class::Medium,
+            (&Classes::default(), &MintMem::new())
+        ),
         0
     );
 }

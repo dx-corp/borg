@@ -1114,6 +1114,7 @@ impl Harness {
                 state: LeaseStatus::Running,
                 created_at: at,
                 expires_at: at + 600,
+                reserve_mib: None,
             })
             .await
             .unwrap();

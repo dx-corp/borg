@@ -684,8 +684,23 @@ impl Ledger {
         label: &str,
         now: i64,
     ) -> Result<Reservation, Blocked> {
+        self.reserve_placed_sized(id, class, None, label, now)
+    }
+
+    /// [`Self::reserve_placed`] for a lease the queen sized by its job:
+    /// `queen_mib` is what the queen holds for it (the grant's
+    /// `reserve_mem_mib`), and the ledger reserves the same number instead of
+    /// this host's own for the class. `None` reserves the class's.
+    pub fn reserve_placed_sized(
+        self: &Arc<Self>,
+        id: &str,
+        class: Class,
+        queen_mib: Option<u64>,
+        label: &str,
+        now: i64,
+    ) -> Result<Reservation, Blocked> {
         let mut state = self.lock();
-        let mem_mib = self.budget.class(class).mem_mib;
+        let mem_mib = queen_mib.map_or(self.budget.class(class).mem_mib, |mib| mib.max(1));
         let reserved = state.reserved_mib();
         if !state.holdings.is_empty()
             && reserved.saturating_add(mem_mib) > self.budget.mem_budget_mib
@@ -714,6 +729,27 @@ impl Ledger {
             id: id.to_owned(),
             jobs,
         })
+    }
+
+    /// Follow the queen's sizing of a lease this ledger already holds: once
+    /// the queen knows the job the lease's runner took, it holds `queen_mib`
+    /// for it (`None`: the class's memory, by this host's table). The lease
+    /// is running, so a larger reservation is taken even past the budget;
+    /// it then keeps later work waiting, which is its purpose. Returns
+    /// whether a reservation changed.
+    pub fn resize_placed(&self, id: &str, queen_mib: Option<u64>) -> bool {
+        let mut state = self.lock();
+        let Some(holding) = state
+            .holdings
+            .get_mut(id)
+            .filter(|h| h.kind == HolderKind::Placed)
+        else {
+            return false;
+        };
+        let mem_mib = queen_mib.map_or(self.budget.class(holding.class).mem_mib, |mib| mib.max(1));
+        let changed = holding.mem_mib != mem_mib;
+        holding.mem_mib = mem_mib;
+        changed
     }
 
     /// Join the queue for a local token.

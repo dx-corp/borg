@@ -152,6 +152,7 @@ mod tests {
             state: LeaseStatus::Pending,
             created_at: 0,
             expires_at: 0,
+            reserve_mib: None,
         }
     }
 
