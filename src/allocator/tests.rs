@@ -3,6 +3,7 @@ use super::*;
 mod admitting;
 mod deploy_turns;
 mod disk_reserve;
+mod reservations;
 
 /// 28 GiB host with 16 vCPU and Docker, already net of the OS reserve.
 fn host(id: &str) -> DroneState {

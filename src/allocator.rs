@@ -2197,7 +2197,37 @@ fn allocate_inner(
                         // drone would only idle it.
                         && f.class_left(class) != Some(0)
                 })
-                .min_by_key(|(id, f)| (f.in_flight, **id))
+                .min_by_key(|(id, f)| {
+                    // Equally busy hosts can have very different room left
+                    // for light checks. Drain the one with less usable light
+                    // capacity so the others can keep admitting them.
+                    let light = Class::Light;
+                    let light_room = if class > light
+                        && Scope::ALL.into_iter().any(|s| {
+                            get(&queued, light, s) > 0
+                                && f.candidate(
+                                    input,
+                                    light,
+                                    s,
+                                    pressure.get(&light).copied().unwrap_or(0),
+                                    None,
+                                )
+                                .score
+                                .is_some()
+                        }) {
+                        slots_in(
+                            u128::from(f.mem_room()),
+                            u128::from(f.vcpu),
+                            f.leases_left.map(u128::from),
+                            input.classes.spec(light),
+                        )
+                        .min(u64::from(f.class_left(light).unwrap_or(u32::MAX)))
+                        .min(u64::from(f.disk_slots(light)))
+                    } else {
+                        0
+                    };
+                    (f.in_flight, light_room, **id)
+                })
                 .map(|(id, _)| (*id).to_owned());
             if let Some(id) = target {
                 if let Some(decision) = out.decisions.last_mut()
