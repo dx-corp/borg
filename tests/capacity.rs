@@ -391,3 +391,144 @@ async fn status_free_slots_follow_the_drones_live_memory() {
         "{s}"
     );
 }
+
+/// Heartbeats from `token` reporting CPU PSI `psi`, each observed one second
+/// after the last, in the past: the queen keeps a rolling mean of the
+/// samples, and drops one not newer than the last.
+async fn psi_beats(h: &Harness, token: &str, seq: &mut i64, base: i64, psi: u32, n: u32) {
+    for _ in 0..n {
+        *seq += 1;
+        h.heartbeat_with(
+            token,
+            json!({"trust": "deploy-only",
+                   "env_facts": {"observed_at": base + *seq, "cpu_psi_some_avg10_pm": psi}}),
+        )
+        .await;
+    }
+}
+
+fn admission_cfg() -> Value {
+    json!({"psi_soft_pm": 300, "psi_light_only_pm": 500, "psi_hard_pm": 600,
+           "facts_max_age_secs": 100_000})
+}
+
+/// The queen pass feeds each drone's CPU-pressure admission to the deploy
+/// coverage watch: a heartbeating deploy-only drone whose admission is closed
+/// takes no deploy job, so it is not live, the alarm names it as fresh (not
+/// stale), and the alarm clears when the pressure falls.
+#[tokio::test]
+async fn a_pressure_closed_deploy_drone_is_not_live_and_raises_deploy_uncovered() {
+    let h = Harness::start(json!({
+        "capacity_alarm": {"after_secs": 60},
+        "drone_stale_secs": 1_000_000,
+        "admission": admission_cfg()
+    }))
+    .await;
+    let t0 = OffsetDateTime::now_utc();
+    let base = t0.unix_timestamp() - 1_000;
+    let mut seq = 0;
+    let token = h.enroll("dep").await;
+    psi_beats(&h, &token, &mut seq, base, 50, 1).await;
+    h.queen.tick(t0).await.unwrap();
+    let s = status_at(&h, t0).await;
+    assert_eq!(
+        s["deploy_coverage"]["live_drones"],
+        json!(["dep"]),
+        "{}",
+        s["deploy_coverage"]
+    );
+    assert!(h.metrics().await.contains("borg_deploy_live_drones 1"));
+
+    // Sustained pressure past psi_hard_pm closes admission.
+    psi_beats(&h, &token, &mut seq, base, 900, 3).await;
+    let t1 = t0 + time::Duration::seconds(10);
+    h.queen.tick(t1).await.unwrap();
+    let s = status_at(&h, t1).await;
+    assert_eq!(
+        drone(&s, "dep")["admission"]["state"],
+        "closed",
+        "{}",
+        drone(&s, "dep")
+    );
+    assert_eq!(s["deploy_coverage"]["live_drones"], json!([]));
+    assert_eq!(s["deploy_coverage"]["alarm"], false, "not for 60s yet");
+
+    psi_beats(&h, &token, &mut seq, base, 900, 1).await;
+    let t2 = t1 + time::Duration::seconds(61);
+    h.queen.tick(t2).await.unwrap();
+    let s = status_at(&h, t2).await;
+    assert_eq!(
+        s["deploy_coverage"]["alarm"], true,
+        "{}",
+        s["deploy_coverage"]
+    );
+    let reason = s["health_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"] == "deploy_uncovered")
+        .expect("deploy_uncovered recorded")["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(reason.contains("stale deploy drones: []"), "{reason}");
+    assert!(reason.ends_with("CPU pressure): [dep]"), "{reason}");
+    assert!(h.metrics().await.contains("borg_deploy_uncovered 1"));
+
+    // The pressure falls: the drone is live again and the alarm clears.
+    psi_beats(&h, &token, &mut seq, base, 50, 4).await;
+    let t3 = t2 + time::Duration::seconds(10);
+    h.queen.tick(t3).await.unwrap();
+    let s = status_at(&h, t3).await;
+    assert_eq!(
+        s["deploy_coverage"]["live_drones"],
+        json!(["dep"]),
+        "{}",
+        drone(&s, "dep")
+    );
+    assert_eq!(s["deploy_coverage"]["alarm"], false);
+    assert!(events(&s).contains(&("fleet".into(), "deploy_covered".into())));
+}
+
+/// A deploy drone holding a deploy standby still covers deploy work while
+/// its admission is closed: promotion starts the standby without asking CPU
+/// admission, so the drone stays live and nothing is raised.
+#[tokio::test]
+async fn a_pressure_closed_deploy_drone_with_a_standby_stays_live() {
+    let h = Harness::start(json!({
+        "capacity_alarm": {"after_secs": 60},
+        "drone_stale_secs": 1_000_000,
+        "standby": {"classes": ["medium"], "per_drone": 1},
+        "admission": admission_cfg()
+    }))
+    .await;
+    let t0 = OffsetDateTime::now_utc();
+    let base = t0.unix_timestamp() - 1_000;
+    let mut seq = 0;
+    let token = h.enroll("dep").await;
+    psi_beats(&h, &token, &mut seq, base, 50, 1).await;
+    h.queen.tick(t0).await.unwrap();
+    assert_eq!(h.state().mints.len(), 1, "one standby minted");
+
+    psi_beats(&h, &token, &mut seq, base, 900, 3).await;
+    let t1 = t0 + time::Duration::seconds(10);
+    h.queen.tick(t1).await.unwrap();
+    psi_beats(&h, &token, &mut seq, base, 900, 1).await;
+    let t2 = t1 + time::Duration::seconds(61);
+    h.queen.tick(t2).await.unwrap();
+    let s = status_at(&h, t2).await;
+    assert_eq!(
+        drone(&s, "dep")["admission"]["state"],
+        "closed",
+        "{}",
+        drone(&s, "dep")
+    );
+    assert_eq!(
+        s["deploy_coverage"]["live_drones"],
+        json!(["dep"]),
+        "{}",
+        s["deploy_coverage"]
+    );
+    assert_eq!(s["deploy_coverage"]["alarm"], false);
+    assert!(!events(&s).contains(&("fleet".into(), "deploy_uncovered".into())));
+}

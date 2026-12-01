@@ -1026,7 +1026,11 @@ impl Queen {
             &runner_input.classes,
             runner_input.admission,
         );
-        let deploy_live = capacity_alarm::live_deploy_drones(&runner_input.drones);
+        let deploy_live = capacity_alarm::live_deploy_drones(
+            &runner_input.drones,
+            &allocation.admission,
+            &runner_input.leases,
+        );
         let (starved_since, starved, deploy_coverage) = self
             .watch_fleet(
                 now_ts,
@@ -2374,7 +2378,7 @@ impl Queen {
                 &mut w.deploy,
                 alarm,
                 now,
-                rows,
+                (rows, fresh),
                 deploy_live,
                 unmet,
             ));

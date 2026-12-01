@@ -1033,6 +1033,24 @@ struct BidEvaluation {
 }
 
 impl Free<'_> {
+    /// Grants of `(class, scope)` the drone's bids still allow this pass:
+    /// `None` without bids (no bid limit), 0 without a bid for the key. The
+    /// one bid rule: placement rejects at 0 (`BidExhausted`) and the heavy
+    /// hold counts light room by it.
+    fn bid_left(&self, class: Class, scope: Scope) -> Option<u32> {
+        if self.drone.bids.is_empty() {
+            return None;
+        }
+        let used = self.granted.get(&(class, scope)).copied().unwrap_or(0);
+        Some(
+            self.drone
+                .bids
+                .iter()
+                .find(|b| b.class == class && b.scope == scope)
+                .map_or(0, |b| b.available_slots.saturating_sub(used)),
+        )
+    }
+
     fn evaluate_bid(
         &self,
         class: Class,
@@ -1059,8 +1077,7 @@ impl Free<'_> {
             match bid {
                 None => rejection_reasons.push(Rejection::NoBid),
                 Some(b) => {
-                    let used = self.granted.get(&(class, scope)).copied().unwrap_or(0);
-                    if used >= b.available_slots {
+                    if self.bid_left(class, scope) == Some(0) {
                         rejection_reasons.push(Rejection::BidExhausted);
                     }
                     if pressure < b.min_pressure.min(1000) {
@@ -2202,19 +2219,39 @@ fn allocate_inner(
                     // for light checks. Drain the one with less usable light
                     // capacity so the others can keep admitting them.
                     let light = Class::Light;
-                    let light_room = if class > light
-                        && Scope::ALL.into_iter().any(|s| {
-                            get(&queued, light, s) > 0
-                                && f.candidate(
-                                    input,
-                                    light,
-                                    s,
-                                    pressure.get(&light).copied().unwrap_or(0),
-                                    None,
-                                )
-                                .score
-                                .is_some()
-                        }) {
+                    let light_scopes: Vec<Scope> = if class > light {
+                        Scope::ALL
+                            .into_iter()
+                            .filter(|&s| {
+                                get(&queued, light, s) > 0
+                                    && f.candidate(
+                                        input,
+                                        light,
+                                        s,
+                                        pressure.get(&light).copied().unwrap_or(0),
+                                        None,
+                                    )
+                                    .score
+                                    .is_some()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let light_room = if light_scopes.is_empty() {
+                        0
+                    } else {
+                        // A bidding host starts only what its bids still
+                        // allow for the light scopes waiting, and no more of
+                        // a scope than is queued, whatever room it has.
+                        let by_bid = light_scopes
+                            .iter()
+                            .map(|&s| {
+                                f.bid_left(light, s).map_or(u64::MAX, |n| {
+                                    u64::from(n).min(u64::from(get(&queued, light, s)))
+                                })
+                            })
+                            .fold(0u64, u64::saturating_add);
                         slots_in(
                             u128::from(f.mem_room()),
                             u128::from(f.vcpu),
@@ -2223,8 +2260,7 @@ fn allocate_inner(
                         )
                         .min(u64::from(f.class_left(light).unwrap_or(u32::MAX)))
                         .min(u64::from(f.disk_slots(light)))
-                    } else {
-                        0
+                        .min(by_bid)
                     };
                     (f.in_flight, light_room, **id)
                 })

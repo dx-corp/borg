@@ -1093,7 +1093,13 @@ none they queue indefinitely, and `capacity_starved`, which watches main
 demand, says nothing. When there has been no live deploy drone for
 `capacity_alarm.after_secs`, the queen logs `deploy_uncovered` (drone `fleet`;
 the reason gives the unmet deploy jobs and names the deploy drones that went
-stale within the last day), and `deploy_covered` when one is live again.
+stale within the last day), and `deploy_covered` when one is live again, or
+`deploy_not_required` when coverage stops being expected (no deploy drone
+enrolled and no deploy job unmet). A deploy drone whose CPU-pressure
+admission is `Closed` takes no new deploy lease and does not count as live
+unless it holds a deploy standby, which promotion starts regardless of
+pressure. The `deploy_uncovered` reason lists stale deploy drones apart from
+fresh ones that take no deploy job (not accepting, or closed by pressure).
 `deploy_coverage.uncovered_since` and `deploy_coverage.alarm` carry the same
 state; the metrics are `borg_deploy_live_drones` and `borg_deploy_uncovered`.
 The alarm follows `capacity_alarm.enabled` and is raised only once a deploy

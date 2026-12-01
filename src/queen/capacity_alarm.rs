@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::allocator::{ClassIdle, DroneState, QueueAge, Unmet};
+use crate::allocator::{
+    ActiveLease, AdmissionState, ClassIdle, DroneAdmission, DroneState, LeaseState, QueueAge, Unmet,
+};
 use crate::classes::{Class, Scope};
 use crate::config::CapacityAlarmSettings;
 use crate::store::DroneRow;
@@ -73,13 +75,44 @@ pub(super) fn starved_pass(
 }
 
 /// The drones that can take a deploy job now: accepting this pass (fresh,
-/// schedulable, not cordoned or disk-blocked) with a trust that admits deploy.
-pub(super) fn live_deploy_drones(drones: &[DroneState]) -> Vec<String> {
+/// schedulable, not cordoned or disk-blocked), with a trust that admits
+/// deploy, and either a CPU-pressure `admission` state that admits some
+/// deploy class (see [`admits_deploy`]) or a deploy standby to start.
+pub(super) fn live_deploy_drones(
+    drones: &[DroneState],
+    admission: &[DroneAdmission],
+    leases: &[ActiveLease],
+) -> Vec<String> {
     drones
         .iter()
-        .filter(|d| d.accepting && d.trust.serves_deploy())
+        .filter(|d| {
+            d.accepting
+                && d.trust.serves_deploy()
+                && (admits_deploy(
+                    admission
+                        .iter()
+                        .find(|a| a.drone_id == d.id)
+                        .map(|a| a.state),
+                ) || holds_standby(leases, &d.id))
+        })
         .map(|d| d.id.clone())
         .collect()
+}
+
+/// A drone holding a deploy standby still covers deploy work under pressure:
+/// promotion starts a standby without asking CPU admission.
+fn holds_standby(leases: &[ActiveLease], drone: &str) -> bool {
+    leases
+        .iter()
+        .any(|l| l.drone_id == drone && l.state == LeaseState::Standby)
+}
+
+/// Whether a drone in this admission state takes any deploy job. `Closed`
+/// (sustained CPU pressure past `psi_hard_pm`) refuses every class, so a deploy
+/// drone held there covers nothing, however long it keeps heartbeating. A
+/// drone the pass judged no admission for is open.
+fn admits_deploy(state: Option<AdmissionState>) -> bool {
+    state.is_none_or(|s| Class::ALL.into_iter().any(|c| s.admits(c, Scope::Deploy)))
 }
 
 /// One pass of the deploy-coverage watch over `rows` and the `live` deploy
@@ -90,7 +123,7 @@ pub(super) fn deploy_pass(
     coverage: &mut DeployCoverage,
     alarm: &CapacityAlarmSettings,
     now: i64,
-    rows: &[DroneRow],
+    (rows, fresh): (&[DroneRow], &BTreeSet<String>),
     live: Vec<String>,
     unmet: &[Unmet],
 ) -> Option<FleetEvent> {
@@ -99,11 +132,11 @@ pub(super) fn deploy_pass(
         .filter(|u| u.scope == Scope::Deploy)
         .map(|u| u.count)
         .sum();
-    let stale = stale_deploy_drones(rows, &live, now);
+    let missing = missing_deploy_drones(rows, fresh, &live, now);
     let expected = queued > 0 || rows.iter().any(|d| d.trust.serves_deploy());
     let after = (alarm.enabled && expected).then_some(alarm.after_secs);
     coverage
-        .observe(now, live, queued, &stale, after)
+        .observe(now, live, queued, &missing, after)
         .map(|(event, reason)| ("fleet".to_owned(), event, reason))
 }
 
@@ -160,18 +193,20 @@ pub struct DeployCoverage {
 
 impl DeployCoverage {
     /// Fold in one pass: `live` deploy drones, `queued` deploy jobs left
-    /// unmet, and the deploy drones gone silent (`stale`, as [`describe`]
-    /// words them). Returns the health event to record, if the alarm is
+    /// unmet, and `missing`, the words naming the deploy drones that are not
+    /// live (see [`missing_deploy_drones`]). Returns the health event to record, if the alarm is
     /// raised (`deploy_uncovered`, after `after_secs` with no live deploy
-    /// drone) or cleared (`deploy_covered`). With `alarm` `None` (disabled,
-    /// or no deploy coverage expected) the state is still tracked for
-    /// `/status` and `/metrics`, but nothing is raised.
+    /// drone) or cleared: `deploy_covered` when a deploy drone is live again,
+    /// `deploy_not_required` when coverage stops being expected (`alarm`
+    /// `None`: disabled, or no deploy drone enrolled and no deploy job
+    /// unmet). Liveness is still tracked for `/status` and `/metrics` then,
+    /// but nothing is raised.
     pub(super) fn observe(
         &mut self,
         now: i64,
         live: Vec<String>,
         queued: u32,
-        stale: &str,
+        missing: &str,
         alarm: Option<i64>,
     ) -> Option<(&'static str, String)> {
         self.live_drones = live;
@@ -186,7 +221,16 @@ impl DeployCoverage {
             });
         }
         let since = *self.uncovered_since.get_or_insert(now);
-        let after_secs = alarm?;
+        let Some(after_secs) = alarm else {
+            return std::mem::take(&mut self.alarm).then(|| {
+                (
+                    "deploy_not_required",
+                    format!(
+                        "still no live deploy drone, but none is expected: no deploy drone enrolled and {queued} deploy jobs unmet, or the alarm is disabled"
+                    ),
+                )
+            });
+        };
         if now - since < after_secs || self.alarm {
             return None;
         }
@@ -194,7 +238,7 @@ impl DeployCoverage {
         Some((
             "deploy_uncovered",
             format!(
-                "no fresh accepting deploy drone for {}s; {queued} deploy jobs unmet; stale deploy drones: {stale}",
+                "no live deploy drone for {}s; {queued} deploy jobs unmet; {missing}",
                 now - since
             ),
         ))
@@ -203,12 +247,29 @@ impl DeployCoverage {
 
 /// The deploy drones a `deploy_uncovered` reason names: `rows` that serve the
 /// deploy scope and are not in `live`; see [`describe`].
-fn stale_deploy_drones(rows: &[DroneRow], live: &[String], now: i64) -> String {
-    describe(
+fn missing_deploy_drones(
+    rows: &[DroneRow],
+    fresh: &BTreeSet<String>,
+    live: &[String],
+    now: i64,
+) -> String {
+    let deploy = || {
         rows.iter()
             .filter(|d| d.trust.serves_deploy() && !live.contains(&d.name))
+    };
+    let stale = describe(
+        deploy()
+            .filter(|d| !fresh.contains(&d.name))
             .map(|d| (d.name.as_str(), d.last_heartbeat)),
         now,
+    );
+    let idle: Vec<&str> = deploy()
+        .filter(|d| fresh.contains(&d.name))
+        .map(|d| d.name.as_str())
+        .collect();
+    format!(
+        "stale deploy drones: {stale}; fresh but taking no deploy job (not accepting, or admission closed by CPU pressure): [{}]",
+        idle.join(", ")
     )
 }
 
@@ -228,7 +289,7 @@ mod tests {
         assert_eq!(c.uncovered_since, None);
 
         // The last deploy drone stops: tracked at once, raised after 600s.
-        let stale = "[borg-deploy-1, borg-deploy-pve50]";
+        let stale = "stale deploy drones: [borg-deploy-1, borg-deploy-pve50]";
         assert_eq!(c.observe(1_060, vec![], 3, stale, Some(600)), None);
         assert_eq!(c.uncovered_since, Some(1_060));
         assert!(!c.alarm);
@@ -238,7 +299,7 @@ mod tests {
             raised,
             Some((
                 "deploy_uncovered",
-                "no fresh accepting deploy drone for 600s; 12 deploy jobs unmet; stale deploy drones: [borg-deploy-1, borg-deploy-pve50]".to_owned()
+                "no live deploy drone for 600s; 12 deploy jobs unmet; stale deploy drones: [borg-deploy-1, borg-deploy-pve50]".to_owned()
             ))
         );
         assert!(c.alarm);
@@ -264,6 +325,65 @@ mod tests {
             }
         );
         assert_eq!(c.observe(1_840, pve50(), 0, "[]", Some(600)), None);
+    }
+
+    /// A deploy drone that keeps heartbeating while sustained CPU pressure
+    /// holds its admission `Closed` takes no deploy job, so it does not count
+    /// as live; every other admission state still takes deploy work.
+    #[test]
+    fn a_deploy_drone_whose_admission_is_closed_is_not_live() {
+        assert!(!admits_deploy(Some(AdmissionState::Closed)));
+        for open in [
+            AdmissionState::Open,
+            AdmissionState::PrBlocked,
+            AdmissionState::LightOnly,
+        ] {
+            assert!(admits_deploy(Some(open)), "{open:?}");
+        }
+        assert!(admits_deploy(None));
+    }
+
+    /// The alarm was raised by waiting deploy work on a fleet with no deploy
+    /// drone enrolled; then the work was cancelled. Coverage is no longer
+    /// expected, so the alarm clears with its own event, not as a recovery,
+    /// while liveness is still tracked.
+    #[test]
+    fn a_demand_raised_deploy_alarm_clears_when_coverage_is_no_longer_expected() {
+        let alarm = CapacityAlarmSettings::default();
+        let queued = |count| {
+            vec![Unmet {
+                class: Class::Light,
+                scope: Scope::Deploy,
+                count,
+            }]
+        };
+        let fresh = BTreeSet::new();
+        let mut c = DeployCoverage::default();
+        assert_eq!(
+            deploy_pass(&mut c, &alarm, 1_000, (&[], &fresh), vec![], &queued(2)),
+            None
+        );
+        let raised = deploy_pass(&mut c, &alarm, 1_600, (&[], &fresh), vec![], &queued(2));
+        assert_eq!(raised.map(|(_, event, _)| event), Some("deploy_uncovered"));
+        assert!(c.alarm);
+
+        // The deploy workflow is cancelled: nothing unmet, no deploy drone.
+        let cleared = deploy_pass(&mut c, &alarm, 1_660, (&[], &fresh), vec![], &[]);
+        assert_eq!(
+            cleared.map(|(_, event, _)| event),
+            Some("deploy_not_required")
+        );
+        assert!(!c.alarm);
+        assert_eq!(c.uncovered_since, Some(1_000), "liveness is still tracked");
+        assert_eq!(
+            deploy_pass(&mut c, &alarm, 1_720, (&[], &fresh), vec![], &[]),
+            None
+        );
+
+        // Deploy work queues again: the alarm comes back once, at once,
+        // because the uncovered clock kept running.
+        let again = deploy_pass(&mut c, &alarm, 1_780, (&[], &fresh), vec![], &queued(1));
+        assert_eq!(again.map(|(_, event, _)| event), Some("deploy_uncovered"));
     }
 
     #[test]
