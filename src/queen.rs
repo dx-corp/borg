@@ -113,6 +113,9 @@ pub struct Snapshot {
     pub(crate) starved_since: BTreeMap<Class, i64>,
     /// Classes whose `capacity_starved` event is raised and not yet restored.
     pub(crate) starved: BTreeSet<Class>,
+    /// Whether a deploy drone was live at the last pass, and the
+    /// `deploy_uncovered` alarm.
+    pub(crate) deploy_coverage: DeployCoverage,
     /// The burst rule after the last pass; `None` when burst is off.
     pub(super) burst: Option<BurstView>,
     /// Cost-aware placement: running totals of where grants went and, in
@@ -136,6 +139,7 @@ struct FleetWatch {
     prev_fresh: Option<BTreeSet<String>>,
     starved_since: BTreeMap<Class, i64>,
     raised: BTreeSet<Class>,
+    deploy: DeployCoverage,
     /// Non-borg runner name to the pass time it was first seen offline.
     offline_since: BTreeMap<String, i64>,
     /// Main grants per class since that class last granted a pull request,
@@ -1022,14 +1026,14 @@ impl Queen {
             &runner_input.classes,
             runner_input.admission,
         );
-        let (starved_since, starved) = self
+        let deploy_live = capacity_alarm::live_deploy_drones(&runner_input.drones);
+        let (starved_since, starved, deploy_coverage) = self
             .watch_fleet(
                 now_ts,
                 &drone_rows,
                 &fresh_names,
-                &idle_after,
-                &preempt_ages,
-                &unmet_placeable,
+                (&idle_after, &preempt_ages, &unmet_placeable),
+                deploy_live,
             )
             .await;
         let mut mint_error = None;
@@ -1285,6 +1289,7 @@ impl Queen {
             s.schedulable_slots = schedulable_slots;
             s.starved_since = starved_since;
             s.starved = starved;
+            s.deploy_coverage = deploy_coverage;
             s.burst = burst;
             s.placement.dry_run = self.cfg.placement.dry_run;
             s.placement.burst_cost_permille = self.cfg.placement.burst_cost_permille;
@@ -2325,17 +2330,18 @@ impl Queen {
         (queue, demand, ages, families_by_class(&families))
     }
 
-    /// Log drones that went stale since the last pass, and raise or clear the
-    /// capacity alarm per class. Returns the alarm state for the snapshot.
+    /// Log drones that went stale since the last pass, raise or clear the
+    /// capacity alarm per class, and raise or clear `deploy_uncovered` from
+    /// `deploy_live`, the fresh accepting drones that admit deploy jobs.
+    /// Returns the alarm state for the snapshot.
     async fn watch_fleet(
         &self,
         now: i64,
         rows: &[DroneRow],
         fresh: &BTreeSet<String>,
-        idle: &[ClassIdle],
-        queue_ages: &[QueueAge],
-        unmet: &[Unmet],
-    ) -> (BTreeMap<Class, i64>, BTreeSet<Class>) {
+        (idle, queue_ages, unmet): (&[ClassIdle], &[QueueAge], &[Unmet]),
+        deploy_live: Vec<String>,
+    ) -> (BTreeMap<Class, i64>, BTreeSet<Class>, DeployCoverage) {
         let alarm = &self.cfg.capacity_alarm;
         let stale = capacity_alarm::stale_drones(rows, fresh, now);
         let mut events: Vec<(String, &'static str, String)> = Vec::new();
@@ -2355,56 +2361,24 @@ impl Queen {
                 }
             }
             w.prev_fresh = Some(fresh.clone());
-            for class in Class::ALL {
-                let main: u32 = unmet
-                    .iter()
-                    .filter(|u| u.class == class && u.scope == Scope::Main)
-                    .map(|u| u.count)
-                    .sum();
-                // Effective capacity: free slots on drones that admit every
-                // scope of the class, not what the fleet could hold if empty.
-                let have = idle
-                    .iter()
-                    .find(|i| i.class == class)
-                    .map_or(0, |i| i.idle_slots);
-                // The oldest queued main job of the class says how long the
-                // starvation has really lasted, whatever this queen has seen.
-                let oldest = queue_ages
-                    .iter()
-                    .filter(|a| a.class == class && a.scope == Scope::Main)
-                    .map(|a| i64::try_from(a.oldest_age_secs).unwrap_or(i64::MAX))
-                    .max()
-                    .unwrap_or(0);
-                if alarm.enabled
-                    && alarm.classes.contains(&class)
-                    && main > 0
-                    && have <= alarm.max_slots
-                {
-                    let since = w.starved_since.entry(class).or_insert(now);
-                    *since = (*since).min(now.saturating_sub(oldest));
-                    let since = *since;
-                    if now - since >= alarm.after_secs && w.raised.insert(class) {
-                        events.push((
-                            "fleet".to_owned(),
-                            "capacity_starved",
-                            format!(
-                                "{class}: {main} main jobs unmet for {}s with {have} free admitting slots; stale drones: {stale}",
-                                now - since,
-                            ),
-                        ));
-                    }
-                } else {
-                    w.starved_since.remove(&class);
-                    if w.raised.remove(&class) {
-                        events.push((
-                            "fleet".to_owned(),
-                            "capacity_restored",
-                            format!("{class}: {have} free admitting slots, {main} main jobs unmet"),
-                        ));
-                    }
-                }
-            }
-            (w.starved_since.clone(), w.raised.clone())
+            let w = &mut *w;
+            capacity_alarm::starved_pass(
+                (&mut w.starved_since, &mut w.raised),
+                alarm,
+                now,
+                (idle, queue_ages, unmet),
+                &stale,
+                &mut events,
+            );
+            events.extend(capacity_alarm::deploy_pass(
+                &mut w.deploy,
+                alarm,
+                now,
+                rows,
+                deploy_live,
+                unmet,
+            ));
+            (w.starved_since.clone(), w.raised.clone(), w.deploy.clone())
         };
         for (drone, event, reason) in events {
             tracing::warn!("{event} {drone}: {reason}");
@@ -2968,6 +2942,7 @@ mod rollout_pass;
 #[cfg(test)]
 use admission::pressure_window_mean;
 pub use build::QueenBuild;
+pub use capacity_alarm::DeployCoverage;
 pub(crate) use coverage::as_active;
 use coverage::{less_freed, placed, promotions, served_ages, standby_hosts, standbys_to_yield};
 use families::{families_by_class, placement_profiles};

@@ -1087,6 +1087,19 @@ alarm is on by default for heavy and medium, with `max_slots` 2 and
 "capacity_alarm": {"enabled": true, "classes": ["heavy", "medium"], "max_slots": 2, "after_secs": 600}
 ```
 
+`/status` `deploy_coverage` lists the fresh, accepting drones whose trust
+admits deploy jobs (`live_drones`). Deploy jobs run nowhere else, so with
+none they queue indefinitely, and `capacity_starved`, which watches main
+demand, says nothing. When there has been no live deploy drone for
+`capacity_alarm.after_secs`, the queen logs `deploy_uncovered` (drone `fleet`;
+the reason gives the unmet deploy jobs and names the deploy drones that went
+stale within the last day), and `deploy_covered` when one is live again.
+`deploy_coverage.uncovered_since` and `deploy_coverage.alarm` carry the same
+state; the metrics are `borg_deploy_live_drones` and `borg_deploy_uncovered`.
+The alarm follows `capacity_alarm.enabled` and is raised only once a deploy
+drone is enrolled or deploy jobs wait, so a fleet that never runs deploy jobs
+is not alarmed.
+
 `/status` `static_runners_offline` lists the organization's non-borg runners
 that GitHub reports offline (a static runner whose service stopped, was
 OOM-killed or lost its host), each with its custom labels and the time this
@@ -1109,6 +1122,8 @@ Production Prometheus scrapes `/metrics` through the tailnet (job
 | `borg_capacity_starved_seconds{class}` | How long main demand has starved (the alarm clock above); absent when not starved. |
 | `borg_capacity_admitting_free_slots{class}` | Free admitting slots after the last pass, the room the alarm judges (`capacity.<class>.admitting_free_slots`). |
 | `borg_drone_stale{drone}` | 1 for each stale drone. |
+| `borg_deploy_live_drones` | Fresh accepting drones that admit deploy jobs; deploy jobs queue indefinitely at 0. |
+| `borg_deploy_uncovered` | 1 while `deploy_uncovered` is raised (no live deploy drone for `capacity_alarm.after_secs`). |
 | `borg_drone_disk_admission{drone,state}` | 1 for the current disk admission state (`pass`, `fail`, `unknown`); `fail` blocks new leases. |
 | `borg_drone_disk_free_bytes{drone,mount}` / `borg_drone_disk_min_free_bytes{drone}` | Reported free bytes on the `work` and `cache` filesystems, and the floor. |
 | `borg_static_runner_offline_seconds{runner}` | Seconds since this queen first saw the runner offline. |
@@ -1751,6 +1766,25 @@ shred -u drone.token
 Check `/status`: `borg-deploy-1` is `fresh`, `accepting`, `trust:
 deploy-only`, and `queued_deploy` falls as leases start. Neither the queen
 config nor the queen binary changes.
+
+Size a deploy drone so a light deploy job (iac `delivery`, a promotion
+apply) fits beside a heavy one (`publish`, a service build): at least
+heavy + light + `reserve_mem_mib` of memory (20480 + 2048 + 2048 MiB with the
+live classes) and heavy + light vCPUs. Do not set `max_leases` to 1, and cap
+heavy instead in `/etc/borg/drone.json` (`borg drone install` keeps the key):
+
+```json
+"max_leases": 5,
+"max_class_leases": {"heavy": 1}
+```
+
+With the heavy cap the queen does not hold the drone for a second heavy job
+it could never run at once, so light deploy work keeps the spare room while a
+heavy one runs. On 2026-11-30 `borg-deploy-pve50` (Proxmox VM 250 on
+hephaestus) ran with 24 GiB and `max_leases: 1` as the only deploy drone:
+twelve light deploy jobs waited over an hour behind heavy publishes while
+`/status` showed five free vCPUs. It now has 32 GiB, 8 vCPU, `max_leases` 5
+and a heavy cap of 1.
 
 #### Lending a deploy drone to main CI
 

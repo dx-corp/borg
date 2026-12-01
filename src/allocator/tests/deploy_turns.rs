@@ -233,3 +233,82 @@ fn a_standby_past_its_drones_class_cap_is_not_promoted_and_covers_no_demand() {
     );
     assert!(a.grants.is_empty());
 }
+
+/// borg-deploy-pve50, the only live deploy drone on 2026-11-30 once
+/// borg-deploy-1 was stopped with the rest of GCP: 6 vCPU, a 21980 MiB budget
+/// and `max_leases: 1`. Its one lease went to a heavy publish and twelve
+/// light-deploy jobs (iac `delivery`) queued behind it for over an hour while
+/// `/status` showed five free vCPUs. Resized on the same Proxmox node to
+/// 8 vCPU and 32 GiB (a 30044 MiB budget) with a lease cap of 5 and a heavy
+/// cap of 1, it runs light deploy jobs beside the heavy one.
+fn pve50(vcpu: u32, mem_mib: u64, max_leases: u32) -> DroneState {
+    DroneState {
+        trust: Trust::DeployOnly,
+        vcpu,
+        mem_mib,
+        max_leases: Some(max_leases),
+        ..host("borg-deploy-pve50")
+    }
+}
+
+#[test]
+fn a_deploy_drone_with_room_admits_light_deploy_beside_a_running_heavy_one() {
+    let pass = |drone: DroneState| {
+        let mut i = AllocatorInput {
+            classes: live_classes(),
+            ..input(
+                &[
+                    (Class::Heavy, Scope::Deploy, 3),
+                    (Class::Light, Scope::Deploy, 12),
+                ],
+                vec![drone],
+            )
+        };
+        i.leases = vec![lease(
+            "borg-deploy-pve50",
+            Class::Heavy,
+            Scope::Deploy,
+            LeaseState::Running,
+        )];
+        aged(&mut i, Class::Heavy, Scope::Deploy, 5_131);
+        aged(&mut i, Class::Light, Scope::Deploy, 4_460);
+        let a = allocate(&i);
+        assert_within_budget(&i, &a);
+        a
+    };
+
+    // As provisioned: the running heavy publish is the drone's only lease.
+    let a = pass(pve50(6, 21_980, 1));
+    assert_eq!(count(&a, Class::Light, Scope::Deploy), 0, "{a:?}");
+    let pve50_light = a
+        .decisions
+        .iter()
+        .find(|d| d.class == Class::Light && d.scope == Scope::Deploy)
+        .and_then(|d| {
+            d.candidates
+                .iter()
+                .find(|c| c.drone_id == "borg-deploy-pve50")
+        })
+        .expect("light deploy considered borg-deploy-pve50");
+    assert!(
+        pve50_light.rejection_reasons.contains(&Rejection::LeaseCap),
+        "{pve50_light:?}"
+    );
+
+    // Resized, with heavy capped at one lease: while the heavy publish runs
+    // and more heavy work waits, the spare 4 vCPU and 9564 MiB go to light
+    // deploy jobs, and the drone is not held for a second heavy it can never
+    // run at once.
+    let mut resized = pve50(8, 30_044, 5);
+    resized.class_caps = [(Class::Heavy, 1)].into();
+    let a = pass(resized);
+    assert_eq!(count(&a, Class::Light, Scope::Deploy), 4, "{a:?}");
+    assert_eq!(count(&a, Class::Heavy, Scope::Deploy), 0, "{a:?}");
+    // The eight light jobs still waiting may hold it for the next light
+    // slot; nothing holds it for heavy.
+    assert!(
+        a.reserved_for.iter().all(|r| r.class != Class::Heavy),
+        "{:?}",
+        a.reserved_for
+    );
+}

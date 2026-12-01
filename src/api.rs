@@ -1104,6 +1104,9 @@ pub struct Status {
     pub drones: Vec<DroneStatus>,
     /// Per class: schedulable slots on alive drones next to unmet demand.
     capacity: BTreeMap<Class, CapacityStatus>,
+    /// The fresh accepting drones that admit deploy jobs, since when there
+    /// have been none, and whether `deploy_uncovered` is raised.
+    deploy_coverage: crate::queen::DeployCoverage,
     /// Names of drones whose heartbeat is older than `drone_stale_secs`.
     stale_drones: Vec<String>,
     /// Demand the allocator could not place. Counts jobs that non-borg runners
@@ -1555,6 +1558,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         queue: snap.queue,
         drones,
         capacity,
+        deploy_coverage: snap.deploy_coverage,
         stale_drones,
         unmet: snap.unmet,
         unmet_placeable: snap.unmet_placeable,
@@ -1865,6 +1869,22 @@ pub fn render_metrics(status: &Status) -> String {
             .iter()
             .map(|(c, v)| (format!("class=\"{c}\""), f64::from(u8::from(v.alarm))))
             .collect(),
+    );
+    gauge(
+        "borg_deploy_live_drones",
+        "Fresh accepting drones that admit deploy jobs; deploy jobs queue forever at 0.",
+        vec![(
+            String::new(),
+            f64::from(u32::try_from(status.deploy_coverage.live_drones.len()).unwrap_or(u32::MAX)),
+        )],
+    );
+    gauge(
+        "borg_deploy_uncovered",
+        "1 while the deploy_uncovered health event is raised: no live deploy drone for capacity_alarm.after_secs.",
+        vec![(
+            String::new(),
+            f64::from(u8::from(status.deploy_coverage.alarm)),
+        )],
     );
     gauge(
         "borg_static_runners_offline",
