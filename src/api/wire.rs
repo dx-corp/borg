@@ -61,6 +61,14 @@ pub struct ResultRequest {
     /// job's own outcome, never a host failure.
     #[serde(default)]
     pub oom_killed: bool,
+    /// The kernel OOM-killed a process in the drone's container while this
+    /// lease ran, and the lease has no cgroup of its own to say whose it
+    /// was ([`crate::drone::memlimit::container_oom_kills`]). The host ran
+    /// out of memory with this job on it: the queen records the lease as
+    /// OOM-killed, so later runs of its job reserve more. Older drones omit
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_oom: bool,
     /// Host load when the runner started and when it exited; see
     /// [`crate::hostdiag`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

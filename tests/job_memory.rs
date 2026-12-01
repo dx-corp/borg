@@ -15,6 +15,9 @@ use time::format_description::well_known::Rfc3339;
 
 const REPO: &str = "example-org/app";
 const DRONE: &str = "d1";
+/// The id of the workflow the jobs of these tests belong to unless one says
+/// otherwise: the workflow of run 1, as the runs listing reports it.
+const WORKFLOW: u64 = 4100;
 /// Six runs that peaked at 1000 MiB reserve 1000 * 1.25, rounded to 64 MiB.
 const LEARNED_MIB: u64 = 1280;
 
@@ -23,20 +26,31 @@ fn medium_mib() -> u64 {
 }
 
 /// A queen with one drone (16 vCPU, 28 GiB budget: two medium leases by
-/// class size, four by vCPU) that has run `job` six times at 1000 MiB.
+/// class size, four by vCPU) that has run `job` of workflow [`WORKFLOW`]
+/// six times at 1000 MiB.
 async fn fleet(extra: Value, job: &str) -> (Harness, String) {
     let h = Harness::start(extra).await;
     let token = h.enroll(DRONE).await;
     h.heartbeat(&token, &[]).await;
+    ran(&h, Some(WORKFLOW), job, 6).await;
+    (h, token)
+}
+
+/// Record `n` finished medium leases that ran `job` at 1000 MiB. With a
+/// `workflow` the lease names its job as the queen records it now; without
+/// one it is a lease from before workflows were recorded, known only by the
+/// job name in its telemetry.
+async fn ran(h: &Harness, workflow: Option<u64>, job: &str, n: u64) {
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    for i in 0..6u64 {
+    let store = h.queen.store();
+    for i in 0..n {
+        let id = format!("past-{}-{job}-{i}", workflow.unwrap_or(0));
         let lease = LeaseRow {
             runner_id: 9000 + i,
             state: LeaseStatus::Running,
             created_at: now - 600,
-            ..LeaseRow::new(&format!("past-{i}"), DRONE, Class::Medium, Scope::Main)
+            ..LeaseRow::new(&id, DRONE, Class::Medium, Scope::Main)
         };
-        let store = h.queen.store();
         store.insert_lease(&lease).await.unwrap();
         let result = LeaseResult {
             exit_code: 0,
@@ -61,17 +75,20 @@ async fn fleet(extra: Value, job: &str) -> (Harness, String) {
             .record_telemetry(&lease, &telemetry, 300, now - 60)
             .await
             .unwrap();
+        store
+            .set_lease_job(&lease.id, REPO, (workflow, Some("CI")), job)
+            .await
+            .unwrap();
     }
-    (h, token)
 }
 
 fn stamp() -> String {
     OffsetDateTime::now_utc().format(&Rfc3339).unwrap()
 }
 
-/// A queued main medium job named `name`.
+/// A queued main medium job named `name` of [`WORKFLOW`].
 fn queued(id: u64, name: &str) -> Value {
-    json!({"id": id, "run_id": 1, "name": name, "status": "queued",
+    json!({"id": id, "run_id": 1, "name": name, "workflow_name": "CI", "status": "queued",
            "labels": ["borg-ci-medium"], "created_at": stamp()})
 }
 
@@ -80,7 +97,7 @@ fn running(id: u64, name: &str, lease: &Value, h: &Harness) -> Value {
     let runner = lease["runner_name"].as_str().unwrap();
     let runner_id = runner_id(h, lease);
     h.set_runner(runner, "online", true);
-    json!({"id": id, "run_id": 1, "name": name, "status": "in_progress",
+    json!({"id": id, "run_id": 1, "name": name, "workflow_name": "CI", "status": "in_progress",
            "labels": ["borg-ci-medium"], "created_at": stamp(), "started_at": stamp(),
            "runner_id": runner_id, "runner_name": runner})
 }
@@ -107,7 +124,7 @@ fn runner_id(h: &Harness, lease: &Value) -> u64 {
 
 /// Job `name` as GitHub lists it once it has ended on `runner`.
 fn completed(id: u64, name: &str, runner: (u64, &Value)) -> Value {
-    json!({"id": id, "run_id": 1, "name": name, "status": "completed",
+    json!({"id": id, "run_id": 1, "name": name, "workflow_name": "CI", "status": "completed",
            "conclusion": "failure", "labels": ["borg-ci-medium"], "created_at": stamp(),
            "started_at": stamp(), "completed_at": stamp(),
            "runner_id": runner.0, "runner_name": runner.1})
@@ -129,9 +146,24 @@ async fn report_kill(h: &Harness, token: &str, id: &str) {
     assert_eq!(killed.status(), 204);
 }
 
+/// Run 1, of [`WORKFLOW`], is active with `jobs`.
 fn set_jobs(h: &Harness, jobs: Vec<Value>) {
+    set_run(h, 1, Some(WORKFLOW), jobs);
+}
+
+/// Run `run` of `workflow` (none: the runs listing does not say) is the one
+/// active run, with `jobs`.
+fn set_run(h: &Harness, run: u64, workflow: Option<u64>, mut jobs: Vec<Value>) {
+    for job in &mut jobs {
+        job["run_id"] = json!(run);
+    }
     let mut st = h.state();
-    st.queued_runs = vec![1];
+    st.jobs_by_run = true;
+    st.queued_runs = vec![run];
+    st.run_workflows.remove(&run);
+    if let Some(workflow) = workflow {
+        st.run_workflows.insert(run, workflow);
+    }
     st.jobs = jobs;
 }
 
@@ -303,32 +335,31 @@ async fn dry_run_reports_what_would_be_reserved_and_reserves_class_sizes() {
     }
 }
 
-#[tokio::test]
-async fn an_oom_killed_job_is_retried_at_its_class_size() {
+/// A learned job runs, its lease ends with `result` (a kill), and its retry
+/// is queued: the runner minted for the retry holds the class size at once,
+/// the profile records the kill, and the retry keeps the class size once it
+/// runs the job again.
+async fn killed_then_retried(result: Value) {
     let (h, token) = fleet(json!({}), "lint").await;
     set_jobs(&h, vec![queued(1, "lint")]);
     h.tick().await;
     let lease = h.leases(&token, &[]).await.remove(0);
     assert_eq!(lease["reserve_mem_mib"], LEARNED_MIB);
     let id = lease["lease_id"].as_str().unwrap();
-    // The job is killed for memory on its learned reservation.
+    set_jobs(&h, vec![running(11, "lint", &lease, &h)]);
+    h.heartbeat(&token, &[id]).await;
+    h.tick().await;
     let killed = h
         .http
         .post(format!("{}/v1/leases/{id}/result", h.url))
         .bearer_auth(&token)
-        .json(&json!({
-            "exit_code": 137, "duration_secs": 40, "peak_rss_mib": 1100, "oom_killed": true,
-            "telemetry": {"job_name": "lint", "repo": REPO, "run_id": 1,
-                          "conclusion": "failure"},
-        }))
+        .json(&result)
         .send()
         .await
         .unwrap();
     assert_eq!(killed.status(), 204);
     h.state().runners.clear();
 
-    // Its retry is queued: the runner minted for it holds the class size,
-    // at once, and the profile records the kill.
     set_jobs(&h, vec![queued(2, "lint")]);
     h.tick().await;
     let retry = h.leases(&token, &[]).await.remove(0);
@@ -338,10 +369,19 @@ async fn an_oom_killed_job_is_retried_at_its_class_size() {
     assert_eq!(main_mint(&status), None);
     let job = &status["job_memory"]["jobs"][0];
     assert_eq!(
-        (&job["oom_kills"], &job["reserve_mib"]),
-        (&json!(1), &json!(medium_mib()))
+        (
+            &job["workflow_id"],
+            &job["workflow"],
+            &job["oom_kills"],
+            &job["reserve_mib"]
+        ),
+        (
+            &json!(WORKFLOW),
+            &json!("CI"),
+            &json!(1),
+            &json!(medium_mib())
+        )
     );
-    // Once it runs `lint` again it still holds the class size.
     set_jobs(&h, vec![running(12, "lint", &retry, &h)]);
     h.tick().await;
     let retry_id = retry["lease_id"].as_str().unwrap();
@@ -354,6 +394,185 @@ async fn an_oom_killed_job_is_retried_at_its_class_size() {
             .await
             .contains("borg_job_memory_recent_oom_kills{class=\"medium\"} 1")
     );
+}
+
+#[tokio::test]
+async fn an_oom_killed_job_is_retried_at_its_class_size() {
+    killed_then_retried(json!({
+        "exit_code": 137, "duration_secs": 40, "peak_rss_mib": 1100, "oom_killed": true,
+    }))
+    .await;
+}
+
+/// The lease has no cgroup of its own, so its drone cannot say whose
+/// process the kernel killed: it reports a kill in its container while the
+/// lease ran (2026-12-01, build-heavy-1: the leases there reported none and
+/// nothing was learned). The queen records the lease as OOM-killed.
+#[tokio::test]
+async fn a_kill_in_the_drones_container_counts_for_the_job_that_ran_there() {
+    killed_then_retried(json!({
+        "exit_code": 1, "duration_secs": 40, "peak_rss_mib": 1100, "host_oom": true,
+    }))
+    .await;
+}
+
+/// Two workflows each have a job named `sweep` (2026-12-01): the one the
+/// queen has seen run at 1000 MiB says nothing about the other's.
+#[tokio::test]
+async fn a_job_of_the_same_name_in_another_workflow_keeps_its_class_size() {
+    let sweeps = || (1..=4).map(|id| queued(id, "sweep")).collect();
+    let (h, token) = fleet(json!({}), "sweep").await;
+    // Run 2 belongs to another workflow.
+    set_run(&h, 2, Some(WORKFLOW + 1), sweeps());
+    h.tick().await;
+    assert_eq!(h.state().mints.len(), 2, "class-sized: two fit, not four");
+    for lease in h.leases(&token, &[]).await {
+        assert!(lease.get("reserve_mem_mib").is_none(), "{lease}");
+    }
+    assert_eq!(main_mint(&h.status().await), None);
+    // Nor does a queued job whose run names no workflow.
+    let (h, _) = fleet(json!({}), "sweep").await;
+    set_run(&h, 2, None, sweeps());
+    h.tick().await;
+    assert_eq!(h.state().mints.len(), 2);
+    // The workflow that was learned still packs four, whatever its run.
+    let (h, _) = fleet(json!({}), "sweep").await;
+    set_run(&h, 3, Some(WORKFLOW), sweeps());
+    h.tick().await;
+    assert_eq!(h.state().mints.len(), 4);
+}
+
+/// A lease's job is recorded with the workflow of the run it belongs to, as
+/// the runs listing reports it, and its finished lease is evidence for that
+/// workflow's job only.
+#[tokio::test]
+async fn a_finished_lease_teaches_the_job_of_its_runs_workflow() {
+    let (h, token) = fleet(json!({}), "lint").await;
+    // Six runs of another workflow's `build`, each seen in progress.
+    for i in 0..6u64 {
+        set_run(&h, 2, Some(WORKFLOW + 1), vec![queued(10 + i, "build")]);
+        h.tick().await;
+        let lease = h.leases(&token, &[]).await.remove(0);
+        let id = lease["lease_id"].as_str().unwrap().to_owned();
+        set_run(
+            &h,
+            2,
+            Some(WORKFLOW + 1),
+            vec![running(10 + i, "build", &lease, &h)],
+        );
+        h.heartbeat(&token, &[&id]).await;
+        h.tick().await;
+        let done = h
+            .http
+            .post(format!("{}/v1/leases/{id}/result", h.url))
+            .bearer_auth(&token)
+            .json(&json!({"exit_code": 0, "duration_secs": 60, "peak_rss_mib": 3000}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(done.status(), 204);
+        h.state().runners.clear();
+    }
+    let samples = h.queen.store().job_memory_samples(0, 1000).await.unwrap();
+    let builds: Vec<_> = samples
+        .iter()
+        .filter(|s| s.job_name.as_deref() == Some("build"))
+        .collect();
+    assert_eq!(builds.len(), 6);
+    for build in builds {
+        assert_eq!(build.workflow_id, Some(WORKFLOW + 1));
+        assert_eq!(build.workflow.as_deref(), Some("CI"));
+        assert_eq!(build.peak_rss_mib, Some(3000));
+    }
+}
+
+/// The job starts and is killed between two polls, its run ends, and an
+/// operator re-runs it: the poll now lists the new attempt only, and the
+/// failed job was never seen on the lease's runner. Until the queen finds
+/// it, the kill holds the whole class at class size, so the retry is not
+/// sized by what was learned before; then it lists every attempt of the
+/// re-run run, finds the job, and the hold narrows to that job.
+#[tokio::test]
+async fn a_kill_whose_job_the_poll_never_listed_holds_its_class_until_found() {
+    let (h, token) = fleet(json!({}), "lint").await;
+    ran(&h, Some(WORKFLOW), "docs", 6).await;
+    set_jobs(&h, vec![queued(1, "lint")]);
+    h.tick().await;
+    let lease = h.leases(&token, &[]).await.remove(0);
+    assert_eq!(lease["reserve_mem_mib"], LEARNED_MIB);
+    let runner = (runner_id(&h, &lease), &lease["runner_name"]);
+    report_kill(&h, &token, lease["lease_id"].as_str().unwrap()).await;
+    h.state().runners.clear();
+
+    // The re-run: attempt 2 has the retry and another learned job queued.
+    let mut retry = queued(2, "lint");
+    retry["run_attempt"] = json!(2);
+    set_jobs(&h, vec![retry, queued(3, "docs")]);
+    h.state().past_jobs = vec![completed(1, "lint", runner)];
+    h.tick().await;
+    // No medium job is sized under its class while the kill has no job.
+    assert_eq!(h.state().mints.len(), 3, "the first runner and two more");
+    for lease in h.leases(&token, &[]).await {
+        assert!(lease.get("reserve_mem_mib").is_none(), "{lease}");
+    }
+    let status = h.status().await;
+    assert_eq!(status["job_memory"]["held_classes"], json!(["medium"]));
+    assert_eq!(main_mint(&status), None);
+    // That pass looked the run's earlier attempt up and found the job.
+    assert_eq!(h.state().all_attempts_requests, [1]);
+    h.tick().await;
+    let status = h.status().await;
+    assert_eq!(status["job_memory"]["held_classes"], json!([]));
+    let jobs = status["job_memory"]["jobs"].as_array().unwrap();
+    let of = |name: &str| jobs.iter().find(|j| j["job_name"] == name).unwrap();
+    assert_eq!(
+        (&of("lint")["oom_kills"], &of("lint")["reserve_mib"]),
+        (&json!(1), &json!(medium_mib()))
+    );
+    // `docs` goes back to what it learned.
+    assert_eq!(of("docs")["reserve_mib"], LEARNED_MIB);
+    assert_eq!(h.state().all_attempts_requests, [1], "looked up once");
+}
+
+/// The same, with no re-run: the run ended with its killed job, so the poll
+/// stops listing it. The queen lists the run that stopped being listed when
+/// the lease ended.
+#[tokio::test]
+async fn a_kill_whose_run_ended_with_it_is_found_among_the_runs_that_just_ended() {
+    let (h, token) = fleet(json!({}), "lint").await;
+    set_jobs(&h, vec![queued(1, "lint")]);
+    h.tick().await;
+    let lease = h.leases(&token, &[]).await.remove(0);
+    let runner = (runner_id(&h, &lease), &lease["runner_name"]);
+    report_kill(&h, &token, lease["lease_id"].as_str().unwrap()).await;
+    h.state().runners.clear();
+    // Run 1 is gone from the poll; a new run of the workflow is queued.
+    set_run(&h, 5, Some(WORKFLOW), vec![queued(2, "lint")]);
+    h.state().past_jobs = vec![completed(1, "lint", runner)];
+    h.tick().await;
+    assert_eq!(
+        h.status().await["job_memory"]["held_classes"],
+        json!(["medium"])
+    );
+    assert_eq!(h.state().all_attempts_requests, [1]);
+    h.tick().await;
+    let status = h.status().await;
+    assert_eq!(status["job_memory"]["held_classes"], json!([]));
+    assert_eq!(status["job_memory"]["jobs"][0]["oom_kills"], 1);
+}
+
+/// Leases from before the workflow was recorded name their job only in
+/// telemetry. They are evidence for no job: nothing is learned from them.
+#[tokio::test]
+async fn leases_recorded_without_a_workflow_teach_nothing() {
+    let h = Harness::start(json!({})).await;
+    let token = h.enroll(DRONE).await;
+    h.heartbeat(&token, &[]).await;
+    ran(&h, None, "lint", 12).await;
+    set_jobs(&h, (1..=4).map(|id| queued(id, "lint")).collect());
+    h.tick().await;
+    assert_eq!(h.state().mints.len(), 2);
+    assert_eq!(h.status().await["job_memory"]["jobs_learned"], 0);
 }
 
 /// A lease sized while learned sizes were on outlives a queen restarted with

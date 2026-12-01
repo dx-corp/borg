@@ -10,9 +10,11 @@ use crate::queen::Queen;
 use crate::store::StoreError;
 
 /// The memory limit a lease of `class` runs under, if limits are on: its
-/// class's memory plus the headroom. A lease sized by its job (`reserve_mib`)
-/// keeps the class's limit, since the runner may take any queued job of the
-/// class; the limit never falls below what the lease reserves plus headroom.
+/// class's memory plus the headroom. A lease minted under its class size
+/// (`reserve_mib`) keeps the class's limit, since the runner may take any
+/// queued job of the class. One minted over it, for a queued job known to
+/// outgrow the class, gets that size plus the headroom: the limit never
+/// falls below what the lease reserves.
 pub(super) fn lease_memory(
     queen: &Queen,
     class: Class,
@@ -22,7 +24,18 @@ pub(super) fn lease_memory(
     let mem = cfg.classes.spec(class).mem_mib;
     cfg.lease_memory
         .as_ref()
-        .map(|m| m.limit(mem.max(reserve_mib.unwrap_or(0))))
+        .map(|m| m.limit(mem.max(applied_reserve(queen, reserve_mib).unwrap_or(0))))
+}
+
+/// The health event text for an OOM-killed lease: the kill was the job's own
+/// (`own`, read from the lease's cgroup or made by the host memory guard),
+/// or one in its drone's container while it ran.
+pub(super) fn kill_reason(id: &str, own: bool) -> String {
+    if own {
+        format!("lease {id}: a job process was OOM-killed at its memory limit")
+    } else {
+        format!("lease {id}: a process in its drone's container was OOM-killed while it ran")
+    }
 }
 
 /// What a lease is granted and told it reserves: its stored reservation

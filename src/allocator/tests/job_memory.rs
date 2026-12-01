@@ -46,14 +46,52 @@ fn a_class_without_a_mint_size_is_placed_at_its_class_size() {
     assert!(a.grants.iter().all(|g| g.mem_mib == medium));
 }
 
+/// A queued heavy job known to need more than its class (2026-12-01: 22 GiB
+/// in a 20 GiB class). A runner that may be handed it holds that size from
+/// its grant, so nothing is placed in room the job will use before the queen
+/// learns which job the runner took.
 #[test]
-fn a_mint_size_never_exceeds_the_class_size() {
-    let i = AllocatorInput {
-        mint_mem_mib: MintMem::from([((Class::Medium, Scope::Main), u64::MAX)]),
-        ..medium_main(8)
+fn a_runner_minted_over_its_class_holds_that_from_the_start() {
+    let heavy = Classes::default().heavy.mem_mib;
+    let demand = [
+        (Class::Heavy, Scope::Main, 1),
+        (Class::Light, Scope::Main, 1),
+    ];
+    let minted = |mint: MintMem| {
+        let a = allocate(&AllocatorInput {
+            mint_mem_mib: mint,
+            ..input(&demand, vec![host("a")])
+        });
+        let heavy_mem: Vec<u64> = a
+            .grants
+            .iter()
+            .filter(|g| g.class == Class::Heavy)
+            .map(|g| g.mem_mib)
+            .collect();
+        (heavy_mem, count(&a, Class::Light, Scope::Main))
     };
-    let a = allocate(&i);
-    assert_eq!(a.grants, allocate(&medium_main(8)).grants);
+    // By class size (24 GiB of 28) a light lease fits beside it.
+    assert_eq!(minted(MintMem::new()), (vec![heavy], 1));
+    // Known to need 27 GiB: the heavy runner holds it, and the light job
+    // (2.5 GiB) no longer fits in the 1 GiB left.
+    let known = MintMem::from([((Class::Heavy, Scope::Main), 27 * 1024)]);
+    assert_eq!(minted(known), (vec![27 * 1024], 0));
+    // Known to need more than the drone has: it takes the whole drone, the
+    // most the drone can give it.
+    let huge = MintMem::from([((Class::Heavy, Scope::Main), 64 * 1024)]);
+    assert_eq!(minted(huge.clone()), (vec![28 * 1024], 0));
+    // A slot is counted the same way: one on an empty drone, none beside
+    // any other lease.
+    let classes = Classes::default();
+    assert_eq!(
+        admissible_slots(&host("a"), &[], Class::Heavy, (&classes, &huge)),
+        1
+    );
+    let beside = [sized(Class::Light, None)];
+    assert_eq!(
+        admissible_slots(&host("a"), &beside, Class::Heavy, (&classes, &huge)),
+        0
+    );
 }
 
 #[test]

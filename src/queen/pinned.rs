@@ -241,6 +241,7 @@ mod tests {
 
     fn job(id: u64, labels: &[&str]) -> QueuedJob {
         QueuedJob {
+            workflow_id: None,
             id,
             repo: "dx-corp/mono".to_owned(),
             name: format!("job {id}"),

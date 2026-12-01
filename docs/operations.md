@@ -950,6 +950,30 @@ A canary is an owned host that takes leases, never a burst drone (a name matchin
 ran the target, or runs the target, holds no job and finished none for
 `canary_idle_timeout_secs` (default 1800) is replaced by another host of its OS.
 With no host left to try, the rollout halts after that same time.
+
+A canary updates only once the work it holds has finished, so the queen chooses
+the host that can update soonest: one holding no lease or unit, else the one
+whose work is expected to end first. It estimates that from how long each
+running job has usually taken over the last seven days (the 90th percentile for
+its repository and job name, else for its class, else `lease_max_secs`), less
+how long the lease has run; a unit runs to its timeout at most. A host expected
+to hold work past `drain_timeout_secs` is the last choice.
+
+A told canary that still holds work `canary_stuck_secs` (default 1800) after it
+began to drain is released when another host of its OS is free sooner: one
+holding no work, or whose work is expected to end before the canary's, however
+long that is. The released host is told to keep the version it runs
+(`rollout.gate.state.released` when that is not the previous version), so it
+stops draining and its cordon lifts. It learns that from one heartbeat's answer
+and takes work from the heartbeat after it. Its running jobs are never stopped.
+With no such host the canary is kept, cordoned, and `waiting` says so.
+
+A canary that ran the target and finished no job is not tried again in that
+rollout (`rollout.gate.state.canary_idle_tried`); every other host of its OS
+is tried, in name order, before the rollout halts. Every replacement is in the
+rollout log with its reason, and `borg_rollout_canary_replacements{reason}`
+counts them for the current rollout (`stuck`, `idle`, `gone`, `silent`,
+`maintenance`, `burst`).
 The previous version (what a halt rolls back to) is fixed when each rollout
 starts: the last rollout's target if it completed, its previous otherwise, or
 with no history the version most fresh drones run. No drone is told a
@@ -979,29 +1003,71 @@ thresholds it gets none. Light work keeps packing onto the tightest fit.
 
 A class reserves one size for every job that asks for it, and most jobs use a
 fraction of it. The queen learns what each job needs from the leases that ran
-it, and reserves that instead, so the same drones run more jobs at once. A job
-is its repository and GitHub job name.
+it, and reserves that instead, so the same drones run more jobs at once.
+
+A job is its repository, workflow, GitHub job name and class. The workflow is
+part of it because job names repeat: two workflows each had a job named
+`sweep`, one peaking under 1 GiB and one at 18 to 22 GiB. It is the workflow's
+id, which GitHub reports on the run and a rename does not change; the display
+name is kept for `/status`. The queen records the job on the lease
+(`leases.job_repo`, `job_workflow_id`, `job_workflow`, `job_name`) when GitHub
+lists it on the lease's runner. A lease with no workflow recorded teaches
+nothing, and a queued job whose workflow is not known keeps its class size.
+Leases from before the workflow was recorded are not used, so after an upgrade
+every job runs at its class size until it has five new leases.
 
 A job's reservation is the 95th percentile of its peak memory over the last 14
 days, times 1.25, at least 512 MiB, once it has five finished leases with a
-memory reading. A lease that was OOM-killed says the job needed more than it
-was seen to use: later runs reserve at least the class size, and twice the
-killed lease's peak. The retry of an OOM-killed job is sized that way from the
-next pass: the queen takes the job from GitHub's listing of the lease's runner
-when the drone's result names none, and keeps the first result of a lease it
-had already ended (a runner deregisters before its drone reports).
+memory reading. It is never less than the largest peak any of those leases
+reached: a job whose runs come in two sizes is given room for the large one.
+A lease that was OOM-killed says the job needed more than it was seen to use:
+later runs reserve at least the class size, and twice the killed lease's peak,
+whatever the sample count. The queen keeps the first result of a lease it had
+already ended (a runner deregisters before its drone reports).
+
+An OOM kill always holds something back, from the next pass, even before the
+queen knows whose it was:
+
+| What is known about the killed lease's job | What reserves at least its class size |
+| --- | --- |
+| Its workflow (the queen saw it on the runner) | That job |
+| Only a job name (leases from before workflows were recorded) | Every job of that repository, name and class, in any workflow |
+| Nothing (it started and died between two passes, and its run ended or was re-run) | Every job of the lease's class |
+
+The last hold is wide, so the queen ends it: after placement it lists every
+attempt's jobs of the few runs that can hide the job (runs that stopped being
+listed when the lease ended, and runs that were re-run), at most four listings
+a pass, and records the job when it finds the lease's runner. `/status` shows
+`job_memory.held_classes` and `held_job_names` while holds are in force.
+
+A lease counts as OOM-killed in two ways. With its own cgroup the drone reads
+the lease's `memory.events`, which counts a kill of the job's processes
+whichever limit caused it. Without one (no delegated cgroup, or limits off)
+the drone compares the `oom_kill` count of its container
+(`/sys/fs/cgroup/memory.events`) before and after the lease and reports
+`host_oom` when it rose. That does not say whose process was killed, so every
+such lease running then is recorded as OOM-killed: each was part of what the
+host had no memory for. A drone on a bare host has no such count and reports
+nothing.
 
 GitHub, not the queen, chooses which queued job a new runner takes, so a lease
 is sized in two steps:
 
 | When | What the lease reserves |
 | --- | --- |
-| Minted | The most any queued job it could take is known to need, never more than the class size. A runner takes the jobs whose labels it carries: a deploy runner deploy jobs, a main runner main jobs, a pull-request runner pull-request and main jobs. One such queued job nothing is known about keeps the class size for every runner minted meanwhile. So does a warm runner with no such job queued. |
+| Minted | The most any queued job it could take is known to need: under the class size when they are all small, over it when one outgrows the class (on a drone, at most the drone's whole budget). A runner takes the jobs whose labels it carries: a deploy runner deploy jobs, a main runner main jobs, a pull-request runner pull-request and main jobs. A queued job nothing is known about counts at the class size, and a warm runner with no such job queued reserves it. |
 | Its job is known (GitHub reports the job in progress on its runner, one pass later) | What that job needs: less than the class for most jobs, more for the few that outgrow it, up to the drone's budget and the lease's memory limit. A drone without a delegated cgroup enforces no limit, so a job seen to peak above the limit reserves up to that peak. An unknown job goes back to the class size. |
 
+While a job that outgrows its class waits, every runner that could take it is
+minted at its size: any of them may be the one GitHub hands it, and at the
+class size other work could be placed beside it before the queen learns which
+runner took it. Small jobs of that class and scope pack less tightly
+meanwhile.
+
 The class still sets the vCPU share, the labels and the memory limit
-(`lease_memory`, the class size plus headroom, so the limit is never below
-what a lease reserves). A drone hosts a class only if its budget fits the
+(`lease_memory`: the class size plus headroom, or the mint size plus headroom
+for a runner minted over its class, so the limit is never below what a lease
+reserves). A drone hosts a class only if its budget fits the
 class size, whatever the queued jobs need. The grant carries the reservation
 (`reserve_mem_mib`) and each heartbeat answer lists what the drone's running
 leases reserve now (`lease_reserve`), so a drone with
@@ -1036,7 +1102,8 @@ the drone's ledger so.
 reserved per class and scope (`mint`), what the active leases hold next to what
 their class sizes would (`active`), reserved against used memory-time and OOM
 kills over the last day's finished leases (`recent`), and the 50 learned jobs
-furthest from their class size with their samples, percentile and reservation
+furthest from their class size with their workflow, samples, percentile,
+largest peak and reservation
 (`jobs`). In dry-run the same fields say what would be reserved. `/metrics`:
 
 | Metric | Meaning |

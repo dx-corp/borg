@@ -26,6 +26,22 @@ pub struct WorkflowJob {
     pub run_id: u64,
     #[serde(default)]
     pub name: String,
+    /// The display name of the workflow the job belongs to (`name:` in its
+    /// file). Shown in `/status`; a rename changes it.
+    #[serde(default)]
+    pub workflow_name: Option<String>,
+    /// The id of that workflow, which a rename does not change. Job names
+    /// repeat across workflows, so job memory tells jobs apart by it
+    /// ([`crate::jobmem`]). GitHub reports it on the run, not the job: the
+    /// listings here fill it in from the enclosing run, and a job read on
+    /// its own has none.
+    #[serde(default)]
+    pub workflow_id: Option<u64>,
+    /// Which attempt of its run the job belongs to; above 1 the run was
+    /// re-run, and the latest-attempt listing no longer shows what ran
+    /// before.
+    #[serde(default)]
+    pub run_attempt: Option<u64>,
     pub status: String,
     pub conclusion: Option<Conclusion>,
     pub labels: Option<Vec<String>>,
@@ -63,6 +79,9 @@ struct RunRef {
     id: u64,
     #[serde(default)]
     status: Option<String>,
+    /// The workflow the run belongs to; see [`WorkflowJob::workflow_id`].
+    #[serde(default)]
+    workflow_id: Option<u64>,
 }
 
 /// Run statuses whose jobs can still be queued or running.
@@ -95,6 +114,7 @@ impl WorkflowJob {
             id: self.id,
             repo: repo.to_owned(),
             name: self.name.clone(),
+            workflow_id: self.workflow_id,
             labels: self.labels.clone().ok_or_else(|| {
                 GithubError::Decode(format!("job {} missing queued labels", self.id))
             })?,
@@ -184,6 +204,8 @@ pub struct QueuedJob {
     /// The job's display name; its family steers placement (see
     /// [`crate::profile::family_of`]).
     pub(crate) name: String,
+    /// The job's workflow, when known; see [`WorkflowJob::workflow_id`].
+    pub(crate) workflow_id: Option<u64>,
     pub labels: Vec<String>,
     pub created_at: OffsetDateTime,
 }
@@ -549,12 +571,12 @@ impl GithubClient {
         struct Runs {
             workflow_runs: Vec<RunRef>,
         }
-        #[derive(Deserialize)]
-        struct Jobs {
-            jobs: Vec<WorkflowJob>,
-        }
-
         let mut run_ids = BTreeSet::new();
+        // Per run, its workflow: every job of the run is given it.
+        let mut workflows: HashMap<u64, u64> = HashMap::new();
+        let mut note = |runs: &[RunRef]| {
+            workflows.extend(runs.iter().filter_map(|r| Some((r.id, r.workflow_id?))));
+        };
         for status in ["queued", "in_progress"] {
             for page in 1..=MAX_PAGES {
                 let runs: Runs = self
@@ -563,6 +585,7 @@ impl GithubClient {
                     ))
                     .await?;
                 let n = runs.workflow_runs.len();
+                note(&runs.workflow_runs);
                 run_ids.extend(runs.workflow_runs.into_iter().map(|r| r.id));
                 if n < 100 {
                     break;
@@ -578,6 +601,7 @@ impl GithubClient {
         let recent: Runs = self
             .get(&format!("/repos/{repo}/actions/runs?per_page=100"))
             .await?;
+        note(&recent.workflow_runs);
         for id in recent_active_missing(&run_ids, &recent.workflow_runs) {
             tracing::warn!(
                 "run {repo}#{id} is active but missing from the status-filtered run listings; polling it anyway"
@@ -597,33 +621,20 @@ impl GithubClient {
                 let Some(&run) = run_ids.get(i) else {
                     return Ok::<_, GithubError>(got);
                 };
-                let mut jobs_of_run = Vec::new();
-                for page in 1..=MAX_PAGES {
-                    let jobs: Jobs = match self
-                        .get(&format!("/repos/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=100&page={page}"))
-                        .await
-                    {
-                        Ok(jobs) => jobs,
-                        // One run's listing failing transiently must not fail
-                        // the whole poll: skip the run this time (its jobs are
-                        // read again next poll) and keep the rest of the view.
-                        Err(e) if e.is_transient() => {
-                            tracing::warn!("skipping run {repo}#{run} this poll: {e}");
-                            jobs_of_run.clear();
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let n = jobs.jobs.len();
-                    jobs_of_run.extend(jobs.jobs.into_iter().map(|mut job| {
-                        // The enclosing run is authoritative even if an older API omits run_id.
-                        job.run_id = run;
-                        job
-                    }));
-                    if n < 100 {
-                        break;
+                // One run's listing failing transiently must not fail the
+                // whole poll: skip the run this time (its jobs are read
+                // again next poll) and keep the rest of the view.
+                let jobs_of_run = match self
+                    .run_jobs(repo, run, workflows.get(&run).copied(), "latest")
+                    .await
+                {
+                    Ok(jobs) => jobs,
+                    Err(e) if e.is_transient() => {
+                        tracing::warn!("skipping run {repo}#{run} this poll: {e}");
+                        Vec::new()
                     }
-                }
+                    Err(e) => return Err(e),
+                };
                 got.push((i, jobs_of_run));
             }
         };
@@ -645,6 +656,53 @@ impl GithubClient {
         }
         parts.sort_unstable_by_key(|(i, _)| *i);
         Ok(parts.into_iter().flat_map(|(_, jobs)| jobs).collect())
+    }
+
+    /// The jobs of one run: its latest attempt's (`filter` `latest`) or every
+    /// attempt's (`all`). Each job is given the run's id and, when known, its
+    /// workflow.
+    async fn run_jobs(
+        &self,
+        repo: &str,
+        run: u64,
+        workflow_id: Option<u64>,
+        filter: &str,
+    ) -> Result<Vec<WorkflowJob>, GithubError> {
+        #[derive(Deserialize)]
+        struct Jobs {
+            jobs: Vec<WorkflowJob>,
+        }
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let jobs: Jobs = self
+                .get(&format!(
+                    "/repos/{repo}/actions/runs/{run}/jobs?filter={filter}&per_page=100&page={page}"
+                ))
+                .await?;
+            let n = jobs.jobs.len();
+            out.extend(jobs.jobs.into_iter().map(|mut job| {
+                // The enclosing run is authoritative even if an older API omits run_id.
+                job.run_id = run;
+                job.workflow_id = workflow_id.or(job.workflow_id);
+                job
+            }));
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every attempt's jobs of run `run`, ended or not. The queue poll reads
+    /// active runs and their latest attempt only, so a job that ended with
+    /// its run, or whose run was re-run since, is found here.
+    pub(crate) async fn run_jobs_all(
+        &self,
+        repo: &str,
+        run: u64,
+        workflow_id: Option<u64>,
+    ) -> Result<Vec<WorkflowJob>, GithubError> {
+        self.run_jobs(repo, run, workflow_id, "all").await
     }
 
     /// Compatibility surface for consumers that only need queued demand.

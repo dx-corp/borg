@@ -2,7 +2,7 @@
 //! each lease by its job, and work out what a runner minted now reserves.
 //! The rules are in [`crate::jobmem`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::Queen;
@@ -10,7 +10,8 @@ use crate::allocator::{ClassIdle, DroneState, MintMem};
 use crate::classes::Class;
 use crate::github::{QueuedJob, WorkflowJob};
 use crate::jobmem::{
-    ClassReserved, JobMemoryProfiles, JobMemoryView, bound_reserve, build_job_memory, mint_mem,
+    ClassReserved, JobMemoryProfiles, JobMemoryView, JobRef, bound_reserve, build_job_memory,
+    mint_mem,
 };
 use crate::store::{LeaseRow, LeaseStatus};
 use crate::telemetry::MAX_REPORT_ROWS;
@@ -70,48 +71,227 @@ pub(super) fn burst_idle(
         .collect()
 }
 
+/// Whether `job` ran on `lease`'s runner: both runner coordinates, as
+/// telemetry collection matches them.
+fn ran_on(job: &WorkflowJob, lease: &LeaseRow) -> bool {
+    job.runner_id == Some(lease.runner_id)
+        && job.runner_name.as_deref() == Some(lease.runner_name.as_str())
+}
+
+/// Runs are remembered this long after they were last listed active.
+const RUN_MEMORY_SECS: i64 = 2 * 3600;
+/// Most extra GitHub listings one pass spends on finding killed leases' jobs.
+const RESOLVE_LOOKUPS: usize = 4;
+
+/// One run as the queue poll has listed it.
+#[derive(Debug, Clone, Copy)]
+struct RunSeen {
+    first_seen: i64,
+    last_seen: i64,
+    workflow_id: Option<u64>,
+    /// The highest attempt its jobs were listed with.
+    attempt: u64,
+    /// Whether the newest poll listed it.
+    listed: bool,
+}
+
+/// The runs the queue poll listed lately, by repository and run id: where an
+/// OOM-killed lease's job is looked for once the poll no longer shows it.
+#[derive(Debug, Default)]
+pub(super) struct RunsSeen {
+    runs: BTreeMap<(String, u64), RunSeen>,
+    /// Lease, repository and run already looked up.
+    checked: BTreeSet<(String, String, u64)>,
+}
+
+impl RunsSeen {
+    fn note(&mut self, now: i64, observed: &[(&str, WorkflowJob)]) {
+        for seen in self.runs.values_mut() {
+            seen.listed = false;
+        }
+        for (repo, job) in observed {
+            let seen = self
+                .runs
+                .entry(((*repo).to_owned(), job.run_id))
+                .or_insert(RunSeen {
+                    first_seen: now,
+                    last_seen: now,
+                    workflow_id: job.workflow_id,
+                    attempt: 1,
+                    listed: true,
+                });
+            seen.last_seen = now;
+            seen.listed = true;
+            seen.workflow_id = job.workflow_id.or(seen.workflow_id);
+            seen.attempt = seen.attempt.max(job.run_attempt.unwrap_or(1));
+        }
+        self.runs
+            .retain(|_, seen| now - seen.last_seen <= RUN_MEMORY_SECS);
+        let runs = &self.runs;
+        self.checked
+            .retain(|(_, repo, run)| runs.contains_key(&(repo.clone(), *run)));
+    }
+
+    /// The runs worth one listing each to find the job of a lease that ran
+    /// from `created` to `finished`, nearest first, not yet looked up for
+    /// it. The poll's own listing already shows the latest attempt's jobs of
+    /// every active run, so only two kinds can hide the job: a run that
+    /// stopped being listed about when the lease ended (it ended with the
+    /// job), and a run that was re-run (the attempt that ran the job is no
+    /// longer the latest). `slack` is how far apart two polls can be.
+    fn candidates(
+        &self,
+        lease: &str,
+        (created, finished): (i64, i64),
+        slack: i64,
+    ) -> Vec<(String, u64, Option<u64>)> {
+        let mut out: Vec<(i64, &(String, u64), Option<u64>)> = self
+            .runs
+            .iter()
+            .filter(|(_, seen)| seen.first_seen <= finished + slack)
+            .filter(|(_, seen)| {
+                let ended_with_the_lease =
+                    !seen.listed && (created - slack..=finished + slack).contains(&seen.last_seen);
+                ended_with_the_lease || (seen.listed && seen.attempt > 1)
+            })
+            .filter(|((repo, run), _)| {
+                !self
+                    .checked
+                    .contains(&(lease.to_owned(), repo.clone(), *run))
+            })
+            .map(|(key, seen)| ((seen.last_seen - finished).abs(), key, seen.workflow_id))
+            .collect();
+        out.sort();
+        out.into_iter()
+            .map(|(_, (repo, run), workflow)| (repo.clone(), *run, workflow))
+            .collect()
+    }
+}
+
 impl Queen {
-    /// Give OOM-killed leases with no known job the job GitHub lists on
-    /// their runner. The drone's result names no job, and telemetry is
-    /// collected after placement, so a job that started and was killed
-    /// between two passes would otherwise teach nothing before its retry is
-    /// sized. Only this pass's listing is read: no extra GitHub call.
-    async fn bind_killed_jobs(&self, since: i64, observed: &[(&str, WorkflowJob)]) {
+    /// Record on each lease the job GitHub lists on its runner, with its
+    /// workflow: the identity job memory learns by. Active leases are read
+    /// from `active`; OOM-killed leases with no job yet are looked up too,
+    /// since the drone's result names no job and telemetry is collected
+    /// after placement, so a job that started and was killed between two
+    /// passes would otherwise teach nothing before its retry is sized. Only
+    /// this pass's listing is read here: no extra GitHub call. A killed
+    /// lease whose job the listing no longer shows is found later, by
+    /// [`Self::resolve_killed_jobs`]; until then its class is held at class
+    /// size ([`JobMemoryProfiles`]).
+    async fn record_jobs(
+        &self,
+        now: i64,
+        since: i64,
+        active: &[LeaseRow],
+        observed: &[(&str, WorkflowJob)],
+    ) {
+        self.runs_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(now, observed);
         let killed = match self.store.unidentified_oom_leases(since).await {
             Ok(killed) => killed,
             Err(e) => {
                 tracing::warn!("reading OOM-killed leases without a job failed: {e}");
-                return;
+                Vec::new()
             }
         };
-        for lease in killed {
+        for lease in active.iter().chain(killed.iter().map(|(lease, _)| lease)) {
             // Both runner coordinates, as telemetry collection matches them.
-            let Some((repo, job)) = observed.iter().find(|(_, j)| {
-                j.runner_id == Some(lease.runner_id)
-                    && j.runner_name.as_deref() == Some(lease.runner_name.as_str())
-            }) else {
+            let Some((repo, job)) = observed.iter().find(|(_, j)| ran_on(j, lease)) else {
                 continue;
             };
-            if let Err(e) = self
-                .store
-                .bind_lease_host_job(&lease, repo, job.run_id, job.id, &job.name)
-                .await
-            {
-                tracing::warn!(
-                    "binding OOM-killed lease {} to its job failed: {e}",
-                    lease.id
-                );
+            self.record_job(lease, repo, job).await;
+        }
+    }
+
+    async fn record_job(&self, lease: &LeaseRow, repo: &str, job: &WorkflowJob) {
+        let workflow = (job.workflow_id, job.workflow_name.as_deref());
+        if let Err(e) = self
+            .store
+            .set_lease_job(&lease.id, repo, workflow, &job.name)
+            .await
+        {
+            tracing::warn!("recording the job of lease {} failed: {e}", lease.id);
+        }
+    }
+
+    /// Find the job of each OOM-killed lease the queue poll never showed on
+    /// its runner. The poll lists active runs and their latest attempt, so a
+    /// job that started, was killed and ended its run between two polls is
+    /// never listed, and after a re-run the failed attempt is gone from the
+    /// listing too. Until its job is known the kill holds its whole class at
+    /// class size, which is safe and costly; this ends the hold. It lists
+    /// every attempt's jobs of the few runs that can hide the job
+    /// ([`RunsSeen::candidates`]), at most [`RESOLVE_LOOKUPS`] a pass, and
+    /// runs after placement with the other optional GitHub reads.
+    pub(super) async fn resolve_killed_jobs(&self, now: i64) {
+        let settings = &self.cfg.job_memory;
+        if !settings.enabled {
+            return;
+        }
+        let since = now.saturating_sub(i64::from(settings.window_days) * 86_400);
+        let Ok(killed) = self.store.unidentified_oom_leases(since).await else {
+            return;
+        };
+        let slack = i64::try_from(self.cfg.poll_interval_secs)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(2);
+        let mut lookups = 0;
+        for (lease, finished) in killed {
+            let candidates = self
+                .runs_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .candidates(&lease.id, (lease.created_at, finished), slack);
+            for (repo, run, workflow) in candidates {
+                if lookups >= RESOLVE_LOOKUPS {
+                    return;
+                }
+                lookups += 1;
+                let listed = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    self.github.run_jobs_all(&repo, run, workflow),
+                )
+                .await;
+                let jobs = match listed {
+                    Ok(Ok(jobs)) => jobs,
+                    // Unreadable now: left unchecked, so it is tried again.
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "listing run {repo}#{run} for lease {} failed: {e}",
+                            lease.id
+                        );
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                self.runs_seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .checked
+                    .insert((lease.id.clone(), repo.clone(), run));
+                if let Some(job) = jobs.iter().find(|j| ran_on(j, &lease)) {
+                    tracing::info!(
+                        "OOM-killed lease {} ran {repo} job {:?} of run {run}",
+                        lease.id,
+                        job.name
+                    );
+                    self.record_job(&lease, &repo, job).await;
+                    break;
+                }
             }
         }
     }
 
     /// Learned per-job memory, recomputed from finished leases at most every
-    /// `job_memory.refresh_secs`, and at once when an OOM kill has gained its
-    /// job since (from `observed`, a drone's telemetry or GitHub's). `None`
-    /// when off.
+    /// `job_memory.refresh_secs`, and at once when the OOM kills teach
+    /// something new: one is recorded, or gains its job. `None` when off.
     async fn job_memory(
         &self,
         now: i64,
+        active: &[LeaseRow],
         observed: &[(&str, WorkflowJob)],
     ) -> Option<Arc<JobMemoryProfiles>> {
         let settings = &self.cfg.job_memory;
@@ -119,7 +299,7 @@ impl Queen {
             return None;
         }
         let since = now.saturating_sub(i64::from(settings.window_days) * 86_400);
-        self.bind_killed_jobs(since, observed).await;
+        self.record_jobs(now, since, active, observed).await;
         let refresh = i64::try_from(settings.refresh_secs).unwrap_or(i64::MAX);
         let cached = self
             .job_memory_cache
@@ -127,7 +307,7 @@ impl Queen {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         // An unreadable count keeps the cached profiles until they age out.
-        let kills = match self.store.identified_oom_kills(since).await {
+        let kills = match self.store.oom_evidence(since).await {
             Ok(kills) => kills,
             Err(e) => {
                 tracing::warn!("counting OOM kills failed: {e}");
@@ -178,7 +358,7 @@ impl Queen {
 
     /// Make `lease` reserve `wanted` (its class size for `None`), in the
     /// store and in the row, if it does not already.
-    async fn reserve(&self, lease: &mut LeaseRow, wanted: Option<u64>, job: Option<(&str, &str)>) {
+    async fn reserve(&self, lease: &mut LeaseRow, wanted: Option<u64>, job: Option<JobRef<'_>>) {
         if wanted == lease.reserve_mib {
             return;
         }
@@ -190,8 +370,11 @@ impl Queen {
                     lease.class,
                     lease.drone,
                     wanted.unwrap_or(self.cfg.classes.spec(lease.class).mem_mib),
-                    job.map_or(String::new(), |(repo, name)| format!(
-                        " for {repo} job {name:?}"
+                    job.map_or(String::new(), |j| format!(
+                        " for {} job {:?} of workflow {}",
+                        j.repo,
+                        j.job_name,
+                        j.workflow_id.map_or("?".to_owned(), |id| id.to_string())
                     )),
                 );
                 lease.reserve_mib = wanted;
@@ -224,7 +407,7 @@ impl Queen {
         drones: &[DroneState],
     ) -> PassMemory {
         let settings = &self.cfg.job_memory;
-        let Some(profiles) = self.job_memory(now, observed).await else {
+        let Some(profiles) = self.job_memory(now, active, observed).await else {
             // Off: a lease sized while it was on goes back to its class.
             for lease in active.iter_mut().filter(|l| l.reserve_mib.is_some()) {
                 self.reserve(lease, None, None).await;
@@ -237,13 +420,23 @@ impl Queen {
             classes,
             queued.iter().filter_map(|j| {
                 let (class, scope) = j.labels.iter().find_map(|l| classes.parse_label(l))?;
-                Some((class, scope, j.repo.as_str(), j.name.as_str()))
+                let job = JobRef {
+                    repo: &j.repo,
+                    workflow_id: j.workflow_id,
+                    job_name: &j.name,
+                    class,
+                };
+                Some((scope, job))
             }),
         );
-        let running: HashMap<&str, (&str, &str)> = observed
+        // Per runner, the job in progress on it: repository, workflow, name.
+        let running: HashMap<&str, (&str, Option<u64>, &str)> = observed
             .iter()
             .filter(|(_, j)| j.status == "in_progress")
-            .filter_map(|(repo, j)| Some((j.runner_name.as_deref()?, (*repo, j.name.as_str()))))
+            .filter_map(|(repo, j)| {
+                let job = (*repo, j.workflow_id, j.name.as_str());
+                Some((j.runner_name.as_deref()?, job))
+            })
             .collect();
         let budgets: HashMap<&str, u64> =
             drones.iter().map(|d| (d.id.as_str(), d.mem_mib)).collect();
@@ -251,7 +444,16 @@ impl Queen {
         let mut by_class: BTreeMap<Class, ClassReserved> = BTreeMap::new();
         for lease in active.iter_mut() {
             let class_mem = classes.spec(lease.class).mem_mib;
-            let job = running.get(lease.runner_name.as_str()).copied();
+            // The lease's class is the job's: its runner carries that label.
+            let job =
+                running
+                    .get(lease.runner_name.as_str())
+                    .map(|&(repo, workflow_id, job_name)| JobRef {
+                        repo,
+                        workflow_id,
+                        job_name,
+                        class: lease.class,
+                    });
             let wanted = match (job, lease.state) {
                 (Some(job), _) => bound_reserve(
                     &profiles,
@@ -275,8 +477,7 @@ impl Queen {
                 learned_mib: 0,
             });
             e.leases += 1;
-            e.learned_leases +=
-                u32::from(job.is_some_and(|(r, n)| profiles.reserve_for(r, n).is_some()));
+            e.learned_leases += u32::from(job.is_some_and(|j| profiles.reserve_for(j).is_some()));
             e.class_mib = e.class_mib.saturating_add(class_mem);
             // Applied: what the lease holds. Dry-run: what it would.
             let reserved = if applied { lease.reserve_mib } else { wanted };

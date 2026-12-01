@@ -734,6 +734,14 @@ impl Store {
             // What the lease reserves when the queen sized it by its job; NULL
             // is its class size.
             "ALTER TABLE leases ADD COLUMN reserve_mib INTEGER",
+            // The GitHub job the lease's runner took, as job memory names a
+            // job: repository, workflow id and job name, with the workflow's
+            // display name. NULL until the queen has seen the job with its
+            // workflow.
+            "ALTER TABLE leases ADD COLUMN job_repo TEXT",
+            "ALTER TABLE leases ADD COLUMN job_workflow_id INTEGER",
+            "ALTER TABLE leases ADD COLUMN job_workflow TEXT",
+            "ALTER TABLE leases ADD COLUMN job_name TEXT",
         ] {
             // sqlx-runtime-query: one-off additive migration, no data involved
             if let Err(e) = sqlx::query(ddl).execute(&mut *conn).await

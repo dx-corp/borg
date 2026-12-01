@@ -118,13 +118,47 @@ pub fn unified_path(proc_self_cgroup: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// The `oom_kill` count in `memory.events` contents.
-pub fn oom_kills(memory_events: &str) -> u64 {
+/// The `oom_kill` count in `memory.events` contents, if they carry one.
+fn oom_kill_count(memory_events: &str) -> Option<u64> {
     memory_events
         .lines()
-        .find_map(|l| l.strip_prefix("oom_kill "))
-        .and_then(|n| n.trim().parse().ok())
-        .unwrap_or(0)
+        .find_map(|l| l.strip_prefix("oom_kill "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The `oom_kill` count in `memory.events` contents; 0 when there is none.
+pub fn oom_kills(memory_events: &str) -> u64 {
+    oom_kill_count(memory_events).unwrap_or(0)
+}
+
+/// The memory events of the cgroup the drone's whole container (or service
+/// slice) runs in, as the drone sees it from inside.
+const CONTAINER_MEMORY_EVENTS: &str = "/sys/fs/cgroup/memory.events";
+
+/// How many processes the kernel has OOM-killed in the drone's container:
+/// the `oom_kill` count of its root cgroup, which counts kills anywhere
+/// under it. `None` where there is none to read (the root cgroup of a host
+/// that is not a container, cgroup v1, macOS).
+///
+/// A lease with its own cgroup reads its own count and knows a kill was its
+/// job's ([`LeaseCgroup::oom_killed`]). A lease without one (no delegated
+/// cgroup, or limits off) had no record at all: on 2026-12-01 the kernel
+/// killed a `rustc` on build-heavy-1 when two 18 GiB builds shared its 28
+/// GiB container, and both leases reported no kill, so nothing learned from
+/// it. Such a lease compares this count before and after it runs
+/// ([`container_oom_during`]).
+pub fn container_oom_kills(host: &dyn crate::probe::Host) -> Option<u64> {
+    oom_kill_count(&host.read_to_string(Path::new(CONTAINER_MEMORY_EVENTS))?)
+}
+
+/// Whether the container's OOM kill count rose between two readings taken
+/// around a lease. It does not say whose process was killed: every lease
+/// running then without a cgroup of its own reports it, and each was part of
+/// what the container had no memory for.
+pub fn container_oom_during(before: Option<u64>, after: Option<u64>) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if after > before)
 }
 
 impl LeaseCgroups {
@@ -443,6 +477,50 @@ fn remove_tree(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host whose container cgroup reads `events`.
+    struct Events(Option<&'static str>);
+
+    impl crate::probe::Host for Events {
+        fn read_to_string(&self, path: &Path) -> Option<String> {
+            (path == Path::new(CONTAINER_MEMORY_EVENTS))
+                .then(|| self.0.map(str::to_owned))
+                .flatten()
+        }
+        fn exists(&self, _: &Path) -> bool {
+            false
+        }
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn os(&self) -> &'static str {
+            "linux"
+        }
+        fn arch(&self) -> &'static str {
+            "x86_64"
+        }
+        fn available_parallelism(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_lease_without_its_own_cgroup_sees_an_oom_kill_in_its_container() {
+        let events = |kills: &'static str| Events(Some(kills));
+        let before = container_oom_kills(&events("low 0\nhigh 12\nmax 0\noom 3\noom_kill 3\n"));
+        assert_eq!(before, Some(3));
+        // The kernel killed a process in the container while the lease ran.
+        let after = container_oom_kills(&events("low 0\nhigh 40\nmax 0\noom 4\noom_kill 4\n"));
+        assert!(container_oom_during(before, after));
+        // No kill meanwhile, or nothing to read at either end: not reported.
+        assert!(!container_oom_during(before, before));
+        assert!(!container_oom_during(None, after));
+        assert!(!container_oom_during(before, None));
+        // No such file (the root cgroup of a bare host, cgroup v1, macOS),
+        // or one with no count.
+        assert_eq!(container_oom_kills(&Events(None)), None);
+        assert_eq!(container_oom_kills(&events("low 0\nhigh 0\n")), None);
+    }
 
     #[test]
     fn git_threads_follow_the_lease_memory_limit() {

@@ -1232,6 +1232,19 @@ async fn reserve_memory(
     }
 }
 
+/// The OOM kill count of the drone's container, when `watch` says this lease
+/// has to go by it; see [`memlimit::container_oom_kills`].
+async fn container_ooms(ctx: &LeaseContext, watch: bool) -> Option<u64> {
+    if !watch {
+        return None;
+    }
+    let host = Arc::clone(&ctx.host);
+    tokio::task::spawn_blocking(move || memlimit::container_oom_kills(host.as_ref()))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Sample the host for this lease's diagnostics. Never fails the lease.
 async fn sample_host(ctx: &LeaseContext) -> Option<crate::hostdiag::HostSample> {
     let (host, cfg, meter) = (
@@ -1477,6 +1490,10 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
     if cgroup.is_some() {
         memlimit::add_git_threads(&mut extra_env, grant.memory.as_ref());
     }
+    // A lease with no cgroup of its own cannot read whether an OOM kill was
+    // its job's; it watches the container's count while it runs instead.
+    let watch_container = cgroup.is_none();
+    let ooms_before = container_ooms(&ctx, watch_container).await;
     let endpoint = start_docker_endpoint(&ctx, &grant, slot, cgroup.as_ref()).await;
     // With docker_proxy on, a job reaches dockerd only through its endpoint;
     // when the endpoint could not start, only a job whose scope has host
@@ -1514,6 +1531,14 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
     )
     .await;
     let host_end = sample_host(&ctx).await;
+    let host_oom =
+        memlimit::container_oom_during(ooms_before, container_ooms(&ctx, watch_container).await);
+    if host_oom {
+        tracing::warn!(
+            "lease {}: a process in this drone's container was OOM-killed while it ran",
+            grant.lease_id
+        );
+    }
     ctx.oom_order.release(&grant.lease_id);
     let guard_killed = ctx
         .guard_killed
@@ -1553,6 +1578,7 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
             telemetry: None,
             preempted: o.preempted,
             oom_killed: o.oom_killed || guard_killed,
+            host_oom,
             host,
         },
         Err(e) => {
@@ -1564,6 +1590,7 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
                 telemetry: None,
                 preempted: false,
                 oom_killed: false,
+                host_oom,
                 host,
             }
         }

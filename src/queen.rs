@@ -360,6 +360,7 @@ pub struct Queen {
     profile_cache: std::sync::Mutex<Option<(i64, Vec<ClassProfile>)>>,
     /// Learned per-job memory, between refreshes; see [`crate::jobmem`].
     job_memory_cache: std::sync::Mutex<crate::jobmem::Cached>,
+    runs_seen: std::sync::Mutex<job_memory::RunsSeen>,
     wake: std::sync::Mutex<WakePlanner>,
     unit_joins: AtomicU64,
     unit_receipts: AtomicU64,
@@ -497,6 +498,7 @@ impl Queen {
             homeostasis: std::sync::Mutex::new(Controller::new()),
             profile_cache: std::sync::Mutex::new(None),
             job_memory_cache: std::sync::Mutex::new(None),
+            runs_seen: std::sync::Mutex::default(),
             wake: std::sync::Mutex::new(WakePlanner::new()),
             unit_joins: AtomicU64::new(0),
             unit_receipts: AtomicU64::new(0),
@@ -751,7 +753,10 @@ impl Queen {
         if let Err(e) = self.assess_health(now_ts).await {
             tracing::warn!("health assessment failed: {e}");
         }
-        if let Err(e) = self.advance_rollout(now_ts, &active, &queue_ages).await {
+        if let Err(e) = self
+            .advance_rollout(now_ts, &active, &observed, &queue_ages)
+            .await
+        {
             tracing::warn!("rollout pass failed: {e}");
         }
         let profiles = self.profiles(now_ts).await;
@@ -1101,9 +1106,9 @@ impl Queen {
                 state: LeaseStatus::Pending,
                 created_at: now_ts,
                 expires_at: now_ts + self.cfg.lease_ttl_secs,
-                // A grant sized under its class reserves that until its
+                // A grant not sized at its class reserves that until its
                 // job is known; see `size_leases`.
-                reserve_mib: (grant.mem_mib < self.cfg.classes.spec(grant.class).mem_mib)
+                reserve_mib: (grant.mem_mib != self.cfg.classes.spec(grant.class).mem_mib)
                     .then_some(grant.mem_mib),
             };
             if let Err(e) = self.store.insert_lease(&row).await {
@@ -2008,6 +2013,10 @@ impl Queen {
                 self.store
                     .bind_lease_host_job(&lease, repo, job.run_id, job.id, &job.name)
                     .await?;
+                let workflow = (job.workflow_id, job.workflow_name.as_deref());
+                self.store
+                    .set_lease_job(&lease.id, repo, workflow, &job.name)
+                    .await?;
             }
         }
         let mut pending = self.store.pending_jobs().await?;
@@ -2057,6 +2066,10 @@ impl Queen {
             self.store
                 .bind_lease_host_job(&lease, &repo, job.run_id, job.id, &job.name)
                 .await?;
+            let workflow = (job.workflow_id, job.workflow_name.as_deref());
+            self.store
+                .set_lease_job(&lease.id, &repo, workflow, &job.name)
+                .await?;
             if let Some((telemetry, duration, finished)) = job.telemetry(&repo) {
                 self.store
                     .record_github_telemetry(&lease, &telemetry, duration, finished)
@@ -2067,6 +2080,7 @@ impl Queen {
                 self.store.forget_job(&lease.id).await?;
             }
         }
+        self.resolve_killed_jobs(now).await;
         Ok(())
     }
 

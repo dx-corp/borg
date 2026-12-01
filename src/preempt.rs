@@ -222,7 +222,9 @@ pub fn select(input: &PreemptInput<'_>) -> Vec<Victim> {
             *owner = None;
             lease.class = class;
             lease.scope = scope;
-            lease.mem_mib = Some(mint_spec(input.classes, input.mint, class, scope).mem_mib);
+            let spec = mint_spec(input.classes, input.mint, class, scope);
+            let on_drone = input.drones.iter().find(|d| d.id == lease.drone_id);
+            lease.mem_mib = Some(on_drone.map_or(spec, |d| d.sized(&spec)).mem_mib);
         }
         out.push(Victim {
             lease_id: r.lease_id.clone(),

@@ -813,7 +813,9 @@ async fn lease_result(
         exit_code: req.exit_code,
         duration_secs: req.duration_secs,
         peak_rss_mib: req.peak_rss_mib,
-        oom_killed: req.oom_killed,
+        // A kill in the drone's container while the lease ran counts for
+        // the job as well: it was part of what the host had no memory for.
+        oom_killed: req.oom_killed || req.host_oom,
     };
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let finish = queen
@@ -826,7 +828,7 @@ async fn lease_result(
         if result.oom_killed && finish == Finish::Ended {
             // The job outgrew its memory limit and was killed alone: its own
             // outcome, recorded for the fleet, never a host failure.
-            let reason = format!("lease {id}: a job process was OOM-killed at its memory limit");
+            let reason = job_memory::kill_reason(&id, req.oom_killed);
             queen
                 .store()
                 .record_health_event(now, &drone, "oom_killed", &reason)
@@ -2449,6 +2451,13 @@ pub fn render_metrics(status: &Status) -> String {
                     f64::from(u32::try_from(g.state.members.len()).unwrap_or(0)),
                 )
             })
+            .collect(),
+    );
+    let gate = status.rollout.gate.iter();
+    gauge(
+        "borg_rollout_canary_replacements",
+        "Canaries the current rollout replaced, by reason (stuck: still holding work long after it was told the target).",
+        gate.flat_map(|g| g.state.canary_replacement_series())
             .collect(),
     );
     gauge(

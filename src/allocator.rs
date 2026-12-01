@@ -509,15 +509,18 @@ impl ActiveLease {
 }
 
 /// Memory a runner minted now for a class and scope reserves, MiB, when that
-/// is less than the class size: the most any queued job such a runner could
-/// take is known to need ([`crate::jobmem`]). A key missing here is minted at
+/// is not the class size: the most any queued job such a runner could take is
+/// known to need ([`crate::jobmem`]), which is less than the class for most
+/// jobs and more for the few that outgrow it. A key missing here is minted at
 /// its class size.
 pub type MintMem = BTreeMap<(Class, Scope), u64>;
 
 /// The spec a lease of `(class, scope)` granted now is sized by: its class's,
-/// with the memory in `mint` when that is smaller. Never larger than the
-/// class: which queued job a new runner takes is GitHub's choice, and a drone
-/// must fit the whole class to host it at all.
+/// with the memory in `mint` when it names one. Which queued job a new runner
+/// takes is GitHub's choice, so this is the most any of them needs: it can
+/// exceed the class size, and on a drone it is never more than the drone's
+/// whole budget ([`DroneState::sized`]). A drone must still fit the whole
+/// class to host it at all.
 pub(crate) fn mint_spec(
     classes: &Classes,
     mint: &MintMem,
@@ -526,7 +529,7 @@ pub(crate) fn mint_spec(
 ) -> ClassSpec {
     let mut spec = *classes.spec(class);
     if let Some(&mem) = mint.get(&(class, scope)) {
-        spec.mem_mib = mem.clamp(1, spec.mem_mib.max(1));
+        spec.mem_mib = mem.max(1);
     }
     spec
 }
@@ -541,7 +544,7 @@ pub(crate) fn class_mint_spec(classes: &Classes, mint: &MintMem, class: Class) -
         .filter_map(|scope| mint.get(&(class, scope)))
         .max();
     if let Some(&mem) = largest {
-        spec.mem_mib = mem.clamp(1, spec.mem_mib.max(1));
+        spec.mem_mib = mem.max(1);
     }
     spec
 }
@@ -620,8 +623,8 @@ pub struct AllocatorInput {
     pub pr_turn: PrTurn,
     /// Room kept for larger waiting work; see [`LargerHold`].
     pub larger_hold: LargerHold,
-    /// What a runner granted this pass reserves when that is less than its
-    /// class size; see [`MintMem`]. Empty sizes every grant by its class.
+    /// What a runner granted this pass reserves when that is not its class
+    /// size; see [`MintMem`]. Empty sizes every grant by its class.
     pub mint_mem_mib: MintMem,
 }
 
@@ -954,6 +957,16 @@ pub struct Room {
 }
 
 impl DroneState {
+    /// `spec` as a lease on this drone holds it: never more memory than the
+    /// drone's whole budget. A job known to need more than that takes the
+    /// drone alone, which is the most the drone can give it.
+    pub(crate) fn sized(&self, spec: &ClassSpec) -> ClassSpec {
+        ClassSpec {
+            mem_mib: spec.mem_mib.min(self.mem_mib).max(1),
+            ..*spec
+        }
+    }
+
     /// The most leases of `class` this drone runs at once, if capped.
     pub(crate) fn class_cap(&self, class: Class) -> Option<u32> {
         self.class_caps.get(&class).copied()
@@ -1060,6 +1073,7 @@ pub fn free_slots(drone: &DroneState, room: &Room, class: Class, spec: &ClassSpe
     if !drone.accepting || (spec.docker && !drone.docker) {
         return 0;
     }
+    let spec = &drone.sized(spec);
     let by_mem = room.mem_mib / spec.mem_mib.max(1);
     let by_cpu = u64::from(room.vcpu / spec.vcpu.max(1));
     let by_cap = room.leases_left.map_or(u64::MAX, u64::from);
@@ -1209,13 +1223,15 @@ impl Free<'_> {
             return false;
         }
         let reserved_key = reserved;
-        let reserved = input.mint_spec(reserved, reserved_scope);
-        let candidate = input.mint_spec(class, scope);
+        let reserved = self.drone.sized(&input.mint_spec(reserved, reserved_scope));
+        let candidate = self.drone.sized(&input.mint_spec(class, scope));
         let mut mem = u128::from(reserved.mem_mib) + u128::from(candidate.mem_mib);
         let mut cpu = u128::from(reserved.vcpu) + u128::from(candidate.vcpu);
         let mut leases = 2_u128;
         for (&(granted_class, granted_scope), &count) in &self.granted {
-            let spec = input.mint_spec(granted_class, granted_scope);
+            let spec = self
+                .drone
+                .sized(&input.mint_spec(granted_class, granted_scope));
             mem += u128::from(count) * u128::from(spec.mem_mib);
             cpu += u128::from(count) * u128::from(spec.vcpu);
             leases += u128::from(count);
@@ -1269,7 +1285,7 @@ impl Free<'_> {
     ) -> Candidate {
         // A lease granted now is sized by what the queued jobs of its class
         // need, but a drone hosts a class only if it fits the class size.
-        let spec = input.mint_spec(class, scope);
+        let spec = self.drone.sized(&input.mint_spec(class, scope));
         let class_mem_mib = input.classes.spec(class).mem_mib;
         let mut reasons = Vec::new();
         if !self.drone.accepting {
@@ -1366,6 +1382,7 @@ impl Free<'_> {
     }
 
     fn fits(&self, class: Class, spec: &ClassSpec) -> bool {
+        let spec = &self.drone.sized(spec);
         self.drone.accepting
             && self.admission != AdmissionState::Closed
             && (!spec.docker || self.drone.docker)
@@ -1377,6 +1394,7 @@ impl Free<'_> {
 
     /// Whole leases of `class` (sized `spec`) the remaining room holds.
     fn slots(&self, class: Class, spec: &ClassSpec) -> u32 {
+        let spec = &self.drone.sized(spec);
         let by_mem = self.mem_room() / spec.mem_mib.max(1);
         let by_cpu = u64::from(self.vcpu / spec.vcpu.max(1));
         let by_cap = self.leases_left.map_or(u64::MAX, u64::from);
@@ -1437,14 +1455,15 @@ impl Free<'_> {
             leases = leases.map(|l| l + u128::from(n));
         }
         for (&(class, scope), &n) in self.granted.iter().filter(|&(&(c, _), _)| c < larger) {
-            let spec = input.mint_spec(class, scope);
+            let spec = self.drone.sized(&input.mint_spec(class, scope));
             mem += u128::from(n) * u128::from(spec.mem_mib);
             cpu += u128::from(n) * u128::from(spec.vcpu);
             leases = leases.map(|l| l + u128::from(n));
         }
         // Smaller leases ending never lift the larger class's own cap.
         let capped = self.class_left(larger).map_or(u64::MAX, u64::from);
-        slots_in(mem, cpu, leases, &input.class_mint_spec(larger)).min(capped)
+        let larger_spec = self.drone.sized(&input.class_mint_spec(larger));
+        slots_in(mem, cpu, leases, &larger_spec).min(capped)
     }
 
     /// Whether a lease of `small` here leaves the drone's room holding every
@@ -1453,11 +1472,12 @@ impl Free<'_> {
     /// larger leases it runs). Anything else would refill room the drone is
     /// draining toward a larger slot, which is what starved heavy work.
     fn spares(&self, input: &AllocatorInput, larger: Class, small: &ClassSpec) -> bool {
+        let small = &self.drone.sized(small);
         let after = slots_in(
             u128::from(self.mem_room()).saturating_sub(u128::from(small.mem_mib)),
             u128::from(self.vcpu).saturating_sub(u128::from(small.vcpu)),
             self.leases_left.map(|l| u128::from(l).saturating_sub(1)),
-            &input.class_mint_spec(larger),
+            &self.drone.sized(&input.class_mint_spec(larger)),
         )
         .min(self.class_left(larger).map_or(u64::MAX, u64::from));
         after >= self.drained_slots(input, larger)
@@ -1606,8 +1626,9 @@ fn class_idle_by_drone<'a>(
             let mut slots = f.slots(class, spec).min(f.disk_slots(class));
             if let Some(p) = &f.pool {
                 let left = pools.entry(Rc::as_ptr(p)).or_insert_with(|| p.get());
-                slots = slots.min(u32::try_from(*left / spec.mem_mib.max(1)).unwrap_or(u32::MAX));
-                *left = left.saturating_sub(u64::from(slots) * spec.mem_mib);
+                let need = f.drone.sized(spec).mem_mib;
+                slots = slots.min(u32::try_from(*left / need).unwrap_or(u32::MAX));
+                *left = left.saturating_sub(u64::from(slots) * need);
             }
             (*id, slots)
         })
@@ -1864,7 +1885,7 @@ fn place(
                 let rank: Rank<'_> = (
                     candidate.larger_capable,
                     std::cmp::Reverse(score),
-                    f.mem_room() - spec.mem_mib,
+                    f.mem_room().saturating_sub(f.drone.sized(&spec).mem_mib),
                     *id,
                 );
                 if best.is_none_or(|b| rank < b) {
@@ -1914,6 +1935,8 @@ fn place(
         let Some(f) = winner.and_then(|id| free.get_mut(id)) else {
             break;
         };
+        // What the lease holds on this drone: see [`DroneState::sized`].
+        let spec = f.drone.sized(&spec);
         f.take(spec.mem_mib, spec.vcpu);
         f.charge_disk(class);
         *f.granted.entry((class, scope)).or_default() += 1;
@@ -2360,7 +2383,7 @@ fn allocate_inner(
                             u128::from(f.mem_room()),
                             u128::from(f.vcpu),
                             f.leases_left.map(u128::from),
-                            &input.class_mint_spec(light),
+                            &f.drone.sized(&input.class_mint_spec(light)),
                         )
                         .min(u64::from(f.class_left(light).unwrap_or(u32::MAX)))
                         .min(u64::from(f.disk_slots(light)))
