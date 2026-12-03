@@ -93,6 +93,9 @@ use crate::allocator::QueueAge;
 use crate::classes::Class;
 use crate::health::{Outcome, OutcomeKind};
 
+mod matched;
+use matched::{Matched, observe_matched};
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RolloutSettings {
@@ -662,7 +665,15 @@ fn observe<'a>(outcomes: &'a [Outcome], pick: impl Fn(&Outcome) -> bool + 'a) ->
     o
 }
 
-fn compare(s: &RolloutSettings, label: &str, new: &Observed, control: &Observed) -> Vec<Check> {
+/// Host failures are judged on every job; the success rate job for job
+/// ([`Matched`]).
+fn compare(
+    s: &RolloutSettings,
+    label: &str,
+    new: &Observed,
+    control: &Observed,
+    matched: &Matched,
+) -> Vec<Check> {
     let have_control = control.jobs >= s.min_baseline_jobs;
     let host_limit = if have_control {
         control.host_pm() + s.max_host_failure_increase_pm
@@ -687,15 +698,17 @@ fn compare(s: &RolloutSettings, label: &str, new: &Observed, control: &Observed)
     // One job's own test failure is not a success rate: the new version is
     // judged on as many jobs as the control needs. Host failures above still
     // count from the first job.
-    if have_control && new.jobs >= s.min_baseline_jobs {
-        let floor = control.success_pm().saturating_sub(s.max_success_drop_pm);
+    if matched.control_jobs >= s.min_baseline_jobs && matched.new.jobs >= s.min_baseline_jobs {
+        let floor = matched.expected_pm.saturating_sub(s.max_success_drop_pm);
         checks.push(Check {
             name: "success_rate",
-            ok: new.success_pm() >= floor,
+            ok: matched.new.success_pm() >= floor,
             detail: format!(
-                "{label}: success {} permille, floor {floor} (control {})",
-                new.success_pm(),
-                control.success_pm()
+                "{label}: success {} permille over {} jobs the control also ran, floor {floor} (control {} on the same jobs, {} control jobs)",
+                matched.new.success_pm(),
+                matched.new.jobs,
+                matched.expected_pm,
+                matched.control_jobs
             ),
         });
     }
@@ -1177,12 +1190,28 @@ pub fn advance(
         }),
     });
 
-    checks.extend(compare(s, "new version", &new_group, &control_group));
+    let new_pick =
+        |o: &Outcome| members.contains(o.drone.as_str()) && o.finished_at >= since_of(&o.drone);
+    let control_pick =
+        |o: &Outcome| !members.contains(o.drone.as_str()) && o.finished_at >= stage_start;
+    let matched = observe_matched(outcomes, new_pick, control_pick);
+    checks.extend(compare(
+        s,
+        "new version",
+        &new_group,
+        &control_group,
+        &matched,
+    ));
     if st.phase == Phase::Canary {
         // Independence: each canary host must pass on its own.
         for n in &st.canaries {
             let own = observe(outcomes, |o| o.drone == *n && o.finished_at >= since_of(n));
-            let own_checks = compare(s, n, &own, &control_group);
+            let own_matched = observe_matched(
+                outcomes,
+                |o| o.drone == *n && o.finished_at >= since_of(n),
+                control_pick,
+            );
+            let own_checks = compare(s, n, &own, &control_group, &own_matched);
             for c in own_checks {
                 if !c.ok && own.jobs >= 3 {
                     let others_ok = st.canaries.len() > 1;
@@ -1635,6 +1664,65 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("success_rate")
+        );
+    }
+
+    fn named(drone: &str, at: i64, name: &str, kind: OutcomeKind) -> Outcome {
+        Outcome {
+            job_name: name.into(),
+            ..job(drone, at, kind)
+        }
+    }
+
+    #[test]
+    fn a_canary_that_draws_red_main_jobs_is_judged_job_for_job() {
+        // 2026-12-03: the canary drew main's red UI shards (every lease exited
+        // 0) while the control ran mostly other, passing work. Raw rates put
+        // the canary at 400 permille against 946 and halted the rollout; job
+        // for job, the red shard fails on both and the canary is no worse.
+        let mut f = fleet();
+        let a = step(100, None, &f, &[]);
+        assert_eq!(a.state.canaries, ["l1", "m1"]);
+        set_version(&mut f, &["l1", "m1"], NEW, 105);
+        let mut jobs = Vec::new();
+        for (i, d) in ["l1", "m1"].into_iter().enumerate() {
+            let at = 110 + i64::try_from(i).unwrap() * 20;
+            jobs.extend((0..6).map(|k| named(d, at + k, "ui-e2e", OutcomeKind::Other)));
+            jobs.extend((0..4).map(|k| named(d, at + 10 + k, "lint", OutcomeKind::Ok)));
+        }
+        for d in ["l2", "l3", "m2"] {
+            jobs.extend((0..20).map(|k| named(d, 110 + k, "other", OutcomeKind::Ok)));
+            jobs.extend((0..2).map(|k| named(d, 140 + k, "ui-e2e", OutcomeKind::Other)));
+            jobs.extend((0..3).map(|k| named(d, 145 + k, "lint", OutcomeKind::Ok)));
+        }
+        let b = step(160, Some(a.state.clone()), &f, &jobs);
+        assert_ne!(b.state.phase, Phase::Halted, "{:?}", b.state.halted_reason);
+
+        // The same mix where the canaries also fail a job the control passes
+        // still halts: lint fails only on the new version.
+        let jobs: Vec<Outcome> = jobs
+            .into_iter()
+            .map(|o| {
+                if (o.drone == "l1" || o.drone == "m1") && o.job_name == "lint" {
+                    Outcome {
+                        kind: OutcomeKind::Other,
+                        ..o
+                    }
+                } else {
+                    o
+                }
+            })
+            .collect();
+        let c = step(160, Some(a.state), &f, &jobs);
+        assert_eq!(c.state.phase, Phase::Halted);
+        assert!(
+            c.state
+                .halted_reason
+                .as_deref()
+                .unwrap()
+                .contains("success_rate"),
+            "{:?}",
+            c.state.halted_reason
         );
     }
 
