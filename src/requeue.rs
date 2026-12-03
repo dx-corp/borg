@@ -9,6 +9,12 @@
 //! the janitor's `dry_run` and `max_cancels_per_pass` settings.
 //!
 //! * a run that is not `completed` is left for a later pass;
+//! * a push run the janitor's `superseded_push_branches` and
+//!   `superseded_push_workflows` cover is marked stale without a rerun once a
+//!   newer run of its workflow and branch, on another commit, exists: a rerun
+//!   reopens it and it would wait in the branch's concurrency group to test
+//!   an old commit (2026-12-03: a preempted job of a cancelled six-hour-old
+//!   main platform-ci run reopened it behind the newest main run);
 //! * a rerun answered a permission 403, 404 or 409 (job gone, retention expired, or already
 //!   re-run) is terminal: the row is marked and a warning is logged;
 //! * any other error is logged and retried on the next pass;
@@ -25,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::JanitorSettings;
 use crate::github::{GithubError, RateLimit, TokenSource};
-use crate::janitor::status_error;
+use crate::janitor::{self, status_error};
 use crate::secret::Secret;
 use crate::store::{Store, StoreError};
 
@@ -43,7 +49,8 @@ pub struct PassReport {
     pub rerun: u32,
     /// Rows whose run has not completed yet.
     pub waiting: u32,
-    /// Rows older than 24 hours, marked without a call.
+    /// Rows older than 24 hours, or of a superseded push run, marked
+    /// without a rerun.
     pub stale: u32,
     /// Rows whose rerun answered a permission 403, 404 or 409.
     pub terminal: u32,
@@ -69,11 +76,6 @@ pub struct RequeueView {
     pub last: PassReport,
     /// Sums over every pass since the queen started.
     pub total: PassReport,
-}
-
-#[derive(Debug, Deserialize)]
-struct Run {
-    status: String,
 }
 
 /// The Actions API calls every automatic rerun shares: preempted jobs here,
@@ -162,6 +164,8 @@ pub struct Requeuer {
     api: Actions,
     dry_run: bool,
     max_per_pass: u32,
+    superseded_push_branches: Vec<String>,
+    superseded_push_workflows: Vec<String>,
     view: Mutex<RequeueView>,
 }
 
@@ -189,6 +193,8 @@ impl Requeuer {
             api: Actions::new(api_base, token, "borg-queen-requeue")?,
             dry_run: settings.dry_run,
             max_per_pass: settings.max_cancels_per_pass,
+            superseded_push_branches: settings.superseded_push_branches.clone(),
+            superseded_push_workflows: settings.superseded_push_workflows.clone(),
             view: Mutex::default(),
         })
     }
@@ -197,11 +203,43 @@ impl Requeuer {
         self.view.lock().expect("requeue view lock").clone()
     }
 
-    async fn run_status(&self, repo: &str, run: u64) -> Result<String, GithubError> {
+    async fn run(&self, repo: &str, run: u64) -> Result<janitor::Run, GithubError> {
         self.api
-            .get::<Run>(&format!("/repos/{repo}/actions/runs/{run}"), &[])
+            .get(&format!("/repos/{repo}/actions/runs/{run}"), &[])
             .await
-            .map(|r| r.status)
+    }
+
+    /// The id of a newer run of `run`'s workflow and branch, on another
+    /// commit, when a janitor push rule covers `run`.
+    async fn superseded_by(
+        &self,
+        repo: &str,
+        run: &janitor::Run,
+    ) -> Result<Option<u64>, GithubError> {
+        #[derive(Deserialize)]
+        struct Runs {
+            workflow_runs: Vec<janitor::Run>,
+        }
+        let Some((path, branch)) = janitor::supersedable_push_listing(
+            repo,
+            run,
+            &self.superseded_push_branches,
+            &self.superseded_push_workflows,
+        ) else {
+            return Ok(None);
+        };
+        let listed: Runs = self
+            .api
+            .get(
+                &path,
+                &[
+                    ("branch", branch.as_str()),
+                    ("event", "push"),
+                    ("per_page", "10"),
+                ],
+            )
+            .await?;
+        Ok(janitor::superseding_run(run, &listed.workflow_runs))
     }
 
     /// One pass over the preemptions not yet re-run.
@@ -227,14 +265,30 @@ impl Requeuer {
                 budget -= 1;
                 continue;
             }
-            match self.run_status(repo, run).await {
-                Ok(status) if status == "completed" => {}
+            let found = match self.run(repo, run).await {
+                Ok(found) if found.status() == "completed" => found,
                 Ok(_) => {
                     report.waiting += 1;
                     continue;
                 }
                 Err(e) => {
                     tracing::warn!("requeue: {repo} run {run}: {e}");
+                    report.errors += 1;
+                    continue;
+                }
+            };
+            match self.superseded_by(repo, &found).await {
+                Ok(None) => {}
+                Ok(Some(newer)) => {
+                    tracing::info!(
+                        "requeue: {repo} job {job} (run {run}) is superseded by run {newer}, not re-running"
+                    );
+                    store.mark_requeued(&row.lease_id, now).await?;
+                    report.stale += 1;
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("requeue: {repo} run {run} newer runs: {e}");
                     report.errors += 1;
                     continue;
                 }

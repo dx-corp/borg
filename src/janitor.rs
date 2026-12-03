@@ -60,7 +60,8 @@
 //!   `contents: read` and `pull_requests: read`), else with the janitor's own
 //!   token; a refused read is counted once per pass and keeps every run;
 //! * at most `max_cancels_per_pass` cancellations per pass, one pass per
-//!   `interval_secs`;
+//!   `interval_secs`; superseded push runs take the cap before any
+//!   pull-request, merge-queue or duplicate run, in every repository;
 //! * a cancel that GitHub refuses with 409 is a no-op, counted as
 //!   `uncancellable`;
 //! * every cancellation (or, in dry-run, every would-be cancellation) is logged.
@@ -121,6 +122,10 @@ pub struct PassReport {
     pub would_cancel: u32,
     /// Runs left for a later pass by the per-pass cap.
     pub deferred: u32,
+    /// Of `deferred`, superseded push runs (a holder on a listed branch).
+    /// Push runs take the cap before any pull-request run, so this is
+    /// nonzero only when the cap is smaller than the superseded pushes.
+    pub deferred_push: u32,
     /// Superseded push runs left alone because one of their jobs started
     /// (running or concluded) and no job is known unable to pass. GitHub shows a run as
     /// `queued` while any job waits for a runner.
@@ -166,6 +171,7 @@ impl PassReport {
         self.dead_merge_group += o.dead_merge_group;
         self.would_cancel += o.would_cancel;
         self.deferred += o.deferred;
+        self.deferred_push += o.deferred_push;
         self.started_push += o.started_push;
         self.awaiting_verdicts += o.awaiting_verdicts;
         self.raced += o.raced;
@@ -198,7 +204,7 @@ pub struct JanitorView {
 }
 
 #[derive(Debug, Deserialize)]
-struct Run {
+pub(crate) struct Run {
     id: u64,
     #[serde(default)]
     workflow_id: u64,
@@ -500,15 +506,30 @@ impl Janitor {
     pub async fn pass(&self, repos: &[String]) -> PassReport {
         let mut report = PassReport::default();
         let mut budget = self.settings.max_cancels_per_pass;
+        // A failure to list a repository's runs skips that repository only.
+        let mut listed = Vec::with_capacity(repos.len());
         for repo in repos {
-            if let Err(e) = self.pass_repo(repo, &mut budget, &mut report).await {
-                tracing::warn!("janitor: {repo}: {e}");
-                report.errors += 1;
+            match self.pass_runs(repo).await {
+                Ok(runs) => listed.push((repo, runs, BTreeSet::new())),
+                Err(e) => {
+                    tracing::warn!("janitor: {repo}: {e}");
+                    report.errors += 1;
+                }
             }
+        }
+        // Superseded push runs take the cap first: a red holder on main
+        // blocks every newer main run, closed pull requests block nothing.
+        for (repo, runs, stale) in &mut listed {
+            self.push_pass(repo, runs, &mut budget, &mut report, stale)
+                .await;
+        }
+        for (repo, runs, stale) in &mut listed {
+            self.pull_request_pass(repo, runs, &mut budget, &mut report, stale)
+                .await;
         }
         self.promotion_passes(&mut budget, &mut report).await;
         tracing::debug!(
-            "janitor pass: considered {} superseded {} closed_pr {} superseded_push {} cancelled {} cancelled_running {} duplicates {} dedup_cancelled {} would_cancel {} deferred {} started_push {} awaiting_verdicts {} raced {} uncancellable {} errors {}",
+            "janitor pass: considered {} superseded {} closed_pr {} superseded_push {} cancelled {} cancelled_running {} duplicates {} dedup_cancelled {} would_cancel {} deferred {} deferred_push {} started_push {} awaiting_verdicts {} raced {} uncancellable {} errors {}",
             report.considered,
             report.superseded,
             report.closed_pr,
@@ -519,6 +540,7 @@ impl Janitor {
             report.dedup_cancelled,
             report.would_cancel,
             report.deferred,
+            report.deferred_push,
             report.started_push,
             report.awaiting_verdicts,
             report.raced,
@@ -534,12 +556,9 @@ impl Janitor {
         report
     }
 
-    async fn pass_repo(
-        &self,
-        repo: &str,
-        budget: &mut u32,
-        report: &mut PassReport,
-    ) -> Result<(), GithubError> {
+    /// The runs one pass examines in `repo`: queued, plus running and
+    /// pending ones where a rule needs them, each once.
+    async fn pass_runs(&self, repo: &str) -> Result<Vec<Run>, GithubError> {
         let st = &self.settings;
         let all_events = st.dedupe_same_sha
             || st.dead_merge_queue_runs
@@ -580,10 +599,104 @@ impl Janitor {
         // A run that changed state between the listings appears in several.
         runs.sort_by_key(|r| r.id);
         runs.dedup_by_key(|r| r.id);
-        let mut stale = BTreeSet::new();
+        Ok(runs)
+    }
+
+    /// Superseded push runs on `superseded_push_branches`. `pass` runs this
+    /// for every repository before any pull-request cleanup, so a red main
+    /// holder is never deferred behind the per-pass cap (2026-12-03: 50
+    /// closed-PR cancels a pass deferred a red main run for six hours while
+    /// every newer main push was replaced unstarted).
+    async fn push_pass(
+        &self,
+        repo: &str,
+        runs: &[Run],
+        budget: &mut u32,
+        report: &mut PassReport,
+        stale: &mut BTreeSet<u64>,
+    ) {
+        let st = &self.settings;
+        let mut push_workflows = st.superseded_push_workflows.clone();
+        if !push_workflows.is_empty() {
+            push_workflows.extend(st.superseded_unstarted_workflows.iter().cloned());
+        }
+        let awaiting_cancel = self.force_stuck_delivery_cancels(repo, runs, report).await;
+        for (run, newer) in superseded_pushes(runs, &st.superseded_push_branches, &push_workflows) {
+            // Cancelled in an earlier pass and not finished yet: the cancel
+            // is not sent again.
+            if awaiting_cancel.contains(&run.id) {
+                continue;
+            }
+            let unstarted_only = listed(&st.superseded_unstarted_workflows, run);
+            let light = if unstarted_only {
+                self.light_jobs(run)
+            } else {
+                &[]
+            };
+            report.superseded_push += 1;
+            stale.insert(run.id);
+            if *budget == 0 {
+                report.deferred += 1;
+                report.deferred_push += 1;
+                continue;
+            }
+            let jobs = match self.job_states(repo, run.id, &st.verdict_jobs, light).await {
+                Ok(j) => j,
+                Err(e) => {
+                    tracing::warn!("janitor: {repo} run {}: {e}", run.id);
+                    report.errors += 1;
+                    continue;
+                }
+            };
+            let Some((mut why, kind)) =
+                push_action(run, newer, jobs, st.cancel_running, unstarted_only)
+            else {
+                report.started_push += 1;
+                continue;
+            };
+            if kind == Kind::Running {
+                match verdict_hold(jobs, st.verdict_wait_secs, now()) {
+                    VerdictHold::Wait => {
+                        report.awaiting_verdicts += 1;
+                        continue;
+                    }
+                    VerdictHold::Expired => {
+                        why.push_str(&format!(
+                            " (verdict jobs unfinished {}s after the first failure)",
+                            st.verdict_wait_secs
+                        ));
+                    }
+                    VerdictHold::Done => {}
+                }
+            }
+            let outcome = self
+                .cancel_checked(repo, run, &why, self.settings.dry_run, unstarted_only)
+                .await;
+            if unstarted_only && matches!(outcome, Ok(Outcome::Cancelled)) {
+                self.delivery_cancels
+                    .lock()
+                    .expect("delivery cancels lock")
+                    .insert((repo.to_owned(), run.id), now());
+            }
+            tally(report, budget, repo, run.id, kind, outcome);
+        }
+    }
+
+    /// Pull-request, merge-queue and duplicate runs in `repo`, with what is
+    /// left of the per-pass cap. `stale` holds the runs `push_pass` already
+    /// selected, so a duplicate rule never picks one of them.
+    async fn pull_request_pass(
+        &self,
+        repo: &str,
+        runs: &[Run],
+        budget: &mut u32,
+        report: &mut PassReport,
+        stale: &mut BTreeSet<u64>,
+    ) {
+        let st = &self.settings;
         let mut heads: BTreeMap<u64, Option<String>> = BTreeMap::new();
         let mut branches = BranchPulls::default();
-        for run in &runs {
+        for run in runs {
             let running = run.status == "in_progress";
             if run.event != "pull_request"
                 || !(run.status == "queued" || running && st.cancel_running)
@@ -668,72 +781,8 @@ impl Janitor {
                 .await;
             tally(report, budget, repo, run.id, kind, outcome);
         }
-        let mut push_workflows = st.superseded_push_workflows.clone();
-        if !push_workflows.is_empty() {
-            push_workflows.extend(st.superseded_unstarted_workflows.iter().cloned());
-        }
-        let awaiting_cancel = self.force_stuck_delivery_cancels(repo, &runs, report).await;
-        for (run, newer) in superseded_pushes(&runs, &st.superseded_push_branches, &push_workflows)
-        {
-            // Cancelled in an earlier pass and not finished yet: the cancel
-            // is not sent again.
-            if awaiting_cancel.contains(&run.id) {
-                continue;
-            }
-            let unstarted_only = listed(&st.superseded_unstarted_workflows, run);
-            let light = if unstarted_only {
-                self.light_jobs(run)
-            } else {
-                &[]
-            };
-            report.superseded_push += 1;
-            stale.insert(run.id);
-            if *budget == 0 {
-                report.deferred += 1;
-                continue;
-            }
-            let jobs = match self.job_states(repo, run.id, &st.verdict_jobs, light).await {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::warn!("janitor: {repo} run {}: {e}", run.id);
-                    report.errors += 1;
-                    continue;
-                }
-            };
-            let Some((mut why, kind)) =
-                push_action(run, newer, jobs, st.cancel_running, unstarted_only)
-            else {
-                report.started_push += 1;
-                continue;
-            };
-            if kind == Kind::Running {
-                match verdict_hold(jobs, st.verdict_wait_secs, now()) {
-                    VerdictHold::Wait => {
-                        report.awaiting_verdicts += 1;
-                        continue;
-                    }
-                    VerdictHold::Expired => {
-                        why.push_str(&format!(
-                            " (verdict jobs unfinished {}s after the first failure)",
-                            st.verdict_wait_secs
-                        ));
-                    }
-                    VerdictHold::Done => {}
-                }
-            }
-            let outcome = self
-                .cancel_checked(repo, run, &why, self.settings.dry_run, unstarted_only)
-                .await;
-            if unstarted_only && matches!(outcome, Ok(Outcome::Cancelled)) {
-                self.delivery_cancels
-                    .lock()
-                    .expect("delivery cancels lock")
-                    .insert((repo.to_owned(), run.id), now());
-            }
-            tally(report, budget, repo, run.id, kind, outcome);
-        }
         if st.dead_merge_queue_runs {
-            for (run, branch) in merge_queue_runs(&runs, st.cancel_running) {
+            for (run, branch) in merge_queue_runs(runs, st.cancel_running) {
                 if !self.same_repository(repo, run) {
                     continue;
                 }
@@ -765,7 +814,7 @@ impl Janitor {
             }
         }
         if st.dedupe_same_sha {
-            for (run, kept) in surplus(&runs, &stale) {
+            for (run, kept) in surplus(runs, stale) {
                 report.duplicates += 1;
                 if run.status != "queued" {
                     continue;
@@ -797,7 +846,6 @@ impl Janitor {
                 tally(report, budget, repo, run.id, Kind::Duplicate, outcome);
             }
         }
-        Ok(())
     }
 
     /// Whether `branch` exists in `repo`: `Ok(false)` only on a 404, so an
@@ -1372,10 +1420,8 @@ fn superseded_pushes<'a>(
 ) -> Vec<(&'a Run, u64)> {
     let mut newest: BTreeMap<(u64, &str), &Run> = BTreeMap::new();
     let on_branch = |r: &&'a Run| {
-        r.event == "push"
-            && matches!(r.status.as_str(), "queued" | "in_progress" | "pending")
-            && r.head_branch.as_ref().is_some_and(|b| branches.contains(b))
-            && (workflows.is_empty() || workflows.iter().any(|w| *w == r.path || *w == r.name))
+        matches!(r.status.as_str(), "queued" | "in_progress" | "pending")
+            && supersedable_push(r, branches, workflows)
     };
     for run in runs.iter().filter(on_branch) {
         let key = (
@@ -1391,9 +1437,62 @@ fn superseded_pushes<'a>(
         .filter(on_branch)
         .filter_map(|r| {
             let n = newest[&(r.workflow_id, r.head_branch.as_deref().unwrap_or_default())];
-            (n.id > r.id && n.head_sha != r.head_sha).then_some((r, n.id))
+            supersedes(n, r).then_some((r, n.id))
         })
         .collect()
+}
+
+/// A `push` run on `branches` (of `workflows`, by path or name, when that
+/// list is not empty), whatever its status: the runs a newer run of the
+/// same workflow and branch makes pointless.
+fn supersedable_push(run: &Run, branches: &[String], workflows: &[String]) -> bool {
+    run.event == "push"
+        && run
+            .head_branch
+            .as_ref()
+            .is_some_and(|b| branches.contains(b))
+        && (workflows.is_empty() || workflows.iter().any(|w| *w == run.path || *w == run.name))
+}
+
+/// `newer` is a later run of `run`'s workflow and branch on another commit.
+fn supersedes(newer: &Run, run: &Run) -> bool {
+    newer.workflow_id == run.workflow_id
+        && newer.head_branch == run.head_branch
+        && newer.id > run.id
+        && newer.head_sha != run.head_sha
+}
+
+/// For the requeuer: when `run` (any status) is a push run that
+/// `superseded_push_branches` and `superseded_push_workflows` cover, the
+/// path listing its workflow's runs and the branch to list them for; `None`
+/// when no rule covers it.
+pub(crate) fn supersedable_push_listing(
+    repo: &str,
+    run: &Run,
+    branches: &[String],
+    workflows: &[String],
+) -> Option<(String, String)> {
+    supersedable_push(run, branches, workflows).then(|| {
+        (
+            format!("/repos/{repo}/actions/workflows/{}/runs", run.workflow_id),
+            run.head_branch.clone().unwrap_or_default(),
+        )
+    })
+}
+
+/// For the requeuer: the id of a run in `listed` that supersedes `run`.
+pub(crate) fn superseding_run(run: &Run, listed: &[Run]) -> Option<u64> {
+    listed
+        .iter()
+        .filter(|n| supersedes(n, run))
+        .map(|n| n.id)
+        .max()
+}
+
+impl Run {
+    pub(crate) fn status(&self) -> &str {
+        &self.status
+    }
 }
 
 pub(crate) async fn status_error(

@@ -580,6 +580,82 @@ async fn the_per_pass_cap_defers_the_rest_to_later_passes() {
 }
 
 #[tokio::test]
+async fn a_red_main_holder_takes_the_cap_before_closed_pull_request_runs() {
+    // 2026-12-03: a red main platform-ci run held the main concurrency group
+    // for six hours because every pass spent its 50 cancels on closed pull
+    // requests first and deferred the holder.
+    let rule = |max: u32| {
+        with(json!({
+            "cancel_running": true,
+            "max_cancels_per_pass": max,
+            "closed_pr_workflows": [".github/workflows/pr-gates.yml"],
+            "superseded_push_branches": ["main"]
+        }))
+    };
+    let closed = |id: u64| {
+        json!({"id": id, "status": "queued", "event": "pull_request", "head_sha": "a",
+            "head_branch": format!("feat/{id}"), "path": ".github/workflows/pr-gates.yml",
+            "name": "pr-gates", "head_repository": {"full_name": "example-org/app"},
+            "pull_requests": []})
+    };
+    let push = |id: u64, status: &str, sha: &str| {
+        json!({"id": id, "workflow_id": 1, "status": status, "event": "push",
+            "head_sha": sha, "head_branch": "main", "pull_requests": []})
+    };
+
+    // Three closed-PR runs, a cap of two, and a red main holder listed after
+    // them: the holder is cancelled in this pass, the PR runs take the rest.
+    let h = Harness::start(rule(2)).await;
+    {
+        let mut st = h.state();
+        for id in 1..=3 {
+            st.pr_runs.push(closed(id));
+        }
+        st.pr_runs.push(push(10, "in_progress", "a"));
+        st.pr_runs.push(push(11, "pending", "b"));
+        st.jobs.push(json!({"id": 100, "run_id": 10, "name": "lint",
+            "status": "completed", "conclusion": "failure"}));
+        st.jobs.push(
+            json!({"id": 101, "run_id": 10, "name": "platform-ui-e2e (1/6)",
+            "status": "queued"}),
+        );
+    }
+    let r = h.janitor_pass().await;
+    assert_eq!(
+        (
+            r.superseded_push,
+            r.cancelled_running,
+            r.closed_pr,
+            r.cancelled,
+            r.deferred,
+            r.deferred_push
+        ),
+        (1, 1, 3, 1, 2, 0),
+        "{r:?}"
+    );
+    let cancelled = h.state().cancelled.clone();
+    assert_eq!(cancelled, [10, 1], "the holder goes first");
+
+    // More superseded pushes than the cap: the leftover is reported as a
+    // deferred push in /status.
+    let h = Harness::start(rule(1)).await;
+    {
+        let mut st = h.state();
+        st.pr_runs.push(push(10, "queued", "a"));
+        st.pr_runs.push(push(11, "queued", "b"));
+        st.pr_runs.push(push(12, "pending", "c"));
+    }
+    let r = h.janitor_pass().await;
+    assert_eq!(
+        (r.superseded_push, r.cancelled, r.deferred, r.deferred_push),
+        (2, 1, 1, 1),
+        "{r:?}"
+    );
+    let status = h.status().await;
+    assert_eq!(status["janitor"]["last"]["deferred_push"], 1);
+}
+
+#[tokio::test]
 async fn runs_without_exactly_one_pull_request_are_never_touched() {
     let h = Harness::start(enabled(false, 20)).await;
     {

@@ -182,6 +182,61 @@ async fn a_row_older_than_24_hours_is_marked_stale_without_a_call() {
 }
 
 #[tokio::test]
+async fn a_preempted_job_of_a_superseded_main_push_run_is_not_rerun() {
+    // 2026-12-03: a preempted job of a main platform-ci run cancelled as
+    // superseded and red was re-run, which reopened the six-hour-old run as
+    // attempt 2, pending in the main concurrency group behind the newest run.
+    let h = Harness::start(json!({
+        "preemption": {"after_secs": 600, "max_per_pass": 1, "min_victim_age_secs": 60},
+        "supersede_janitor": {"dry_run": false, "max_cancels_per_pass": 20,
+            "superseded_push_branches": ["main"],
+            "superseded_push_workflows": [".github/workflows/platform-ci.yml"]}
+    }))
+    .await;
+    h.enroll("d1").await;
+    let push = |id: u64, status: &str, sha: &str, branch: &str, path: &str| {
+        json!({"id": id, "workflow_id": 1, "status": status, "event": "push",
+            "head_sha": sha, "head_branch": branch, "path": path, "pull_requests": []})
+    };
+    const CI: &str = ".github/workflows/platform-ci.yml";
+    {
+        let mut st = h.state();
+        // The cancelled holder and the newest main run that replaced it.
+        st.pr_runs.push(push(7, "completed", "a", "main", CI));
+        st.pr_runs.push(push(8, "in_progress", "b", "main", CI));
+        // The newest main run of its workflow: nothing supersedes it.
+        st.pr_runs.push(push(
+            9,
+            "completed",
+            "c",
+            "main",
+            ".github/workflows/other.yml",
+        ));
+        // A branch the rule does not list.
+        st.pr_runs.push(push(10, "completed", "d", "release", CI));
+        st.pr_runs.push(push(11, "in_progress", "e", "release", CI));
+    }
+    h.preempted("l7", 7, 70, now()).await;
+    h.preempted("l9", 9, 90, now()).await;
+    h.preempted("l10", 10, 100, now()).await;
+
+    let r = h.requeue_pass().await;
+    assert_eq!(
+        (r.checked, r.stale, r.rerun, r.errors),
+        (3, 1, 2, 0),
+        "{r:?}"
+    );
+    let mut reruns = h.state().reruns.clone();
+    reruns.sort_unstable();
+    assert_eq!(
+        reruns,
+        [90, 100],
+        "the superseded main run's job stays down"
+    );
+    assert!(requeued_at(&h, "l7").await.is_some());
+}
+
+#[tokio::test]
 async fn the_requeuer_needs_both_preemption_and_the_janitor() {
     let h = Harness::start(json!({"supersede_janitor": {}})).await;
     assert!(h.queen.requeuer().is_none());
