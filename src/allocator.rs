@@ -661,7 +661,10 @@ pub const LARGER_HOLD_SECS: u64 = 600;
 ///
 /// Smaller work whose oldest job has waited `after_secs` is no longer held
 /// off (the preference stays), so a small queue waits at most that long
-/// behind larger work. Only the drones that cover the waiting count are held.
+/// behind larger work, except on a drone whose whole budget holds a single
+/// larger lease: that drone frees its slot only by emptying, so it stays
+/// held and the aged small work goes to every other drone. Only the drones
+/// that cover the waiting count are held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LargerHold {
     /// Smaller work that has waited this long may use held room; `None` turns
@@ -1483,6 +1486,16 @@ impl Free<'_> {
         after >= self.drained_slots(input, larger)
     }
 
+    /// Whether the drone's whole budget, empty, holds at most one lease of
+    /// `larger`: such a drone only frees that slot by emptying.
+    fn single_slot(&self, input: &AllocatorInput, larger: Class) -> bool {
+        max_slots(
+            self.drone,
+            larger,
+            &self.drone.sized(&input.class_mint_spec(larger)),
+        ) <= 1
+    }
+
     /// Whole leases of `class` the work filesystem's unpromised space holds.
     fn disk_slots(&self, class: Class) -> u32 {
         self.disk.slots(self.drone.disk_need(class))
@@ -1775,6 +1788,7 @@ fn larger_holds<'a>(
     pressure: &BTreeMap<Class, u16>,
     reserved: &BTreeMap<String, (Class, Scope)>,
     larger: &[(Class, Scope, u32)],
+    single_slot_only: bool,
 ) -> BTreeMap<&'a str, Class> {
     let mut held: BTreeMap<&str, Class> = BTreeMap::new();
     // Slots of each held drone not yet counted for a waiting key.
@@ -1801,6 +1815,7 @@ fn larger_holds<'a>(
                 !held.contains_key(**id)
                     && reserved.get(**id).is_none_or(|r| r.0 >= class)
                     && f.could_host(class, scope, input, pressure)
+                    && (!single_slot_only || f.single_slot(input, class))
             })
             .map(|(id, f)| (*id, f.in_flight, f.drained_slots(input, class)))
             .filter(|&(_, _, slots)| slots > 0)
@@ -1851,10 +1866,15 @@ fn place(
     });
     let mut placed = 0;
     for _ in 0..wanted {
-        let held = if outwaited || larger.is_empty() {
+        // Work past the hold is still kept off a drone whose whole budget
+        // holds one larger lease: it frees that slot only when it empties,
+        // and a stream of small leases never lets it (2026-12-02:
+        // build-heavy-1, 20975 MiB, ran 44 light and medium leases and no
+        // heavy one in two hours while heavy work queued).
+        let held = if larger.is_empty() {
             BTreeMap::new()
         } else {
-            larger_holds(input, free, pressure, reserved, &larger)
+            larger_holds(input, free, pressure, reserved, &larger, outwaited)
         };
         let mut candidates = Vec::new();
         let mut winning_candidate = None;

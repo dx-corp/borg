@@ -2003,6 +2003,13 @@ Smaller work whose oldest job has waited 600 seconds is no longer refused
 (it still prefers the drones larger work cannot use), so a small queue waits
 at most that long. Trust rules are unchanged.
 
+The exception is a drone whose whole budget holds only one lease of the larger
+class (for example a 23 GiB VM and a 20 GiB heavy class). It gets that slot back
+only by emptying, and a steady stream of small leases never lets it empty. Such
+a drone stays held for waiting larger work however long the small work has
+waited, and the aged small work goes to every other drone. Small work that fits
+beside a running larger lease still runs there.
+
 ### Pull-request turns
 
 Main demand is placed before pull-request demand, and the starvation guard
