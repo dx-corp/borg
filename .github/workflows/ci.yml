@@ -24,7 +24,11 @@ jobs:
           rustup default 1.95.0
       - name: Build
         run: cargo build --locked
+      # janitor::the_deployed_queen_config_supersedes_unstarted_publish_runs
+      # reads config/borg/queen.json and .github/workflows/publish.yml from
+      # the Mono tree (CARGO_MANIFEST_DIR/../../..). Neither file is projected
+      # here, so the assertion only means something in Mono, whose CI runs it.
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked -- --skip janitor::the_deployed_queen_config_supersedes_unstarted_publish_runs
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
