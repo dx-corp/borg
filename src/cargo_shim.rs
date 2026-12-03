@@ -795,12 +795,12 @@ async fn run_local(build: LocalBuild<'_>) -> i32 {
     let socket = admission::default_socket();
     let label = format!("cargo {}", build.args.join(" "));
     let wait = Duration::from_secs(seconds("BORG_CARGO_WAIT_SECS", 3 * 3600));
-    let token = admission::acquire(&socket, build.class, build.scope, &label, wait, |why| {
+    let grant = admission::acquire(&socket, build.class, build.scope, &label, wait, |why| {
         eprintln!("borg cargo: waiting for a local build token: {why}");
     })
     .await;
-    let token = match token {
-        Ok(token) => token,
+    let grant = match grant {
+        Ok(grant) => grant,
         Err(error @ AcquireError::Unavailable { .. }) => {
             eprintln!(
                 "borg cargo: not building: {error}. Builds on this host are admitted by its borg drone; start it (macOS: sudo launchctl kickstart -k system/org.borg.drone) and run this again. BORG_CARGO_BYPASS=1 builds without admission, for repairing the drone only."
@@ -812,12 +812,12 @@ async fn run_local(build: LocalBuild<'_>) -> i32 {
             return INFRASTRUCTURE_EXIT;
         }
     };
-    if token.waited >= Duration::from_secs(2) {
+    if grant.waited >= Duration::from_secs(2) {
         eprintln!(
             "borg cargo: local token {} after {}s; {} compiler jobs",
-            token.id,
-            token.waited.as_secs(),
-            token.jobs
+            grant.id,
+            grant.waited.as_secs(),
+            grant.jobs
         );
     }
     #[allow(
@@ -834,7 +834,7 @@ async fn run_local(build: LocalBuild<'_>) -> i32 {
     if !build.jobs_flag {
         // The caller's own lower limit is kept; a higher one is not.
         let own = env_var("CARGO_BUILD_JOBS").and_then(|v| v.trim().parse::<u32>().ok());
-        let jobs = own.map_or(token.jobs, |own| own.clamp(1, token.jobs));
+        let jobs = own.map_or(grant.jobs, |own| own.clamp(1, grant.jobs));
         command.env("CARGO_BUILD_JOBS", jobs.to_string());
     }
     let mut child = match command.spawn() {
@@ -875,7 +875,7 @@ async fn run_local(build: LocalBuild<'_>) -> i32 {
             }
         }
     };
-    drop(token);
+    drop(grant);
     code
 }
 
