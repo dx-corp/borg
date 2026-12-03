@@ -175,7 +175,7 @@ async fn report(client: &QueenClient, id: &str, result: &UnitResult) {
 }
 
 /// Resolves once `rx` reads true; never if its sender is gone.
-async fn raised(mut rx: watch::Receiver<bool>) {
+pub(super) async fn raised(mut rx: watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {
             return;
@@ -192,6 +192,20 @@ async fn run(ctx: &LeaseContext, grant: &UnitGrant, output: &Arc<Mutex<Output>>)
         why,
         duration_secs: started.elapsed().as_secs(),
     };
+    // Held until this function returns, so the memory is free before the
+    // slot cleanup and the result report that follow it.
+    let reservation = match super::reserve_memory(ctx, &grant.unit_id, "work unit", None, |why| {
+        output_note(
+            output,
+            &format!("[borg] waiting for memory on this host: {why}"),
+        );
+    })
+    .await
+    {
+        super::Memory::Held(reservation) => reservation,
+        super::Memory::Aborted => return Ended::Abandoned,
+        super::Memory::Cancelled => return failed("cancelled".to_owned()),
+    };
     let slot_dir = slot_dir(&ctx.cfg.work_root, ctx.slot.index());
     // Getting the tree can take minutes (a first mirror clone). Shutdown and
     // cancel are honoured meanwhile; `materialize` only awaits blocking git
@@ -206,7 +220,10 @@ async fn run(ctx: &LeaseContext, grant: &UnitGrant, output: &Arc<Mutex<Output>>)
         () = raised(ctx.preempt.clone()) => return failed("cancelled".to_owned()),
     };
 
-    let env = unit_env(ctx, grant, &slot_dir).await;
+    let jobs = reservation
+        .as_ref()
+        .map(crate::drone::admission::Reservation::jobs);
+    let env = unit_env(ctx, grant, &slot_dir, jobs).await;
     let cargo_home = crate::drone::caches::kinds::Kind::Cargo.dir(&ctx.cfg.cache_root);
     // A registry fault is the drone's, not the command's: repair it and run
     // again, at most twice (evict the entries, then a private CARGO_HOME).
@@ -404,7 +421,12 @@ fn command_line(ctx: &LeaseContext, argv: &[String]) -> Option<(String, Vec<Stri
 }
 
 /// The environment a unit runs with; see the module docs.
-async fn unit_env(ctx: &LeaseContext, grant: &UnitGrant, slot_dir: &Path) -> Vec<(String, String)> {
+async fn unit_env(
+    ctx: &LeaseContext,
+    grant: &UnitGrant,
+    slot_dir: &Path,
+    jobs: Option<u32>,
+) -> Vec<(String, String)> {
     let path = |p: &Path| p.to_string_lossy().into_owned();
     let mut env: Vec<(String, String)> = ctx
         .cfg
@@ -446,6 +468,13 @@ async fn unit_env(ctx: &LeaseContext, grant: &UnitGrant, slot_dir: &Path) -> Vec
     {
         env.push(("CARGO_TARGET_DIR".to_owned(), path(&target)));
     }
+    // This unit's share of the host's compiler jobs (see
+    // `crate::drone::admission`). An operator's `runner_env` value wins.
+    if let Some(jobs) = jobs
+        && !env.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS")
+    {
+        env.push(("CARGO_BUILD_JOBS".to_owned(), jobs.to_string()));
+    }
     env
 }
 
@@ -469,7 +498,31 @@ async fn retained_target(ctx: &LeaseContext, grant: &UnitGrant) -> Option<PathBu
         .join("cargo-target")
         .join(format!("{year}-W{week:02}"));
     let (fs_ops, made) = (Arc::clone(&ctx.fs_ops), dir.clone());
-    match tokio::task::spawn_blocking(move || fs_ops.mkdir_p(&made)).await {
+    // Build-box reclaim evicts retained targets on Linux. Where it is not
+    // supported (macOS), nothing else removes a slot's earlier weeks, so this
+    // unit, which holds the slot, drops them before it builds. A host that
+    // turned reclaim off or to dry-run keeps them, as on Linux.
+    let prune = !cfg!(target_os = "linux") && ctx.cfg.reclaim.enabled && !ctx.cfg.reclaim.dry_run;
+    let unit_id = grant.unit_id.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        fs_ops.mkdir_p(&made)?;
+        if prune {
+            for stale in stale_week_targets(&made) {
+                match fs_ops.remove_all(&stale) {
+                    Ok(()) => tracing::info!(
+                        "unit {unit_id}: removed last week's retained target {}",
+                        stale.display()
+                    ),
+                    Err(e) => {
+                        tracing::warn!("unit {unit_id}: could not remove {}: {e}", stale.display())
+                    }
+                }
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    match prepared {
         Ok(Ok(())) => Some(dir),
         Ok(Err(e)) => {
             tracing::warn!("unit {}: retained cargo target: {e}", grant.unit_id);
@@ -480,6 +533,34 @@ async fn retained_target(ctx: &LeaseContext, grant: &UnitGrant) -> Option<PathBu
             None
         }
     }
+}
+
+/// Whether `name` is an ISO week directory as [`retained_target`] names them
+/// (`2026-W48`).
+fn is_week_dir(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 8
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && &b[4..6] == b"-W"
+        && b[6..].iter().all(u8::is_ascii_digit)
+}
+
+/// The other weeks' targets beside `current` (`.../cargo-target/<ISO week>`).
+/// Only real directories named like a week: anything else there is not ours.
+fn stale_week_targets(current: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(keep)) = (current.parent(), current.file_name()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name() != keep)
+        .filter(|e| e.file_name().to_str().is_some_and(is_week_dir))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
 }
 
 fn valid_object_id(sha: &str) -> bool {
@@ -850,6 +931,23 @@ fn spawn_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_other_weeks_of_the_same_slot_target_are_stale() {
+        let root = tempfile::tempdir().unwrap();
+        let targets = root.path().join("cargo-target");
+        for dir in ["2026-W47", "2026-W48", "2026-W49", "debug", "2026-W4x"] {
+            std::fs::create_dir_all(targets.join(dir)).unwrap();
+        }
+        // A file named like a week is not a target directory.
+        std::fs::write(targets.join("2026-W01"), "").unwrap();
+        let mut stale = stale_week_targets(&targets.join("2026-W48"));
+        stale.sort();
+        assert_eq!(stale, [targets.join("2026-W47"), targets.join("2026-W49")]);
+        // Nothing to list is nothing to remove.
+        assert!(stale_week_targets(&root.path().join("absent/2026-W48")).is_empty());
+        assert!(stale_week_targets(Path::new("/")).is_empty());
+    }
 
     #[test]
     fn output_keeps_order_and_truncates_once_with_a_note() {

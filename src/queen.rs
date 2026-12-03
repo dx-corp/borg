@@ -34,7 +34,7 @@ use crate::burst::{
     Action as BurstAction, BurstSettings, BurstState, BurstView, BurstVm,
     Decision as BurstDecision, ObservedDrone, ZONE_COOLDOWN_SECS,
 };
-use crate::classes::{Class, Scope, disk_labels_mib};
+use crate::classes::{Class, Scope};
 use crate::config::{QueenConfig, StandbySettings};
 use crate::envcontract::{
     CheckKind, CheckState, Mode, Need, blocked_classes, capability_states, fresh_disk_admissions,
@@ -47,6 +47,7 @@ use crate::health::{DroneHealth, DroneInfo, Outcome, OutcomeKind, evaluate};
 use crate::homeostasis::{Controller, KeyInput, KeyReport};
 use crate::hostlost::HostLostRerunner;
 use crate::janitor::Janitor;
+use crate::jobmem::JobMemoryView;
 use crate::mirror_auth::MirrorAuth;
 use crate::preempt::{PreemptInput, Running, select as select_victims};
 use crate::probe::Capacity;
@@ -93,6 +94,8 @@ pub struct Snapshot {
     pub homeostasis: Vec<KeyReport>,
     /// Learned per-drone, per-class profiles (empty when off).
     pub profiles: Vec<ClassProfile>,
+    /// Learned per-job memory reservations at the last pass.
+    pub job_memory: JobMemoryView,
     /// The gated rollout after the last pass; `None` when not gated.
     pub rollout: Option<RolloutView>,
     pub wake: WakeView,
@@ -113,6 +116,9 @@ pub struct Snapshot {
     pub(crate) starved_since: BTreeMap<Class, i64>,
     /// Classes whose `capacity_starved` event is raised and not yet restored.
     pub(crate) starved: BTreeSet<Class>,
+    /// Whether a deploy drone was live at the last pass, and the
+    /// `deploy_uncovered` alarm.
+    pub(crate) deploy_coverage: DeployCoverage,
     /// The burst rule after the last pass; `None` when burst is off.
     pub(super) burst: Option<BurstView>,
     /// Cost-aware placement: running totals of where grants went and, in
@@ -136,6 +142,7 @@ struct FleetWatch {
     prev_fresh: Option<BTreeSet<String>>,
     starved_since: BTreeMap<Class, i64>,
     raised: BTreeSet<Class>,
+    deploy: DeployCoverage,
     /// Non-borg runner name to the pass time it was first seen offline.
     offline_since: BTreeMap<String, i64>,
     /// Main grants per class since that class last granted a pull request,
@@ -351,6 +358,9 @@ pub struct Queen {
     mirror_auth: Option<MirrorAuth>,
     homeostasis: std::sync::Mutex<Controller>,
     profile_cache: std::sync::Mutex<Option<(i64, Vec<ClassProfile>)>>,
+    /// Learned per-job memory, between refreshes; see [`crate::jobmem`].
+    job_memory_cache: std::sync::Mutex<crate::jobmem::Cached>,
+    runs_seen: std::sync::Mutex<job_memory::RunsSeen>,
     wake: std::sync::Mutex<WakePlanner>,
     unit_joins: AtomicU64,
     unit_receipts: AtomicU64,
@@ -450,6 +460,7 @@ fn split_running<'a>(
                     scope: l.scope,
                     started_at,
                     preempted: preempted.contains(l.id.as_str()),
+                    mem_mib: l.reserve_mib,
                 });
             }
             None => others.push(as_active(l)),
@@ -486,6 +497,8 @@ impl Queen {
             mirror_auth: None,
             homeostasis: std::sync::Mutex::new(Controller::new()),
             profile_cache: std::sync::Mutex::new(None),
+            job_memory_cache: std::sync::Mutex::new(None),
+            runs_seen: std::sync::Mutex::default(),
             wake: std::sync::Mutex::new(WakePlanner::new()),
             unit_joins: AtomicU64::new(0),
             unit_receipts: AtomicU64::new(0),
@@ -722,7 +735,7 @@ impl Queen {
             let mut w = self.watch.lock().expect("fleet watch lock");
             offline_static_runners(&runners, &prefix, now_ts, &mut w.offline_since)
         };
-        let active = self.reconcile(&ours, now_ts).await?;
+        let mut active = self.reconcile(&ours, now_ts).await?;
         self.reap(&ours, &active).await;
 
         let mut jobs = Vec::new();
@@ -740,7 +753,10 @@ impl Queen {
         if let Err(e) = self.assess_health(now_ts).await {
             tracing::warn!("health assessment failed: {e}");
         }
-        if let Err(e) = self.advance_rollout(now_ts, &active, &queue_ages).await {
+        if let Err(e) = self
+            .advance_rollout(now_ts, &active, &observed, &queue_ages)
+            .await
+        {
             tracing::warn!("rollout pass failed: {e}");
         }
         let profiles = self.profiles(now_ts).await;
@@ -824,6 +840,10 @@ impl Queen {
             |j| self.summarize(j, now),
         );
         let schedulable_slots = self.class_slots(&drones);
+        // Size leases by their jobs before anything counts their room.
+        let job_memory = self
+            .size_leases(now_ts, &mut active, &observed, &jobs, &drones)
+            .await;
         if let Err(e) = self.advance_units(now_ts, &fresh_names).await {
             tracing::warn!("unit pass failed: {e}");
         }
@@ -850,6 +870,7 @@ impl Queen {
             admission: self.cfg.admission.as_ref().map(|a| a.thresholds()),
             pr_turn: self.pr_turn(),
             larger_hold: LargerHold::default(),
+            mint_mem_mib: job_memory.applied_mint(),
         };
         let mut unit_reserved = Vec::new();
         let mut deploy_grants = Vec::new();
@@ -864,13 +885,11 @@ impl Queen {
             deploy_grants = deploy.grants;
             deploy_decisions = deploy.decisions;
             let mut held = placement_leases.clone();
-            spent_bids.extend(deploy_grants.iter().map(|g| ActiveLease {
-                drone_id: g.drone_id.clone(),
-                class: g.class,
-                scope: g.scope,
-                state: LeaseState::Pending,
-                disk_mib: disk_labels_mib(&g.labels),
-            }));
+            spent_bids.extend(
+                deploy_grants
+                    .iter()
+                    .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
+            );
             held.extend(spent_bids.iter().cloned());
             let units = self
                 .place_units(
@@ -897,15 +916,11 @@ impl Queen {
                 &self.unit_leases().await,
             );
             runner_input.leases = placement_leases.clone();
-            runner_input
-                .leases
-                .extend(deploy_grants.iter().map(|g| ActiveLease {
-                    drone_id: g.drone_id.clone(),
-                    class: g.class,
-                    scope: g.scope,
-                    state: LeaseState::Pending,
-                    disk_mib: disk_labels_mib(&g.labels),
-                }));
+            runner_input.leases.extend(
+                deploy_grants
+                    .iter()
+                    .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
+            );
             // A starving unit needs contiguous room as existing work drains.
             // Do not refill its eligible reserved host with new CI this tick.
             spend_bids(&mut runner_input.drones, &spent_bids);
@@ -955,13 +970,7 @@ impl Queen {
         let runner_spent: Vec<ActiveLease> = allocation
             .grants
             .iter()
-            .map(|g| ActiveLease {
-                drone_id: g.drone_id.clone(),
-                class: g.class,
-                scope: g.scope,
-                state: LeaseState::Pending,
-                disk_mib: disk_labels_mib(&g.labels),
-            })
+            .map(|g| ActiveLease::of_grant(g, LeaseState::Pending))
             .collect();
         held.extend(runner_spent.iter().cloned());
         // Deploy grants already occur in spent_bids; add only later CI grants.
@@ -1009,27 +1018,30 @@ impl Queen {
         // alarm and burst judge room after placement; otherwise a pass that
         // fills the last free slots reads as idle capacity and no demand.
         let mut held_after = placement_leases;
-        held_after.extend(allocation.grants.iter().map(|g| ActiveLease {
-            drone_id: g.drone_id.clone(),
-            class: g.class,
-            scope: g.scope,
-            state: LeaseState::Pending,
-            disk_mib: disk_labels_mib(&g.labels),
-        }));
+        held_after.extend(
+            allocation
+                .grants
+                .iter()
+                .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
+        );
         let idle_after = crate::allocator::idle_after(
             &runner_input.drones,
             &held_after,
-            &runner_input.classes,
+            (&runner_input.classes, &runner_input.mint_mem_mib),
             runner_input.admission,
         );
-        let (starved_since, starved) = self
+        let deploy_live = capacity_alarm::live_deploy_drones(
+            &runner_input.drones,
+            &allocation.admission,
+            &runner_input.leases,
+        );
+        let (starved_since, starved, deploy_coverage) = self
             .watch_fleet(
                 now_ts,
                 &drone_rows,
                 &fresh_names,
-                &idle_after,
-                &preempt_ages,
-                &unmet_placeable,
+                (&idle_after, &preempt_ages, &unmet_placeable),
+                deploy_live,
             )
             .await;
         let mut mint_error = None;
@@ -1094,6 +1106,10 @@ impl Queen {
                 state: LeaseStatus::Pending,
                 created_at: now_ts,
                 expires_at: now_ts + self.cfg.lease_ttl_secs,
+                // A grant not sized at its class reserves that until its
+                // job is known; see `size_leases`.
+                reserve_mib: (grant.mem_mib != self.cfg.classes.spec(grant.class).mem_mib)
+                    .then_some(grant.mem_mib),
             };
             if let Err(e) = self.store.insert_lease(&row).await {
                 // Do not leave an unowned registration behind.
@@ -1128,7 +1144,24 @@ impl Queen {
         // lease expires `lease_ttl_secs` after `now_ts`: run first, a batch of
         // four creates could publish grants already past their startup window.
         let burst = self
-            .burst_pass(now_ts, &drone_rows, &held_after, &burst_unmet, &idle_after)
+            .burst_pass(
+                now_ts,
+                &drone_rows,
+                &held_after,
+                &burst_unmet,
+                &job_memory::burst_idle(
+                    &idle_after,
+                    || {
+                        crate::allocator::idle_after(
+                            &runner_input.drones,
+                            &held_after,
+                            (&runner_input.classes, &Default::default()),
+                            runner_input.admission,
+                        )
+                    },
+                    &queued_units,
+                ),
+            )
             .await;
         if let Some(e) = lease_error {
             return Err(e.into());
@@ -1155,7 +1188,7 @@ impl Queen {
             &active,
             &placement_drones,
             &mut held_after,
-            &self.cfg.classes,
+            (&self.cfg.classes, &runner_input.mint_mem_mib),
             |l| {
                 ours.get(l.runner_name.as_str())
                     .is_none_or(|r| !r.busy && r.status != "online")
@@ -1230,6 +1263,7 @@ impl Queen {
                 others: &others,
                 running: &running,
                 unmet: &preempt_unmet,
+                mint: &runner_input.mint_mem_mib,
                 queue_ages: &preempt_ages,
                 now: now_ts,
             });
@@ -1277,6 +1311,7 @@ impl Queen {
             s.admission = allocation.admission.clone();
             s.homeostasis = homeostasis;
             s.profiles = profiles;
+            s.job_memory = job_memory.view;
             s.wake = wake;
             s.static_runners = statics;
             s.static_offline = static_offline;
@@ -1285,6 +1320,7 @@ impl Queen {
             s.schedulable_slots = schedulable_slots;
             s.starved_since = starved_since;
             s.starved = starved;
+            s.deploy_coverage = deploy_coverage;
             s.burst = burst;
             s.placement.dry_run = self.cfg.placement.dry_run;
             s.placement.burst_cost_permille = self.cfg.placement.burst_cost_permille;
@@ -1403,6 +1439,7 @@ impl Queen {
                         state: LeaseStatus::Standby,
                         created_at: now_ts,
                         expires_at: i64::MAX,
+                        reserve_mib: None,
                     };
                     if let Err(e) = self.store.insert_lease(&row).await {
                         let _ = self.github.delete_runner(minted.runner_id).await;
@@ -1414,6 +1451,7 @@ impl Queen {
                         scope: Scope::Deploy,
                         state: LeaseState::Standby,
                         disk_mib: None,
+                        mem_mib: None,
                     });
                 }
             }
@@ -1467,6 +1505,7 @@ impl Queen {
                             LeaseState::Held
                         },
                         disk_mib: None,
+                        mem_mib: None,
                     })
                 })
                 .collect(),
@@ -1828,6 +1867,7 @@ impl Queen {
                     admission,
                     pr_turn: PrTurn::default(),
                     larger_hold: LargerHold::with_elsewhere(policy.larger.to_vec()),
+                    mint_mem_mib: Default::default(),
                 },
                 &reservations,
                 &backlog,
@@ -1888,6 +1928,7 @@ impl Queen {
                     scope: g.scope,
                     state: LeaseState::Held,
                     disk_mib: None,
+                    mem_mib: None,
                 };
                 base.push(lease.clone());
                 placed.leases.push(lease);
@@ -1972,6 +2013,10 @@ impl Queen {
                 self.store
                     .bind_lease_host_job(&lease, repo, job.run_id, job.id, &job.name)
                     .await?;
+                let workflow = (job.workflow_id, job.workflow_name.as_deref());
+                self.store
+                    .set_lease_job(&lease.id, repo, workflow, &job.name)
+                    .await?;
             }
         }
         let mut pending = self.store.pending_jobs().await?;
@@ -2021,6 +2066,10 @@ impl Queen {
             self.store
                 .bind_lease_host_job(&lease, &repo, job.run_id, job.id, &job.name)
                 .await?;
+            let workflow = (job.workflow_id, job.workflow_name.as_deref());
+            self.store
+                .set_lease_job(&lease.id, &repo, workflow, &job.name)
+                .await?;
             if let Some((telemetry, duration, finished)) = job.telemetry(&repo) {
                 self.store
                     .record_github_telemetry(&lease, &telemetry, duration, finished)
@@ -2031,6 +2080,7 @@ impl Queen {
                 self.store.forget_job(&lease.id).await?;
             }
         }
+        self.resolve_killed_jobs(now).await;
         Ok(())
     }
 
@@ -2325,17 +2375,18 @@ impl Queen {
         (queue, demand, ages, families_by_class(&families))
     }
 
-    /// Log drones that went stale since the last pass, and raise or clear the
-    /// capacity alarm per class. Returns the alarm state for the snapshot.
+    /// Log drones that went stale since the last pass, raise or clear the
+    /// capacity alarm per class, and raise or clear `deploy_uncovered` from
+    /// `deploy_live`, the fresh accepting drones that admit deploy jobs.
+    /// Returns the alarm state for the snapshot.
     async fn watch_fleet(
         &self,
         now: i64,
         rows: &[DroneRow],
         fresh: &BTreeSet<String>,
-        idle: &[ClassIdle],
-        queue_ages: &[QueueAge],
-        unmet: &[Unmet],
-    ) -> (BTreeMap<Class, i64>, BTreeSet<Class>) {
+        (idle, queue_ages, unmet): (&[ClassIdle], &[QueueAge], &[Unmet]),
+        deploy_live: Vec<String>,
+    ) -> (BTreeMap<Class, i64>, BTreeSet<Class>, DeployCoverage) {
         let alarm = &self.cfg.capacity_alarm;
         let stale = capacity_alarm::stale_drones(rows, fresh, now);
         let mut events: Vec<(String, &'static str, String)> = Vec::new();
@@ -2355,56 +2406,24 @@ impl Queen {
                 }
             }
             w.prev_fresh = Some(fresh.clone());
-            for class in Class::ALL {
-                let main: u32 = unmet
-                    .iter()
-                    .filter(|u| u.class == class && u.scope == Scope::Main)
-                    .map(|u| u.count)
-                    .sum();
-                // Effective capacity: free slots on drones that admit every
-                // scope of the class, not what the fleet could hold if empty.
-                let have = idle
-                    .iter()
-                    .find(|i| i.class == class)
-                    .map_or(0, |i| i.idle_slots);
-                // The oldest queued main job of the class says how long the
-                // starvation has really lasted, whatever this queen has seen.
-                let oldest = queue_ages
-                    .iter()
-                    .filter(|a| a.class == class && a.scope == Scope::Main)
-                    .map(|a| i64::try_from(a.oldest_age_secs).unwrap_or(i64::MAX))
-                    .max()
-                    .unwrap_or(0);
-                if alarm.enabled
-                    && alarm.classes.contains(&class)
-                    && main > 0
-                    && have <= alarm.max_slots
-                {
-                    let since = w.starved_since.entry(class).or_insert(now);
-                    *since = (*since).min(now.saturating_sub(oldest));
-                    let since = *since;
-                    if now - since >= alarm.after_secs && w.raised.insert(class) {
-                        events.push((
-                            "fleet".to_owned(),
-                            "capacity_starved",
-                            format!(
-                                "{class}: {main} main jobs unmet for {}s with {have} free admitting slots; stale drones: {stale}",
-                                now - since,
-                            ),
-                        ));
-                    }
-                } else {
-                    w.starved_since.remove(&class);
-                    if w.raised.remove(&class) {
-                        events.push((
-                            "fleet".to_owned(),
-                            "capacity_restored",
-                            format!("{class}: {have} free admitting slots, {main} main jobs unmet"),
-                        ));
-                    }
-                }
-            }
-            (w.starved_since.clone(), w.raised.clone())
+            let w = &mut *w;
+            capacity_alarm::starved_pass(
+                (&mut w.starved_since, &mut w.raised),
+                alarm,
+                now,
+                (idle, queue_ages, unmet),
+                &stale,
+                &mut events,
+            );
+            events.extend(capacity_alarm::deploy_pass(
+                &mut w.deploy,
+                alarm,
+                now,
+                (rows, fresh),
+                deploy_live,
+                unmet,
+            ));
+            (w.starved_since.clone(), w.raised.clone(), w.deploy.clone())
         };
         for (drone, event, reason) in events {
             tracing::warn!("{event} {drone}: {reason}");
@@ -2963,11 +2982,13 @@ mod capacity_alarm;
 mod coverage;
 mod families;
 mod hostlost;
+mod job_memory;
 mod pinned;
 mod rollout_pass;
 #[cfg(test)]
 use admission::pressure_window_mean;
 pub use build::QueenBuild;
+pub use capacity_alarm::DeployCoverage;
 pub(crate) use coverage::as_active;
 use coverage::{less_freed, placed, promotions, served_ages, standby_hosts, standbys_to_yield};
 use families::{families_by_class, placement_profiles};

@@ -106,7 +106,9 @@ pub struct JobTelemetry {
     pub steps: Vec<StepTiming>,
 }
 
-fn clean(s: &str) -> String {
+/// A job, repository or step name as the store keeps it: no control
+/// characters, at most [`MAX_NAME_CHARS`], trimmed.
+pub(crate) fn clean_name(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())
         .take(MAX_NAME_CHARS)
@@ -118,8 +120,8 @@ fn clean(s: &str) -> String {
 impl JobTelemetry {
     /// The report as the queen stores it, or `None` if it is unusable.
     pub fn sanitized(mut self) -> Option<Self> {
-        self.job_name = clean(&self.job_name);
-        self.repo = clean(&self.repo);
+        self.job_name = clean_name(&self.job_name);
+        self.repo = clean_name(&self.repo);
         let repo_ok = self.repo.split('/').filter(|p| !p.is_empty()).count() == 2
             && !self.repo.contains(char::is_whitespace);
         if self.job_name.is_empty() || !repo_ok {
@@ -127,7 +129,7 @@ impl JobTelemetry {
         }
         self.steps.truncate(MAX_STEPS);
         for s in &mut self.steps {
-            s.name = clean(&s.name);
+            s.name = clean_name(&s.name);
         }
         if matches!(self.conclusion, Conclusion::Success | Conclusion::Skipped) {
             self.failure_class = FailureClass::Unknown;
@@ -146,6 +148,13 @@ pub struct TelemetryRow {
     pub duration_secs: u64,
     pub finished_at: i64,
     pub telemetry: JobTelemetry,
+}
+
+/// How long one finished job of a class ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobDuration {
+    pub class: Class,
+    pub duration_secs: u64,
 }
 
 fn text<T: Serialize>(v: &T) -> Result<String, StoreError> {
@@ -340,6 +349,175 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// How long each job finished since `since` ran, with its class, newest
+    /// first, at most `limit`: how long a class's jobs usually run, for the
+    /// rollout's drain estimate. Skipped jobs ran nothing. A job's own usual
+    /// run time is learned from [`Self::job_memory_samples`], by job
+    /// identity, not from here: a job name alone does not tell two
+    /// workflows' jobs apart.
+    pub(crate) async fn job_durations(
+        &self,
+        since: i64,
+        limit: i64,
+    ) -> Result<Vec<JobDuration>, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let rows = sqlx::query(
+            "SELECT class, duration_secs FROM job_telemetry
+             WHERE finished_at >= ? AND conclusion != 'skipped'
+             ORDER BY finished_at DESC LIMIT ?",
+        )
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(JobDuration {
+                    class: parse(&r.get::<String, _>("class"))?,
+                    duration_secs: to_u64(r.get("duration_secs")),
+                })
+            })
+            .collect()
+    }
+
+    /// Record the GitHub job a lease's runner took: repository, workflow and
+    /// job name, the identity [`crate::jobmem`] learns by. Kept on the lease,
+    /// so a finished lease is evidence for exactly one job. The workflow is
+    /// its id, which a rename keeps; its display name is stored beside it
+    /// for `/status`. A job whose workflow is not known is not recorded: its
+    /// lease then teaches nothing.
+    pub async fn set_lease_job(
+        &self,
+        lease_id: &str,
+        repo: &str,
+        (workflow_id, workflow): (Option<u64>, Option<&str>),
+        job_name: &str,
+    ) -> Result<(), StoreError> {
+        let (Some(workflow_id), name) = (workflow_id, clean_name(job_name)) else {
+            return Ok(());
+        };
+        if name.is_empty() {
+            return Ok(());
+        }
+        let workflow = workflow.map(clean_name).filter(|w| !w.is_empty());
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        sqlx::query(
+            "UPDATE leases SET job_repo = ?1, job_workflow_id = ?2, job_name = ?3,
+               job_workflow = COALESCE(?4, job_workflow)
+             WHERE id = ?5 AND (job_repo IS NOT ?1 OR job_workflow_id IS NOT ?2
+               OR job_name IS NOT ?3 OR (?4 IS NOT NULL AND job_workflow IS NOT ?4))",
+        )
+        .bind(repo)
+        .bind(to_i64(workflow_id))
+        .bind(name)
+        .bind(workflow)
+        .bind(lease_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Finished leases since `since` that teach [`crate::jobmem`] something:
+    ///
+    /// - leases with their job recorded on them ([`Self::set_lease_job`]) and
+    ///   a memory reading or an OOM kill. A lease the queen ended without a
+    ///   drone result measured nothing and is left out;
+    /// - OOM-killed leases with no workflow recorded, with whatever names
+    ///   their job: the job name in their telemetry or host diagnostics, or
+    ///   nothing. These are evidence for no job, but hold back what they can
+    ///   name ([`crate::jobmem::JobMemoryProfiles`]).
+    ///
+    /// A lease from before workflows were recorded that was not killed is
+    /// left out: a job name alone does not say which workflow's job it was.
+    /// Each sample names its job by [`crate::jobmem::JobSample::key`], which
+    /// is what any reader that groups leases by job should group by. Newest
+    /// first, at most `limit`.
+    pub async fn job_memory_samples(
+        &self,
+        since: i64,
+        limit: i64,
+    ) -> Result<Vec<crate::jobmem::JobSample>, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let rows = sqlx::query(
+            "SELECT l.class AS class, l.peak_rss_mib AS peak_rss_mib, l.oom_killed AS oom_killed,
+                    l.reserve_mib AS reserve_mib, l.duration_secs AS duration_secs,
+                    l.finished_at AS finished_at, l.job_workflow_id AS workflow_id,
+                    l.job_workflow AS workflow,
+                    COALESCE(l.job_repo, t.repo, h.repo) AS job_repo,
+                    COALESCE(l.job_name, t.job_name, h.job_name) AS job_name
+             FROM leases l
+             LEFT JOIN job_telemetry t ON t.lease_id = l.id
+             LEFT JOIN lease_hosts h ON h.lease_id = l.id
+             WHERE l.finished_at >= ? AND l.state = 'done'
+               AND (l.oom_killed != 0
+                 OR (l.job_workflow_id IS NOT NULL AND l.peak_rss_mib IS NOT NULL))
+             ORDER BY l.finished_at DESC LIMIT ?",
+        )
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(crate::jobmem::JobSample {
+                    repo: r.get("job_repo"),
+                    workflow_id: r.get::<Option<i64>, _>("workflow_id").map(to_u64),
+                    workflow: r.get("workflow"),
+                    job_name: r.get("job_name"),
+                    class: parse(&r.get::<String, _>("class"))?,
+                    peak_rss_mib: r.get::<Option<i64>, _>("peak_rss_mib").map(to_u64),
+                    oom_killed: r.get("oom_killed"),
+                    reserve_mib: r.get::<Option<i64>, _>("reserve_mib").map(to_u64),
+                    duration_secs: r.get::<Option<i64>, _>("duration_secs").map_or(0, to_u64),
+                    finished_at: r.get("finished_at"),
+                })
+            })
+            .collect()
+    }
+
+    /// OOM-killed leases finished since `since` whose job is not recorded
+    /// with its workflow. The drone's result names no job, so a job that
+    /// started and was killed between two passes has none until the queen
+    /// finds it in GitHub's listings. Each with when it finished.
+    pub(crate) async fn unidentified_oom_leases(
+        &self,
+        since: i64,
+    ) -> Result<Vec<(LeaseRow, i64)>, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let rows = sqlx::query(
+            "SELECT * FROM leases
+             WHERE finished_at >= ? AND state = 'done' AND oom_killed != 0
+               AND job_workflow_id IS NULL
+             ORDER BY finished_at, id",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((Self::lease_from_row(r)?, r.get("finished_at"))))
+            .collect()
+    }
+
+    /// A number that changes whenever the OOM kills finished since `since`
+    /// teach something new: a kill is recorded, or one gains its job name or
+    /// its workflow. A learned profile built at another value is stale.
+    pub(crate) async fn oom_evidence(&self, since: i64) -> Result<u64, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let r = sqlx::query(
+            "SELECT COUNT(*) AS kills, COUNT(l.job_workflow_id) AS with_workflow,
+                    COUNT(COALESCE(l.job_name, t.job_name, h.job_name)) AS named
+             FROM leases l
+             LEFT JOIN job_telemetry t ON t.lease_id = l.id
+             LEFT JOIN lease_hosts h ON h.lease_id = l.id
+             WHERE l.finished_at >= ? AND l.state = 'done' AND l.oom_killed != 0",
+        )
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?;
+        let n = |col: &str| to_u64(r.get::<i64, _>(col)) & 0xF_FFFF;
+        Ok(n("kills") << 40 | n("with_workflow") << 20 | n("named"))
     }
 
     /// Delete reports finished before `before`; returns how many.
@@ -951,6 +1129,7 @@ mod tests {
             state: crate::store::LeaseStatus::Done,
             created_at: 0,
             expires_at: 0,
+            reserve_mib: None,
         };
         let t = row(
             "d1",
@@ -998,6 +1177,7 @@ mod tests {
             state: crate::store::LeaseStatus::Running,
             created_at: 1,
             expires_at: 500,
+            reserve_mib: None,
         };
         s.insert_lease(&lease).await.unwrap();
         s.remember_job(&lease, "example-org/app", 77, 100)

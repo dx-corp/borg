@@ -918,6 +918,25 @@ impl Installer<'_> {
                 .and_then(|v| v.get("docker_proxy").cloned())
                 .and_then(|r| serde_json::from_value(r).ok())
                 .unwrap_or_default(),
+            // A reinstall keeps the host's block. A new macOS drone gets
+            // local admission on: a Mac drone shares its host with people
+            // and agents building by hand, and has no cgroups to contain a
+            // build the queen did place.
+            local_admission: on_disk
+                .as_ref()
+                .and_then(|v| v.get("local_admission").cloned())
+                .and_then(|r| serde_json::from_value(r).ok())
+                .unwrap_or_else(|| {
+                    if o.platform == Platform::MacOs {
+                        crate::drone::admission::LocalAdmissionSettings {
+                            enabled: true,
+                            socket: Some(self.layout.data.join("admission.sock")),
+                            ..Default::default()
+                        }
+                    } else {
+                        Default::default()
+                    }
+                }),
             caches: crate::drone::config::CachesConfig {
                 git: crate::drone::config::GitCaches {
                     mirrors: o.git_mirrors.clone(),
@@ -1472,6 +1491,31 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("ran launchctl bootstrap system"), "{out}");
+        // A Mac drone shares its host with builds the queen does not place:
+        // it admits them, on a socket beside its own state.
+        let cfg = DroneConfig::from_json(
+            &fs::read_to_string(e.root.join("usr/local/etc/borg/drone.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(cfg.local_admission.enabled);
+        assert_eq!(
+            cfg.local_admission.socket.as_deref(),
+            Some(Path::new("/usr/local/var/borg/admission.sock"))
+        );
+        // A reinstall keeps the host's own block.
+        let edited = fs::read_to_string(e.root.join("usr/local/etc/borg/drone.json"))
+            .unwrap()
+            .replace(
+                "\"enabled\": true",
+                "\"enabled\": true, \"mem_budget_mib\": 102400",
+            );
+        fs::write(e.root.join("usr/local/etc/borg/drone.json"), edited).unwrap();
+        install(&o, &with_downloads(FakeExec::default())).unwrap();
+        let again = DroneConfig::from_json(
+            &fs::read_to_string(e.root.join("usr/local/etc/borg/drone.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again.local_admission.mem_budget_mib, Some(102_400));
 
         let y = FakeExec::default();
         y.fail("id -u builder");
@@ -1510,6 +1554,7 @@ mod tests {
         assert_eq!(cfg.work_root, Path::new("/var/lib/borg-job/work"));
         assert_eq!(cfg.cache_root, Path::new("/var/lib/borg-job/cache"));
         assert_eq!(cfg.extra_labels, ["on-prem"]);
+        assert!(cfg.local_admission.is_off(), "Linux drones are unchanged");
 
         let calls = x.calls();
         let root = e.root.display();

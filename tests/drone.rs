@@ -843,7 +843,7 @@ async fn with_a_job_user_the_runner_and_its_file_operations_go_through_setpriv()
         "run.sh is started through setpriv: {calls}"
     );
     assert!(
-        has("rm -rf -- ") && has("/work/slot-15"),
+        (has("rm -rf --one-file-system -- ") || has("rm -rf -x -- ")) && has("/work/slot-15"),
         "cleanup removes the slot as the job user: {calls}"
     );
 
@@ -1705,5 +1705,287 @@ async fn a_real_build_failure_is_still_the_commands_verdict() {
     assert_eq!(
         (unit.state, unit.exit_code, unit.failure),
         (borg::units::UnitState::Done, Some(101), None)
+    );
+}
+
+/// The memory budget the queen is shown for `d1`.
+async fn shown_budget_mib(u: &UnitRig) -> u64 {
+    let status = u.rig.h.status().await;
+    status["drones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "d1")
+        .and_then(|d| d["budget_mem_mib"].as_u64())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn local_admission_accounts_a_unit_shares_jobs_and_keeps_token_room_from_the_queen() {
+    use borg::classes::{Class, Scope};
+    use borg::drone::admission::{self, AcquireError, HolderKind};
+
+    let u = UnitRig::new().await;
+    let socket = u.rig.path("admission.sock");
+    let drone = u.drone(json!({"local_admission": {
+        "enabled": true, "socket": socket, "mem_budget_mib": 20000, "jobs_budget": 16,
+        "classes": {
+            "light": {"mem_mib": 4096, "min_jobs": 2, "max_jobs": 4},
+            "medium": {"mem_mib": 12288, "min_jobs": 2, "max_jobs": 6},
+        },
+    }}));
+    let server = drone
+        .spawn_local_admission()
+        .await
+        .expect("the socket is served");
+    let mut tasks = JoinSet::new();
+    let (up, go) = (u.rig.path("out/up"), u.rig.path("out/go"));
+    let script = format!(
+        "echo \"jobs=$CARGO_BUILD_JOBS\"; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+        up.display(),
+        go.display()
+    );
+    let id = u.start(&drone, &mut tasks, &script, json!({})).await;
+    u.wait_for(&up).await;
+    // The queen placed it; the drone's ledger holds its class's memory.
+    let ledger = admission::status(&socket).await.unwrap();
+    assert_eq!(ledger.running.len(), 1);
+    assert_eq!(
+        (
+            ledger.running[0].id.as_str(),
+            ledger.running[0].kind,
+            ledger.running[0].mem_mib
+        ),
+        (id.as_str(), HolderKind::Placed, 4096)
+    );
+    // The cap the queen sees is the local budget while no token is held.
+    drone.heartbeat_once(true, &mut tasks).await.unwrap();
+    assert_eq!(shown_budget_mib(&u).await, 20000);
+
+    // The queen is also told how many of each class the budget holds.
+    let status = u.rig.h.status().await;
+    let d1 = status["drones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "d1")
+        .unwrap();
+    assert_eq!(
+        d1["theoretical_slots"]["light"], 4,
+        "four 4096 MiB light jobs fit 20000 MiB, whatever the queen's own light size: {d1}"
+    );
+
+    // A local build beside the unit: 4096 + 12288 fits the 20000 MiB budget,
+    // and it gets what the unit left of the 16 jobs, within medium's range.
+    let wait = Duration::from_secs(20);
+    let token = admission::acquire(
+        &socket,
+        Class::Medium,
+        Scope::Pr,
+        "cargo test",
+        wait,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(token.jobs, 6);
+
+    // Before the next heartbeat tells the queen, it places a medium unit
+    // against the room it was last shown. The drone acknowledges it, so the
+    // queen counts no failed attempt, and holds it: the token and the unit
+    // would otherwise both have the same memory.
+    let (second_ran, second_go) = (u.rig.path("out/second"), u.rig.path("out/second-go"));
+    let second_script = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.05; done; echo second",
+        second_ran.display(),
+        second_go.display()
+    );
+    let second = u.submit(&second_script, json!({"class": "medium"})).await;
+    u.rig.h.tick().await;
+    assert_eq!(
+        u.unit(&second).await.state,
+        borg::units::UnitState::Leased,
+        "the queen placed it from the stale report"
+    );
+    assert_eq!(drone.heartbeat_once(true, &mut tasks).await.unwrap(), 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while admission::status(&socket)
+        .await
+        .unwrap()
+        .placed_waiting
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the unit never waited"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ledger = admission::status(&socket).await.unwrap();
+    assert_eq!(ledger.placed_waiting, std::slice::from_ref(&second));
+    assert_eq!(ledger.reserved_mem_mib, 4096 + 12288, "not reserved twice");
+    assert!(!second_ran.exists(), "it has not begun to build");
+    // The next heartbeat lists it, so to the queen it is running, not lost.
+    drone.heartbeat_once(true, &mut tasks).await.unwrap();
+    assert_eq!(u.unit(&second).await.state, borg::units::UnitState::Running);
+    // That heartbeat also showed the queen the room the token holds.
+    assert_eq!(shown_budget_mib(&u).await, 20000 - 12288);
+    // A second local build waits behind the unit the queen placed.
+    let refused = admission::acquire(
+        &socket,
+        Class::Light,
+        Scope::Pr,
+        "cargo build",
+        Duration::from_millis(1200),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&refused, AcquireError::TimedOut { reason, .. } if reason.starts_with("1 fleet job(s) placed on this host")),
+        "{refused}"
+    );
+
+    // The local build ends; the waiting unit takes the room and builds.
+    drop(token);
+    u.wait_for(&second_ran).await;
+    let ledger = admission::status(&socket).await.unwrap();
+    assert!(ledger.placed_waiting.is_empty());
+    assert_eq!(ledger.reserved_mem_mib, 4096 + 12288);
+    fs::write(&second_go, "").unwrap();
+
+    fs::write(&go, "").unwrap();
+    drain(&mut tasks).await;
+    let unit = u.unit(&id).await;
+    assert_eq!(unit.exit_code, Some(0));
+    // A light unit alone: the whole remainder, capped at light's 4 jobs.
+    assert!(
+        u.log(&id).await.contains("jobs=4\n"),
+        "{}",
+        u.log(&id).await
+    );
+    let second_unit = u.unit(&second).await;
+    assert_eq!((second_unit.exit_code, second_unit.attempt), (Some(0), 1));
+    let second_log = u.log(&second).await;
+    assert!(
+        second_log
+            .starts_with("[borg] waiting for memory on this host: memory budget: 16384 of 20000")
+            && second_log.ends_with("second\n"),
+        "{second_log}"
+    );
+    // Every reservation went with its job.
+    let ledger = admission::status(&socket).await.unwrap();
+    assert!(ledger.running.is_empty(), "{:?}", ledger.running);
+    assert_eq!(ledger.hostname.as_deref(), Some("unknown"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn six_identical_cargo_checks_of_one_working_tree_compile_once() {
+    let u = UnitRig::new().await;
+    let drone = u.drone(json!({}));
+    let mut tasks = JoinSet::new();
+    drone.heartbeat_once(true, &mut tasks).await.unwrap();
+
+    // A stand-in for the real cargo: it records each time it is started.
+    let (ran, go) = (u.rig.path("out/ran"), u.rig.path("out/go"));
+    let cargo = u.rig.path("cargo");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\necho \"$PWD $*\" >> {ran}\nwhile [ ! -f {go} ]; do sleep 0.05; done\necho \"Finished $CARGO_INCREMENTAL\" >&2\n",
+            ran = ran.display(),
+            go = go.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Six agents at one commit with the same uncommitted edit to a tracked
+    // file: the tree is on no remote, so the first submission uploads it.
+    fs::create_dir_all(u.work.join("rust")).unwrap();
+    fs::write(u.work.join("rust/lib.rs"), "pub fn first() {}\n").unwrap();
+    git(&["-C", u.work.to_str().unwrap(), "add", "rust/lib.rs"]);
+    commit(&u.work, "three");
+    fs::write(u.work.join("rust/lib.rs"), "pub fn edited() {}\n").unwrap();
+    let snap = borg::cargo_shim::snapshot(&u.work.join("rust")).unwrap();
+    assert_ne!(snap.tree, u.tree);
+    assert_eq!(snap.untracked, None);
+    let args: Vec<String> = ["clippy", "-p", "app", "--all-targets"]
+        .map(str::to_owned)
+        .to_vec();
+    let profile = borg::cargo_shim::profile_env(|_| None);
+    let opts = borg::run::RunOptions {
+        queen: Some(u.rig.h.url.clone()),
+        token: Some(Secret::new(u.client.clone())),
+        dir: snap.root.clone(),
+        tree: borg::run::TreeSource::Explicit(snap.tree.clone()),
+        repo: None,
+        platform: "linux-x86_64".into(),
+        class: "medium".into(),
+        toolchain: String::new(),
+        timeout_secs: Some(120),
+        force: false,
+        scope: "pr".into(),
+        wait_secs: 120,
+        publish: true,
+        remote_only: false,
+        result_file: None,
+        give_up_unplaceable: false,
+        argv: borg::cargo_shim::unit_argv(&cargo, &snap.prefix, &profile, &args),
+    };
+    let call = || async {
+        let mut log = Vec::new();
+        let result = borg::run::fleet_only(&opts, &mut log, false).await;
+        (result, String::from_utf8_lossy(&log).into_owned())
+    };
+    // Drive the queen and the drone until every caller has its answer; let
+    // the one build finish only after all six have submitted.
+    let finished = std::cell::Cell::new(false);
+    let callers = async {
+        let answers = tokio::join!(call(), call(), call(), call(), call(), call());
+        finished.set(true);
+        answers
+    };
+    let drive = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        while !finished.get() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "callers never finished"
+            );
+            u.rig.h.tick().await;
+            drone.heartbeat_once(true, &mut tasks).await.unwrap();
+            if u.rig.h.status().await["units"]["joins"] == 5 && ran.exists() {
+                fs::write(&go, "").unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let ((a, b, c, d, e, f), ()) = tokio::join!(callers, drive);
+    let answers = [a, b, c, d, e, f];
+    drain(&mut tasks).await;
+
+    let mut provenance: Vec<String> = Vec::new();
+    for (result, log) in &answers {
+        let result = result.as_ref().expect("the fleet ran it");
+        assert_eq!(result.exit_code, 0);
+        // Every caller, the five that joined too, reads the build's output.
+        assert!(log.contains("Finished 0"), "{log}");
+        provenance.push(result.provenance.clone().unwrap());
+    }
+    provenance.sort();
+    assert_eq!(
+        provenance,
+        ["joined", "joined", "joined", "joined", "joined", "new"]
+    );
+    // One build, in the caller's directory of the drone's own checkout, with
+    // the caller's words.
+    let ran = fs::read_to_string(&ran).unwrap();
+    assert_eq!(ran.lines().count(), 1, "{ran}");
+    assert!(
+        ran.trim_end()
+            .ends_with("/_work/app/app/rust clippy -p app --all-targets"),
+        "{ran}"
     );
 }

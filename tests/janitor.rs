@@ -250,6 +250,38 @@ async fn a_delivery_run_whose_job_starts_before_the_cancel_is_kept() {
     assert!(h.state().cancelled.is_empty());
 }
 
+#[test]
+fn the_deployed_queen_config_supersedes_unstarted_publish_runs() {
+    // config/borg/queen.json must list Publish Images, and every light job it
+    // names must be a job of publish.yml: a renamed job would silently count
+    // as started again and the backlog rule would stop applying.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let text = std::fs::read_to_string(root.join("config/borg/queen.json")).unwrap();
+    // The queen rejects unknown keys: this binary must accept the file.
+    borg::config::QueenConfig::from_json(&text).expect("queen.json parses as a queen config");
+    let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let janitor = &config["supersede_janitor"];
+    assert_eq!(janitor["superseded_unstarted_workflows"], json!([PUBLISH]));
+    let light = janitor["superseded_unstarted_light_jobs"][PUBLISH]
+        .as_array()
+        .expect("light jobs for publish.yml");
+    assert!(!light.is_empty());
+    let workflow = std::fs::read_to_string(root.join(PUBLISH)).unwrap();
+    for name in light {
+        let name = name.as_str().unwrap();
+        let job = workflow
+            .split(&format!("\n  {name}:\n"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name} is not a job of {PUBLISH}"));
+        let body = job.split("\n    steps:").next().unwrap();
+        assert!(
+            !body.contains("\n    name:"),
+            "{name} has a display name; list that name instead"
+        );
+        assert!(!name.starts_with("publish"), "{name} publishes");
+    }
+}
+
 /// The delivery rule as config/borg/queen.json sets it for Publish Images:
 /// the selection jobs do not count as the run having started.
 fn light_delivery_rule(force_after_mins: Option<u64>) -> serde_json::Value {

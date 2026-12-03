@@ -661,6 +661,10 @@ pub struct QueenConfig {
     /// Learned per-drone profiles that feed placement; see [`crate::profile`].
     #[serde(default)]
     pub profiles: ProfileSettings,
+    /// Learned per-job memory reservations; on by default. See
+    /// [`crate::jobmem`].
+    #[serde(default)]
+    pub job_memory: crate::jobmem::JobMemorySettings,
     /// Cost-aware placement: owned hosts before paid cloud drones.
     #[serde(default)]
     pub(crate) placement: PlacementSettings,
@@ -885,6 +889,7 @@ impl QueenConfig {
             m.validate().map_err(ConfigError::Invalid)?;
         }
         self.profiles.validate().map_err(ConfigError::Invalid)?;
+        self.job_memory.validate().map_err(ConfigError::Invalid)?;
         self.homeostasis.validate().map_err(ConfigError::Invalid)?;
         self.health.validate().map_err(ConfigError::Invalid)?;
         self.host_lost.validate().map_err(ConfigError::Invalid)?;

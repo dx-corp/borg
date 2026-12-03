@@ -149,6 +149,55 @@ pub fn render_text(report: &Explanation) -> String {
     out
 }
 
+/// Why no host can take the unit as things stand, from the allocator's
+/// newest decision about it: it was not placed, and every host considered
+/// was turned down for something that waiting does not change (its trust
+/// does not admit the scope, the class needs Docker it lacks, or the class
+/// is blocked on it by the build environment contract or
+/// `units.drone_classes`), or no host was considered at all. `None` when the
+/// unit was placed, when any host is only short of room or under pressure,
+/// and when no decision is retained: none of those is a reason to stop
+/// waiting.
+pub fn unplaceable(explanation: &Explanation) -> Option<String> {
+    use crate::allocator::Rejection;
+    let newest = explanation
+        .history
+        .iter()
+        .max_by_key(|entry| (entry.at, entry.id))?;
+    if newest.outcome != PlacementOutcome::Unplaced {
+        return None;
+    }
+    let d = &newest.decision;
+    if d.total_candidates > d.candidates.len() {
+        // Some considered hosts are not in the record; they may have room.
+        return None;
+    }
+    let standing = |r: &Rejection| {
+        matches!(
+            r,
+            Rejection::Trust | Rejection::Docker | Rejection::Environment
+        )
+    };
+    if !d
+        .candidates
+        .iter()
+        .all(|host| host.rejection_reasons.iter().any(standing))
+    {
+        return None;
+    }
+    if d.candidates.is_empty() {
+        return Some("the queen considered no host for it".to_owned());
+    }
+    let mut out = String::new();
+    for host in d.candidates.iter().take(4) {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        let _ = write!(out, "{}: {:?}", host.drone_id, host.rejection_reasons);
+    }
+    Some(out)
+}
+
 /// Fetch the same typed history the CLI reads locally. Unit keys require the
 /// existing client bearer token; runner labels expose runner metadata only.
 pub async fn fetch(
@@ -165,4 +214,117 @@ pub async fn fetch(
         request = request.bearer_auth(token.expose());
     }
     request.send().await?.error_for_status()?.json().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::{
+        AllocatorInput, Demand, DroneState, HostCaps, LargerHold, PrTurn, Rejection, allocate,
+    };
+    use crate::bid::ScoreWeights;
+    use crate::classes::{Class, Classes, Scope};
+    use crate::probe::{Capacity, HostKind};
+
+    /// The allocator's own decision for one heavy pull-request unit on a
+    /// single 128 GiB Mac that has no usable Docker.
+    fn explained(outcome: PlacementOutcome) -> Explanation {
+        let capacity = Capacity {
+            hostname: "mac".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            kind: HostKind::Bare,
+            vcpu: 16,
+            mem_mib: 131_072,
+            free_disk_mib: Some(500_000),
+            docker_usable: false,
+            mise_version: None,
+            git_version: None,
+        };
+        let decision = allocate(&AllocatorInput {
+            classes: Classes::default(),
+            demand: vec![Demand {
+                class: Class::Heavy,
+                scope: Scope::Pr,
+                count: 1,
+            }],
+            drones: vec![DroneState::from_capacity(
+                "mac",
+                &capacity,
+                &HostCaps::default(),
+            )],
+            leases: vec![],
+            warm_floors: vec![],
+            queue_ages: vec![],
+            served: vec![],
+            starvation_after_secs: None,
+            weights: ScoreWeights::default(),
+            admission: None,
+            pr_turn: PrTurn::default(),
+            larger_hold: LargerHold::default(),
+            mint_mem_mib: Default::default(),
+        })
+        .decisions
+        .remove(0);
+        Explanation::new(
+            "u-1",
+            vec![HistoryEntry {
+                id: 1,
+                at: 100,
+                kind: PlacementKind::Unit,
+                key: "u-1".into(),
+                outcome,
+                decision,
+            }],
+        )
+    }
+
+    #[test]
+    fn a_unit_no_host_can_ever_take_is_told_from_one_that_only_has_to_wait() {
+        // Heavy work needs Docker by default; this Mac has none.
+        let docker = explained(PlacementOutcome::Unplaced);
+        let host = &docker.history[0].decision.candidates[0];
+        assert!(
+            host.rejection_reasons.contains(&Rejection::Docker),
+            "{host:?}"
+        );
+        assert_eq!(unplaceable(&docker).as_deref(), Some("mac: [Docker]"));
+
+        // The same host merely full: waiting is the right thing.
+        let mut full = docker.clone();
+        full.history[0].decision.candidates[0].rejection_reasons =
+            vec![Rejection::Memory, Rejection::ClassCap];
+        assert_eq!(unplaceable(&full), None);
+        // One host that can never take it and one that is only full.
+        let mut mixed = docker.clone();
+        let mut second = mixed.history[0].decision.candidates[0].clone();
+        second.drone_id = "mac-2".into();
+        second.rejection_reasons = vec![Rejection::Memory];
+        mixed.history[0].decision.candidates.push(second);
+        mixed.history[0].decision.total_candidates = 2;
+        assert_eq!(unplaceable(&mixed), None);
+        // A class the queen keeps off the drone reads as an environment block.
+        let mut blocked = docker.clone();
+        blocked.history[0].decision.candidates[0].rejection_reasons =
+            vec![Rejection::Environment, Rejection::Memory];
+        assert_eq!(
+            unplaceable(&blocked).as_deref(),
+            Some("mac: [Environment, Memory]")
+        );
+        // No host of the platform at all.
+        let mut none = docker.clone();
+        none.history[0].decision.candidates.clear();
+        none.history[0].decision.total_candidates = 0;
+        assert_eq!(
+            unplaceable(&none).as_deref(),
+            Some("the queen considered no host for it")
+        );
+        // Hosts the record truncated may have room.
+        let mut truncated = docker.clone();
+        truncated.history[0].decision.total_candidates = 200;
+        assert_eq!(unplaceable(&truncated), None);
+        // Placed, or nothing retained: keep waiting.
+        assert_eq!(unplaceable(&explained(PlacementOutcome::Granted)), None);
+        assert_eq!(unplaceable(&Explanation::new("u-1", Vec::new())), None);
+    }
 }

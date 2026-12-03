@@ -7,6 +7,7 @@
 //! cleanup, which after each job is unconditional. On shutdown it stops
 //! accepting work and lets in-flight jobs finish, up to a timeout.
 
+pub mod admission;
 pub mod caches;
 pub mod capabilities;
 pub mod cleanup;
@@ -43,7 +44,9 @@ use crate::api::{HeartbeatRequest, LeaseGrant, ResultRequest};
 use crate::classes::Class;
 use crate::probe::{self, Host};
 use caches::Caches;
-use cleanup::{Scope, cleanup_docker, remove_lease_dir, sweep_work_root, valid_lease_id};
+use cleanup::{
+    RootRemover, Scope, cleanup_docker, remove_lease_dir, sweep_work_root, valid_lease_id,
+};
 use client::{ClientError, QueenClient};
 use config::DroneConfig;
 use exec::Exec;
@@ -121,6 +124,8 @@ pub struct Drone {
     host_view: Option<hostview::HostView>,
     /// The queen wants another version: stop taking leases until idle.
     update_wanted: AtomicBool,
+    /// Removes fouled slots as root, beside the heartbeats.
+    fouled_retry: Arc<FouledRetry>,
     /// The last tools probe, reused for a minute.
     tools_cache: probe::ToolsCache,
     /// Host invariants the last heartbeat found broken; logged on change.
@@ -151,6 +156,9 @@ pub struct Drone {
     /// The version reported to the queen, with the binary's hash once
     /// measured (see `selfupdate::running_build_version`).
     reported_version: Arc<std::sync::OnceLock<String>>,
+    /// Memory reservations and job shares of everything running here, when
+    /// `local_admission` is on; see [`admission`].
+    ledger: Option<Arc<admission::Ledger>>,
 }
 
 impl Drone {
@@ -227,16 +235,46 @@ impl Drone {
             reclaim::Commands::new(Arc::clone(&exec), setpriv),
         );
         let standbys = Standbys::load(cfg.state_dir.clone());
+        let ledger = cfg.local_admission.enabled.then(|| {
+            let host_mem_mib = probe::mem_mib(host.as_ref()).unwrap_or(0);
+            let budget = cfg
+                .local_admission
+                .resolve(host_mem_mib, host.available_parallelism().unwrap_or(1));
+            tracing::info!(
+                "local admission: {} MiB memory budget, {} compiler jobs",
+                budget.mem_budget_mib,
+                budget.jobs_budget
+            );
+            for class in budget.unsatisfiable(host_mem_mib) {
+                tracing::error!(
+                    "local admission: a {class} build can never be admitted: local_admission.classes.{class}.mem_mib plus min_free_mem_mib ({} MiB) is more than this host's {host_mem_mib} MiB; lower them or remove them to use the defaults for this host",
+                    budget.min_free_mem_mib
+                );
+            }
+            admission::Ledger::new(budget)
+        });
         let host_view = cfg.host_metrics_url.as_deref().and_then(|url| {
             hostview::HostView::new(url)
                 .map_err(|e| tracing::warn!("host view {url}: {e}"))
                 .ok()
+        });
+        let fouled_retry = Arc::new(FouledRetry {
+            slots: Arc::clone(&slots),
+            fs_ops: Arc::clone(&fs_ops),
+            root: RootRemover::new(
+                Arc::clone(&exec),
+                &cfg.docker_bin,
+                cfg.host_invariants.probe_image(),
+            ),
+            work_root: cfg.work_root.clone(),
+            running: AtomicBool::new(false),
         });
         Self {
             cfg,
             selfupdate,
             host_view,
             update_wanted: AtomicBool::new(false),
+            fouled_retry,
             invariant_failures: Mutex::new(Vec::new()),
             network_probe: Arc::default(),
             tools_cache: probe::ToolsCache::default(),
@@ -251,6 +289,7 @@ impl Drone {
             guard_killed: Arc::default(),
             groups_without_docker,
             reported_version: Arc::default(),
+            ledger,
             client: Arc::new(client),
             host,
             exec,
@@ -313,27 +352,6 @@ impl Drone {
         ids
     }
 
-    /// Retry fouled slots no lease holds, so a drone whose every slot is
-    /// fouled recovers without a lease finishing.
-    async fn retry_fouled_slots(&self) {
-        if !self.slots.any_fouled() {
-            return;
-        }
-        let (slots, fs_ops, work_root) = (
-            Arc::clone(&self.slots),
-            Arc::clone(&self.fs_ops),
-            self.cfg.work_root.clone(),
-        );
-        if let Ok(cleared) =
-            tokio::task::spawn_blocking(move || slots.retry_fouled(fs_ops.as_ref(), &work_root))
-                .await
-        {
-            for i in cleared {
-                tracing::info!("slot {i} removed; leases may use it again");
-            }
-        }
-    }
-
     /// Remove leftovers of a previous run: no lease is held yet, so every
     /// lease directory and borg-labelled docker resource is stale.
     pub async fn startup_sweep(&self) {
@@ -344,6 +362,7 @@ impl Drone {
             Arc::clone(&self.fs_ops),
         );
         let wiper = self.credwipe.clone();
+        let retry = Arc::clone(&self.fouled_retry);
         let reported = Arc::clone(&self.reported_version);
         let swept = tokio::task::spawn_blocking(move || {
             // Set even when the binary cannot be hashed, so self-update,
@@ -352,7 +371,17 @@ impl Drone {
                 selfupdate::running_build_version()
                     .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
             );
-            let dirs = sweep_work_root(fs_ops.as_ref(), &work_root);
+            // A removal container a previous run left would go on deleting
+            // under the next lease: nothing is swept while one may exist.
+            let dirs = match retry.root.none_left_under(&work_root) {
+                Ok(()) => sweep_work_root(fs_ops.as_ref(), &work_root),
+                Err(why) => {
+                    tracing::warn!(
+                        "startup sweep skipped: a removal container of a previous run could not be confirmed gone: {why}"
+                    );
+                    Ok(cleanup::Sweep::default())
+                }
+            };
             let docker = cleanup_docker(exec.as_ref(), &docker, Scope::AnyLease);
             if let Some(w) = wiper {
                 w.wipe_job_home();
@@ -364,21 +393,28 @@ impl Drone {
             Ok((dirs, docker)) => {
                 tracing::info!(
                     "startup sweep: {:?} lease dirs, {} docker resources",
-                    dirs.map(|d| d.len()),
+                    dirs.as_ref().map(|d| d.removed.len()),
                     docker.removed.len()
                 );
+                for (name, why) in dirs.iter().flat_map(|d| &d.failed) {
+                    tracing::warn!("startup sweep could not remove {name}: {why}");
+                }
             }
             Err(e) => tracing::warn!("startup sweep failed: {e}"),
         }
         // A slot directory the sweep could not remove is fouled, so no lease
-        // fails on it; heartbeats retry it.
+        // fails on it. It is removed as root after the first heartbeat, not
+        // here: an updated drone that is still sweeping when the updater's
+        // health deadline passes is rolled back.
         for index in 0..self.slots.capacity() {
             if slot_dir(&self.cfg.work_root, index)
                 .symlink_metadata()
                 .is_ok()
             {
                 self.slots.foul(index);
-                tracing::warn!("startup sweep left slot {index}; fouled until it is removed");
+                tracing::warn!(
+                    "startup sweep left slot {index}; fouled until it is removed as root in the background"
+                );
             }
         }
     }
@@ -485,9 +521,12 @@ impl Drone {
             );
         }
         env_facts.capabilities = self.capability_cache.snapshot();
+        if let Some(ledger) = &self.ledger {
+            ledger.note_hostname(&capacity.hostname);
+        }
         let req = HeartbeatRequest {
             capacity,
-            caps: self.cfg.host_caps(),
+            caps: self.advertised_caps(),
             accepting,
             takes_leases: Some(self.cfg.accept_leases),
             active_leases: self.lease_ids(),
@@ -530,6 +569,11 @@ impl Drone {
             .blocked();
         self.measure_version().await;
         let defer = self.after_heartbeat(&req, resp.desired_version.as_deref());
+        if let Some(ledger) = &self.ledger {
+            // Local clients submit to the fleet only while this drone could
+            // be given the unit.
+            ledger.note_heartbeat(accepting && !defer, now);
+        }
         if let Some(credential) = resp.mirror_credential {
             self.caches.set_mirror_credential(credential);
         }
@@ -537,6 +581,18 @@ impl Drone {
             for id in resp.cancel_leases.iter().chain(&resp.cancel_units) {
                 if let Some(tx) = preempts.get(id) {
                     let _ = tx.send(true);
+                }
+            }
+        }
+        if let Some(ledger) = &self.ledger {
+            for r in &resp.lease_reserve {
+                if ledger.resize_placed(&r.lease_id, r.mem_mib) {
+                    tracing::info!(
+                        "lease {} now reserves {} here",
+                        r.lease_id,
+                        r.mem_mib
+                            .map_or("its class's memory".to_owned(), |m| format!("{m} MiB")),
+                    );
                 }
             }
         }
@@ -652,6 +708,32 @@ impl Drone {
         true
     }
 
+    /// The caps sent to the queen. With local admission on, the memory cap is
+    /// the local budget (or the owner's cap if lower) less what local tokens
+    /// hold: the queen cannot see those builds, so it is shown less room.
+    /// The per-class caps are how many of each class the budget holds (or
+    /// the owner's cap if lower): the queen charges a class by its own
+    /// table, which may be smaller than this host reserves for it.
+    ///
+    /// Caps only make a grant that does not fit yet rare. What keeps memory
+    /// from being promised twice is [`reserve_memory`].
+    fn advertised_caps(&self) -> crate::allocator::HostCaps {
+        let mut caps = self.cfg.host_caps();
+        if let Some(ledger) = &self.ledger {
+            let budget = ledger.budget().mem_budget_mib;
+            let cap = caps.max_mem_mib.map_or(budget, |owner| owner.min(budget));
+            // Never 0: the queen reads that as an invalid cap, not "full".
+            caps.max_mem_mib = Some(cap.saturating_sub(ledger.token_reserved_mib()).max(1));
+            for (class, fit) in ledger.budget().class_caps() {
+                caps.max_class_leases
+                    .entry(class)
+                    .and_modify(|owner| *owner = (*owner).min(fit))
+                    .or_insert(fit);
+            }
+        }
+        caps
+    }
+
     /// Admit `id` and give it a slot for its class, a cancel switch and the
     /// shared job machinery. `None` when it may not start now.
     fn claim(&self, id: &str, class: Class, unit: bool) -> Option<LeaseContext> {
@@ -673,6 +755,8 @@ impl Drone {
             return None;
         };
         Some(LeaseContext {
+            ledger: self.ledger.clone(),
+            class,
             cfg: Arc::clone(&self.cfg),
             host: Arc::clone(&self.host),
             cpu_meter: Arc::clone(&self.cpu_meter),
@@ -703,10 +787,23 @@ impl Drone {
         docker_usable: bool,
         disk_blocked: bool,
     ) -> Vec<crate::envcontract::InvariantFailure> {
+        // The drone's own state, not a probe of the host: reported even
+        // when the host checks are off.
+        let mut f: Vec<_> = invariants::slots(
+            self.slots.fouled_count(),
+            self.slots.capacity(),
+            &self.cfg.work_root,
+        )
+        .into_iter()
+        .collect();
         if !self.cfg.host_invariants.enabled {
-            return Vec::new();
+            return f;
         }
-        let mut f = invariants::fast_checks(self.host.as_ref(), docker_usable, disk_blocked);
+        f.extend(invariants::fast_checks(
+            self.host.as_ref(),
+            docker_usable,
+            disk_blocked,
+        ));
         if let Ok(p) = self.network_probe.lock()
             && let Some(n) = p.as_ref()
         {
@@ -923,6 +1020,7 @@ impl Drone {
         let reclaim_background = self.reclaimer.as_ref().map(reclaim::Reclaimer::spawn);
         let network_background = self.spawn_network_probe();
         let guard_background = self.spawn_memory_guard();
+        let admission_background = self.spawn_local_admission().await;
         let held = Arc::clone(&self.held);
         let credwipe_background = self
             .credwipe
@@ -945,9 +1043,11 @@ impl Drone {
                         self.fail_open(&mut tasks).await;
                     }
                     if tokio::time::Instant::now() < retry_at {
+                        // Slots are local: a queen that is away does not
+                        // hold their removal back.
+                        self.fouled_retry.kick();
                         continue;
                     }
-                    self.retry_fouled_slots().await;
                     match self.heartbeat_once(self.cfg.accept_leases, &mut tasks).await {
                         Ok(_) => {
                             failures = 0;
@@ -960,6 +1060,9 @@ impl Drone {
                             tracing::warn!("heartbeat failed ({failures} in a row), retrying in {wait}s: {e}");
                         }
                     }
+                    // After the heartbeat, never before the first one, and
+                    // not awaited (see `FouledRetry`).
+                    self.fouled_retry.kick();
                 }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 () = &mut shutdown => break,
@@ -1001,6 +1104,35 @@ impl Drone {
         if let Some(g) = guard_background {
             g.abort();
         }
+        if let Some(a) = admission_background {
+            a.abort();
+        }
+    }
+
+    /// Serve local tokens on `local_admission.socket`, when configured;
+    /// [`Self::run`] does this itself. A socket that cannot be served is
+    /// logged, not fatal: units still run and are still accounted, and
+    /// clients are told no drone answers.
+    pub async fn spawn_local_admission(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let ledger = self.ledger.as_ref()?;
+        let path = self.cfg.local_admission.socket.as_ref()?;
+        let served = admission::serve(
+            Arc::clone(ledger),
+            path,
+            Arc::clone(&self.host),
+            Duration::from_secs(self.cfg.max_job_secs),
+        )
+        .await;
+        match served {
+            Ok(task) => {
+                tracing::info!("local admission: serving tokens on {}", path.display());
+                Some(task)
+            }
+            Err(e) => {
+                tracing::error!("local admission: cannot serve {}: {e}", path.display());
+                None
+            }
+        }
     }
 }
 
@@ -1040,9 +1172,77 @@ struct LeaseContext {
     guard_killed: Arc<Mutex<HashSet<String>>>,
     /// The job user's groups without `docker` (see `docker_proxy`).
     groups_without_docker: Option<Vec<u32>>,
+    /// The host's reservations, with local admission on; the job takes its
+    /// own through [`reserve_memory`] before it starts.
+    ledger: Option<Arc<admission::Ledger>>,
+    /// The class the queen placed this job as.
+    class: Class,
     /// Dropped before `held`, so the slot is free whenever the id is.
     slot: SlotGuard,
     held: HeldGuard,
+}
+
+/// How a placed job's wait for its memory ended.
+enum Memory {
+    /// Reserved (or local admission is off): the job may start.
+    Held(Option<admission::Reservation>),
+    /// The drone is shutting down.
+    Aborted,
+    /// The queen cancelled or preempted the job while it waited.
+    Cancelled,
+}
+
+/// Take the job's memory reservation (`queen_mib` when the queen sized the
+/// lease by its job, so both hold the same number; else this host's own for
+/// the class), waiting for it if a local token or a
+/// larger reservation than the queen assumed has the room. The job is
+/// already acknowledged (it is in `held`), so the queen sees it as started
+/// and counts no failed attempt; it simply has not begun to build. While it
+/// waits no local token is granted, and `on_wait` is told why once.
+async fn reserve_memory(
+    ctx: &LeaseContext,
+    id: &str,
+    label: &str,
+    queen_mib: Option<u64>,
+    on_wait: impl FnOnce(&admission::Blocked),
+) -> Memory {
+    let Some(ledger) = &ctx.ledger else {
+        return Memory::Held(None);
+    };
+    let now = || time::OffsetDateTime::now_utc().unix_timestamp();
+    let blocked = match ledger.reserve_placed_sized(id, ctx.class, queen_mib, label, now()) {
+        Ok(reservation) => return Memory::Held(Some(reservation)),
+        Err(blocked) => blocked,
+    };
+    tracing::info!("{id} ({}) waits for memory: {blocked}", ctx.class);
+    on_wait(&blocked);
+    let _waiting = ledger.placed_waiter(id);
+    loop {
+        // Each arm is cancel-safe: a sleep, and two watch receivers that are
+        // cloned per pass and only read.
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = units::raised(ctx.abort.clone()) => return Memory::Aborted,
+            () = units::raised(ctx.preempt.clone()) => return Memory::Cancelled,
+        }
+        if let Ok(reservation) = ledger.reserve_placed_sized(id, ctx.class, queen_mib, label, now())
+        {
+            return Memory::Held(Some(reservation));
+        }
+    }
+}
+
+/// The OOM kill count of the drone's container, when `watch` says this lease
+/// has to go by it; see [`memlimit::container_oom_kills`].
+async fn container_ooms(ctx: &LeaseContext, watch: bool) -> Option<u64> {
+    if !watch {
+        return None;
+    }
+    let host = Arc::clone(&ctx.host);
+    tokio::task::spawn_blocking(move || memlimit::container_oom_kills(host.as_ref()))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Sample the host for this lease's diagnostics. Never fails the lease.
@@ -1075,9 +1275,55 @@ async fn sample_host(ctx: &LeaseContext) -> Option<crate::hostdiag::HostSample> 
     .ok()
 }
 
+/// The removal of fouled slots as root (see [`RootRemover`]). It runs
+/// beside the heartbeats and the leases, never inside them, and one at a
+/// time: emptying a slot through Docker can take minutes, a drone that
+/// misses heartbeats has its running work requeued, an updated drone that
+/// has not heartbeated within the updater's health deadline is rolled back,
+/// and a unit whose result waits on it is failed as overdue by the queen
+/// while its client reruns the work.
+struct FouledRetry {
+    slots: Arc<Slots>,
+    fs_ops: Arc<dyn FsOps>,
+    root: RootRemover,
+    work_root: std::path::PathBuf,
+    running: AtomicBool,
+}
+
+impl FouledRetry {
+    /// Start a retry of the fouled slots no lease holds, unless there is
+    /// nothing to retry or one is running. Returns at once.
+    fn kick(self: &Arc<Self>) {
+        if !self.slots.any_fouled() || self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        /// Lets the next kick start a retry, also after a panic.
+        struct Done(Arc<FouledRetry>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.running.store(false, Ordering::SeqCst);
+            }
+        }
+        let done = Done(Arc::clone(self));
+        tokio::task::spawn_blocking(move || {
+            let retry = &done.0;
+            let cleared = retry.slots.retry_fouled(
+                retry.fs_ops.as_ref(),
+                Some(&retry.root),
+                &retry.work_root,
+            );
+            for i in cleared {
+                tracing::info!("slot {i} removed; leases may use it again");
+            }
+        });
+    }
+}
+
 /// Remove what the lease or unit `id` left: its docker resources, its slot
 /// directory and, when it is the last job running, the job user's
-/// credentials.
+/// credentials. The result is reported after this, so it does only what the
+/// job user can do quickly: a slot it cannot remove is fouled, and the retry
+/// beside the next heartbeat removes it as root.
 async fn cleanup_slot(ctx: &LeaseContext, id: &str) {
     let index = ctx.slot.index();
     let slots = Arc::clone(ctx.slot.slots());
@@ -1093,29 +1339,23 @@ async fn cleanup_slot(ctx: &LeaseContext, id: &str) {
     // when this is the last lease running.
     let last_lease = ctx.held.held.lock().is_ok_and(|h| h.len() <= 1);
     let wiper = ctx.credwipe.clone().filter(|_| last_lease);
-    let retry_slots = Arc::clone(&slots);
     let cleaned = tokio::task::spawn_blocking(move || {
         let docker = cleanup_docker(exec.as_ref(), &docker, Scope::Lease(&owned_id));
-        let dir = remove_lease_dir(fs_ops.as_ref(), &work_root, &slot_name);
-        // This lease still holds its own slot, so the retry skips it.
-        let cleared = retry_slots.retry_fouled(fs_ops.as_ref(), &work_root);
+        let dir = remove_lease_dir(fs_ops.as_ref(), None, &work_root, &slot_name);
         if let Some(w) = wiper {
             w.wipe_job_home();
         }
-        (dir, docker, cleared)
+        (dir, docker)
     })
     .await;
     match cleaned {
-        Ok((dir, docker, cleared)) => {
-            for i in cleared {
-                tracing::info!("slot {i} removed; leases may use it again");
-            }
+        Ok((dir, docker)) => {
             match dir {
                 Ok(_) => slots.clear(index),
                 Err(e) => {
                     slots.foul(index);
                     tracing::warn!(
-                        "lease {id} work dir cleanup failed: {e}; slot {index} fouled, no lease takes it until it is removed"
+                        "lease {id} work dir cleanup failed: {e}; slot {index} fouled, no lease takes it until it is removed as root in the background"
                     );
                 }
             }
@@ -1218,6 +1458,20 @@ async fn start_docker_endpoint(
 async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
     // Held for the whole lease: cache garbage collection waits for it.
     let lease_guard = ctx.caches.begin_lease().await;
+    // The runner starts once the lease's memory is reserved. A shutdown or a
+    // preemption while it waits falls through: the runner start below sees
+    // the same switches and ends the lease the usual way.
+    let reserved = reserve_memory(
+        &ctx,
+        &grant.lease_id,
+        "runner lease",
+        grant.reserve_mem_mib,
+        |_| {},
+    );
+    let _memory = match reserved.await {
+        Memory::Held(reservation) => reservation,
+        Memory::Aborted | Memory::Cancelled => None,
+    };
     // Refresh stale git mirrors and learn the shared cache environment. Cache
     // trouble never blocks a job; it just runs without the speedup.
     let slot = ctx.slot.index();
@@ -1236,6 +1490,10 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
     if cgroup.is_some() {
         memlimit::add_git_threads(&mut extra_env, grant.memory.as_ref());
     }
+    // A lease with no cgroup of its own cannot read whether an OOM kill was
+    // its job's; it watches the container's count while it runs instead.
+    let watch_container = cgroup.is_none();
+    let ooms_before = container_ooms(&ctx, watch_container).await;
     let endpoint = start_docker_endpoint(&ctx, &grant, slot, cgroup.as_ref()).await;
     // With docker_proxy on, a job reaches dockerd only through its endpoint;
     // when the endpoint could not start, only a job whose scope has host
@@ -1273,6 +1531,14 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
     )
     .await;
     let host_end = sample_host(&ctx).await;
+    let host_oom =
+        memlimit::container_oom_during(ooms_before, container_ooms(&ctx, watch_container).await);
+    if host_oom {
+        tracing::warn!(
+            "lease {}: a process in this drone's container was OOM-killed while it ran",
+            grant.lease_id
+        );
+    }
     ctx.oom_order.release(&grant.lease_id);
     let guard_killed = ctx
         .guard_killed
@@ -1312,6 +1578,7 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
             telemetry: None,
             preempted: o.preempted,
             oom_killed: o.oom_killed || guard_killed,
+            host_oom,
             host,
         },
         Err(e) => {
@@ -1323,6 +1590,7 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
                 telemetry: None,
                 preempted: false,
                 oom_killed: false,
+                host_oom,
                 host,
             }
         }
@@ -1482,6 +1750,7 @@ mod disk_tests {
             expires_at: i64::MAX,
             min_free_disk_bytes: None,
             memory: None,
+            reserve_mem_mib: None,
         });
         let mut tasks = JoinSet::new();
         drone.fail_open(&mut tasks).await;
@@ -1503,6 +1772,7 @@ mod disk_tests {
             expires_at: i64::MAX,
             min_free_disk_bytes: floor,
             memory: None,
+            reserve_mem_mib: None,
         }
     }
 
@@ -1634,5 +1904,162 @@ mod network_probe_tests {
         // configured interval.
         assert_eq!(round().await, Duration::from_secs(s.interval_secs));
         assert!(checks().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fouled_slot_tests {
+    use super::*;
+    use crate::secret::Secret;
+
+    struct NoHost;
+    impl Host for NoHost {
+        fn read_to_string(&self, _: &Path) -> Option<String> {
+            None
+        }
+        fn exists(&self, _: &Path) -> bool {
+            false
+        }
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn os(&self) -> &'static str {
+            "linux"
+        }
+        fn arch(&self) -> &'static str {
+            "x86_64"
+        }
+        fn available_parallelism(&self) -> Option<u32> {
+            Some(8)
+        }
+    }
+
+    fn drone(work_root: &Path, host_invariants: bool) -> Drone {
+        let cfg = DroneConfig::from_json(
+            &serde_json::json!({
+                "queen_url": "http://127.0.0.1:1",
+                "allow_insecure": true,
+                "runner_dir": "/runner",
+                "work_root": work_root,
+                "cache_root": "/cache",
+                "slots": 2,
+                "reclaim": {"enabled": false},
+                "host_invariants": {"enabled": host_invariants},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let client = QueenClient::new(&cfg, Secret::new("test".to_owned())).unwrap();
+        let exec: Arc<dyn Exec> = Arc::new(cleanup::testing::FakeExec::default());
+        Drone::new(cfg, client, Arc::new(NoHost), exec)
+    }
+
+    #[tokio::test]
+    async fn a_drone_with_every_slot_fouled_reports_the_slots_invariant() {
+        // build-heavy-1 on 2026-12-01: 16 of 16 slots fouled, and the only
+        // sign was "no free slot" in its own log every ten seconds.
+        for host_invariants in [true, false] {
+            let drone = drone(Path::new("/work"), host_invariants);
+            let checks = || {
+                drone
+                    .host_invariant_failures(false, false)
+                    .into_iter()
+                    .map(|f| f.check)
+                    .collect::<Vec<_>>()
+            };
+            assert!(checks().is_empty());
+            drone.slots.foul(1);
+            assert!(checks().is_empty(), "slot 0 still takes leases");
+            drone.slots.foul(0);
+            assert_eq!(checks(), ["slots"], "host_invariants {host_invariants}");
+            drone.slots.clear(1);
+            assert!(checks().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_retry_frees_fouled_slots_without_being_awaited() {
+        let work = tempfile::tempdir().unwrap();
+        let drone = drone(work.path(), true);
+        for index in 0..2 {
+            std::fs::create_dir_all(slot_dir(work.path(), index).join("_work")).unwrap();
+            drone.slots.foul(index);
+        }
+        drone.fouled_retry.kick();
+        // A second heartbeat while the first retry runs starts no other.
+        drone.fouled_retry.kick();
+        wait_for_retry(&drone).await;
+        assert_eq!(drone.slots.fouled_count(), 0);
+        assert!(!slot_dir(work.path(), 0).exists());
+        assert!(!slot_dir(work.path(), 1).exists());
+    }
+
+    async fn wait_for_retry(drone: &Drone) {
+        for _ in 0..500 {
+            if !drone.fouled_retry.running.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the retry never finished");
+    }
+
+    /// A drone on a host whose slot 0 holds root-owned files.
+    fn fouled_drone(work: &Path) -> (Drone, Arc<cleanup::root_owned::Host>) {
+        let host = cleanup::root_owned::Host::fouled();
+        let mut drone = drone(work, true);
+        std::fs::create_dir_all(slot_dir(work, 0).join("_work/_tool/node")).unwrap();
+        drone.exec = Arc::clone(&host) as Arc<dyn Exec>;
+        drone.fs_ops = Arc::clone(&host) as Arc<dyn FsOps>;
+        drone.fouled_retry = Arc::new(FouledRetry {
+            slots: Arc::clone(&drone.slots),
+            fs_ops: Arc::clone(&drone.fs_ops),
+            root: host.remover(),
+            work_root: work.to_owned(),
+            running: AtomicBool::new(false),
+        });
+        (drone, host)
+    }
+
+    #[tokio::test]
+    async fn the_startup_sweep_starts_no_container_and_the_retry_after_it_does() {
+        // An updated drone has two minutes to heartbeat before the updater
+        // rolls it back, and one removal as root may take five: the sweep
+        // only fouls the slot, and the removal runs beside the heartbeats.
+        let work = tempfile::tempdir().unwrap();
+        let (drone, host) = fouled_drone(work.path());
+        drone.startup_sweep().await;
+        assert!(host.runs().is_empty(), "no container before a heartbeat");
+        assert_eq!(drone.slots.fouled_idle(), [0]);
+        assert!(slot_dir(work.path(), 0).exists());
+
+        drone.fouled_retry.kick();
+        wait_for_retry(&drone).await;
+        assert_eq!(host.runs().len(), 1);
+        assert_eq!(drone.slots.fouled_count(), 0);
+        assert!(!slot_dir(work.path(), 0).exists());
+    }
+
+    #[tokio::test]
+    async fn a_lease_cleanup_fouls_the_slot_and_leaves_root_removal_to_the_retry() {
+        // A unit's result is reported after its cleanup, and the queen
+        // fails a unit whose result is overdue: no container in the cleanup.
+        let work = tempfile::tempdir().unwrap();
+        let (drone, host) = fouled_drone(work.path());
+        // Another slot fouled earlier is not retried inside the cleanup.
+        std::fs::create_dir_all(slot_dir(work.path(), 1)).unwrap();
+        drone.slots.foul(1);
+        let ctx = drone.claim("0123456789ab", Class::Heavy, false).unwrap();
+        assert_eq!(ctx.slot.index(), 0);
+        cleanup_slot(&ctx, "0123456789ab").await;
+        assert!(host.runs().is_empty(), "no container in a lease's cleanup");
+        assert!(slot_dir(work.path(), 1).exists());
+        drop(ctx);
+        assert_eq!(drone.slots.fouled_idle(), [0, 1]);
+
+        drone.fouled_retry.kick();
+        wait_for_retry(&drone).await;
+        assert_eq!(drone.slots.fouled_count(), 0);
+        assert_eq!(host.runs().len(), 1, "slot 1 needed no root");
     }
 }

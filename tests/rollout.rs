@@ -1,6 +1,7 @@
 use crate::support;
 
 use borg::classes::{Class, Scope};
+use borg::drone::selfupdate::{Plan, plan};
 use borg::rollout::{Phase, RolloutState};
 use borg::store::{LeaseRow, LeaseStatus};
 use borg::telemetry::{Conclusion, FailureClass, JobTelemetry};
@@ -52,13 +53,18 @@ impl Rig {
 
     /// Heartbeat as `d` running `version`; returns the response.
     async fn beat(&self, d: &str, version: &str) -> Value {
+        self.beat_as(d, version, true).await
+    }
+
+    /// Heartbeat as `d` running `version`, taking new work or not (a drone
+    /// told another version reports that it takes none while it holds jobs).
+    async fn beat_as(&self, d: &str, version: &str, accepting: bool) -> Value {
         let mut cap = serde_json::to_value(support::capacity()).unwrap();
         if d.starts_with('m') {
             cap["os"] = json!("macos");
         }
-        self.h
-            .heartbeat_with(self.token(d), json!({"capacity": cap, "version": version}))
-            .await
+        let body = json!({"capacity": cap, "version": version, "accepting": accepting});
+        self.h.heartbeat_with(self.token(d), body).await
     }
 
     async fn desired(&self, d: &str, running: &str) -> Option<String> {
@@ -81,6 +87,7 @@ impl Rig {
             state: LeaseStatus::Done,
             created_at: 0,
             expires_at: 0,
+            reserve_mib: None,
         };
         let t = JobTelemetry {
             job_name: "job".into(),
@@ -253,6 +260,8 @@ async fn a_rollout_gives_the_canary_its_full_update_window_after_the_lease_drain
     let mut cfg = gated();
     cfg["rollout"]["canary_oses"] = json!(["linux"]);
     let r = Rig::new(cfg).await;
+    // l1 is chosen while idle, then picks up a job before it hears.
+    r.tick(0).await;
     let runner = "borg-l1-draining";
     r.h.state().runners.push(json!({
         "id": 91, "name": runner, "status": "online", "busy": true, "labels": []
@@ -271,6 +280,7 @@ async fn a_rollout_gives_the_canary_its_full_update_window_after_the_lease_drain
             state: LeaseStatus::Running,
             created_at: r.base,
             expires_at: r.base + 900,
+            reserve_mib: None,
         })
         .await
         .unwrap();
@@ -303,6 +313,7 @@ async fn a_rollout_gives_the_canary_its_full_update_window_after_the_lease_drain
             state: LeaseStatus::Standby,
             created_at: r.base + 302,
             expires_at: r.base + 900,
+            reserve_mib: None,
         })
         .await
         .unwrap();
@@ -330,6 +341,8 @@ async fn a_canary_running_a_work_unit_is_busy_until_the_unit_finishes() {
     }))
     .unwrap();
     let store = r.h.queen.store();
+    // l1 is chosen while idle, then is leased the unit before it hears.
+    r.tick(0).await;
     store
         .submit_unit(&submit, "agent", "u-build", 3600, 0, r.base)
         .await
@@ -455,6 +468,9 @@ async fn a_new_queen_finishes_the_persisted_rollout_before_starting_its_own() {
         update_started_at: Default::default(),
         drain_started_at: Default::default(),
         cordoned: Vec::new(),
+        canary_replacements: Default::default(),
+        canary_idle_tried: Vec::new(),
+        released: Default::default(),
         halted_reason: None,
     };
     r.h.queen
@@ -524,6 +540,9 @@ async fn a_queen_that_just_started_does_not_halt_a_rollout_for_drones_it_could_n
         update_started_at: Default::default(),
         drain_started_at: Default::default(),
         cordoned: Vec::new(),
+        canary_replacements: Default::default(),
+        canary_idle_tried: Vec::new(),
+        released: Default::default(),
         halted_reason: None,
     };
     r.h.queen
@@ -612,6 +631,8 @@ async fn a_told_drone_still_busy_after_the_drain_timeout_is_granted_nothing_new(
     cfg["rollout"]["canary_oses"] = json!(["linux"]);
     cfg["rollout"]["drain_timeout_secs"] = json!(120);
     let r = Rig::new(cfg).await;
+    // l1 is chosen while idle, then picks up a job before it hears.
+    r.tick(0).await;
     let runner = "borg-l1-busy";
     r.h.state().runners.push(json!({
         "id": 93, "name": runner, "status": "online", "busy": true, "labels": []
@@ -628,6 +649,7 @@ async fn a_told_drone_still_busy_after_the_drain_timeout_is_granted_nothing_new(
         state,
         created_at: at,
         expires_at: at + 900,
+        reserve_mib: None,
     };
     let mut running = lease("busy", "l1", LeaseStatus::Running, None, r.base);
     running.runner_name = runner.into();
@@ -654,4 +676,209 @@ async fn a_told_drone_still_busy_after_the_drain_timeout_is_granted_nothing_new(
     assert!(l1["cancel_leases"].as_array().unwrap().is_empty());
     let l2 = r.beat("l2", "1.0.0").await;
     assert_eq!(l2["leases"].as_array().unwrap().len(), 1, "{l2}");
+}
+
+/// A running light PR lease `id` on `drone`, started at `at`, its runner
+/// online and busy.
+async fn hold_lease(r: &Rig, id: &str, drone: &str, runner_id: u64, at: i64) -> String {
+    let runner = format!("borg-{drone}-{id}");
+    r.h.state().runners.push(json!({
+        "id": runner_id, "name": runner, "status": "online", "busy": true, "labels": []
+    }));
+    let lease = LeaseRow {
+        runner_name: runner.clone(),
+        runner_id,
+        state: LeaseStatus::Running,
+        created_at: at,
+        expires_at: at + 900,
+        ..LeaseRow::new(id, drone, Class::Light, Scope::Pr)
+    };
+    r.h.queen.store().insert_lease(&lease).await.unwrap();
+    runner
+}
+
+fn lease_states(leases: &[LeaseRow]) -> Vec<(&str, LeaseStatus)> {
+    leases.iter().map(|l| (l.id.as_str(), l.state)).collect()
+}
+
+#[tokio::test]
+async fn a_canary_stuck_on_a_long_lease_is_released_and_takes_work_again() {
+    // 2026-12-01: the Linux canary held a six-hour mutation-testing lease.
+    // The rollout waited 80 minutes on it, cordoned, with its other slots
+    // idle and a hundred light jobs queued.
+    let mut cfg = gated();
+    cfg["rollout"]["canary_oses"] = json!(["linux"]);
+    cfg["rollout"]["drain_timeout_secs"] = json!(120);
+    cfg["rollout"]["canary_stuck_secs"] = json!(300);
+    let mut r = Rig::new(cfg).await;
+    // l1 runs a build that a superseded rollout left it on: neither the
+    // target nor the version a halt rolls back to.
+    const OWN: &str = "1.5.0";
+    r.beat("l1", OWN).await;
+    r.tick(0).await;
+    hold_lease(&r, "mutants", "l1", 94, r.base).await;
+    r.tick(1).await;
+    // Told the target while it holds a job, it drains: it takes no new work.
+    let told = r.beat_as("l1", OWN, true).await;
+    assert_eq!(told["desired_version"], "2.0.0", "{told}");
+    assert_eq!(plan(Some("2.0.0"), OWN, 1), Plan::FinishJobsFirst);
+    r.beat_as("l1", OWN, false).await;
+
+    // Cordoned after the drain timeout, and still the canary at the bound.
+    r.tick(301).await;
+    let gate = r.h.status().await["rollout"]["gate"].clone();
+    assert_eq!(gate["state"]["canaries"], json!(["l1"]), "{gate}");
+    assert_eq!(gate["state"]["cordoned"], json!(["l1"]), "{gate}");
+    assert!(
+        r.h.metrics()
+            .await
+            .contains("borg_rollout_canary_replacements{reason=\"stuck\"} 0")
+    );
+
+    // Past it l2, which holds nothing, is the canary and l1 is released.
+    r.tick(302).await;
+    let status = r.h.status().await;
+    let gate = &status["rollout"]["gate"];
+    assert_eq!(gate["state"]["phase"], "canary", "{gate}");
+    assert_eq!(gate["state"]["canaries"], json!(["l2"]), "{gate}");
+    assert_eq!(gate["state"]["members"], json!(["l2"]), "{gate}");
+    assert!(gate["state"].get("cordoned").is_none(), "{gate}");
+    assert_eq!(gate["state"]["canary_replacements"], json!({"stuck": 1}));
+    let log = status["rollout"]["log"].to_string();
+    assert!(
+        log.contains("canary l1 still holds work 300s") && log.contains("reason stuck"),
+        "{log}"
+    );
+    let metrics = r.h.metrics().await;
+    assert!(
+        metrics.contains("borg_rollout_canary_replacements{reason=\"stuck\"} 1"),
+        "{metrics}"
+    );
+
+    // l1 is told to keep the version it runs, not the rollback version, so
+    // it stops draining; its running job was never cancelled.
+    let pending = LeaseRow {
+        jit_config: Some(borg::secret::Secret::new("jit")),
+        created_at: r.base + 302,
+        expires_at: r.base + 1200,
+        ..LeaseRow::new("next", "l1", Class::Light, Scope::Pr)
+    };
+    r.h.queen.store().insert_lease(&pending).await.unwrap();
+    assert_eq!(gate["state"]["released"], json!({"l1": OWN}), "{gate}");
+    // The heartbeat that tells it so is still a draining drone's: it said it
+    // takes nothing, and is granted nothing.
+    let hears = r.beat_as("l1", OWN, false).await;
+    assert_eq!(hears["desired_version"], OWN, "{hears}");
+    assert_eq!(hears["leases"], json!([]), "{hears}");
+    assert!(hears["cancel_leases"].as_array().unwrap().is_empty());
+    // With that answer the drone, still holding its job, leaves drain mode
+    // (told the rollback version it would not), and its next heartbeat is
+    // granted the waiting lease.
+    let desired = hears["desired_version"].as_str();
+    assert_eq!(plan(desired, OWN, 1), Plan::Stay);
+    assert_eq!(plan(Some("1.0.0"), OWN, 1), Plan::FinishJobsFirst);
+    let l1 = r.beat_as("l1", OWN, true).await;
+    assert_eq!(l1["desired_version"], OWN, "{l1}");
+    assert_eq!(l1["leases"].as_array().unwrap().len(), 1, "{l1}");
+    assert!(l1["cancel_leases"].as_array().unwrap().is_empty(), "{l1}");
+    let active = r.h.queen.store().active_leases().await.unwrap();
+    assert!(
+        lease_states(&active).contains(&("mutants", LeaseStatus::Running)),
+        "{:?}",
+        lease_states(&active)
+    );
+    assert!(r.h.state().cancelled.is_empty());
+    assert!(r.h.state().deleted.is_empty());
+
+    // The rollout moves on with l2 while l1's job is still running.
+    assert_eq!(r.desired("l2", "1.0.0").await.as_deref(), Some("2.0.0"));
+    r.beat("l2", "2.0.0").await;
+    r.job("l2", 310, true).await;
+    r.job("l2", 311, true).await;
+    r.tick(320).await;
+    assert_eq!(r.phase().await, "wave");
+    let active = r.h.queen.store().active_leases().await.unwrap();
+    assert!(lease_states(&active).contains(&("mutants", LeaseStatus::Running)));
+}
+
+/// The workflow of run 1, as the runs listing reports it.
+const WORKFLOW: u64 = 4100;
+
+#[tokio::test]
+async fn the_canary_is_the_drone_whose_job_usually_ends_soonest() {
+    let mut cfg = gated();
+    cfg["rollout"]["canary_oses"] = json!(["linux"]);
+    let r = Rig::new(cfg).await;
+    let store = r.h.queen.store();
+    // What the queen has seen these jobs take: hours, and a minute.
+    for (n, (job, secs)) in [("mutants", 20_000), ("lint", 60)].into_iter().enumerate() {
+        for i in 0..3 {
+            let done = LeaseRow {
+                state: LeaseStatus::Running,
+                ..LeaseRow::new(&format!("{job}-{i}"), "m1", Class::Light, Scope::Pr)
+            };
+            let t = JobTelemetry {
+                job_name: job.into(),
+                repo: "example-org/app".into(),
+                run_id: 100 + (n as u64) * 10 + i,
+                conclusion: Conclusion::Success,
+                failure_class: FailureClass::Unknown,
+                queue_wait_secs: None,
+                steps: vec![],
+            };
+            store
+                .record_telemetry(&done, &t, secs, r.base - 3600)
+                .await
+                .unwrap();
+            // The finished lease itself, with the job the queen recorded on
+            // it: a job is told from another by its workflow, not its name.
+            store.insert_lease(&done).await.unwrap();
+            let result = borg::store::LeaseResult {
+                exit_code: 0,
+                duration_secs: secs,
+                peak_rss_mib: Some(500),
+                oom_killed: false,
+            };
+            store
+                .finish_lease(&done.id, "m1", &result, r.base - 3600)
+                .await
+                .unwrap();
+            store
+                .set_lease_job(&done.id, "example-org/app", (Some(WORKFLOW), None), job)
+                .await
+                .unwrap();
+        }
+    }
+    r.h.state().run_workflows.insert(1, WORKFLOW);
+    // Both Linux drones are busy: l1 half an hour into the long job, l2 just
+    // starting the short one.
+    let started = OffsetDateTime::from_unix_timestamp(r.base)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    r.h.state().queued_runs.push(1);
+    for (id, drone, runner_id, job, at) in [
+        ("long", "l1", 95, "mutants", r.base - 1800),
+        ("short", "l2", 96, "lint", r.base),
+    ] {
+        let runner = hold_lease(&r, id, drone, runner_id, at).await;
+        r.h.state().jobs.push(json!({
+            "id": runner_id, "run_id": 1, "name": job, "status": "in_progress",
+            "labels": ["borg-ci-light-pr"], "created_at": started, "started_at": started,
+            "runner_id": runner_id, "runner_name": runner
+        }));
+    }
+    r.tick(0).await;
+    let gate = r.h.status().await["rollout"]["gate"].clone();
+    assert_eq!(gate["state"]["canaries"], json!(["l2"]), "{gate}");
+    assert_eq!(r.desired("l1", "1.0.0").await.as_deref(), Some("1.0.0"));
+    assert_eq!(r.desired("l2", "1.0.0").await.as_deref(), Some("2.0.0"));
+    let active = store.active_leases().await.unwrap();
+    assert_eq!(
+        lease_states(&active),
+        [
+            ("long", LeaseStatus::Running),
+            ("short", LeaseStatus::Running)
+        ]
+    );
 }

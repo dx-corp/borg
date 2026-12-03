@@ -18,7 +18,7 @@ use crate::allocator::{
     ActiveLease, AllocatorInput, Demand, Grant, LeaseState, PlacementDecision, QueueAge,
     Reservation, allocate_reserved,
 };
-use crate::classes::{Class, Classes, disk_labels_mib, parse_disk_label};
+use crate::classes::{Class, Classes, parse_disk_label};
 use crate::github::QueuedJob;
 
 /// `Queen::summarize` of some jobs: its queue, demand, ages and families.
@@ -117,15 +117,9 @@ pub(super) fn place<Q, F>(
         let held: Vec<ActiveLease> = placed
             .grants
             .iter()
-            .map(|g| ActiveLease {
-                drone_id: g.drone_id.clone(),
-                class: g.class,
-                scope: g.scope,
-                // Not started: holds its room and the group's disk floor,
-                // in this tick's class pass and, from its labels, after.
-                state: LeaseState::Held,
-                disk_mib: disk_labels_mib(&g.labels),
-            })
+            // Not started: holds its room and the group's disk floor, in
+            // this tick's class pass and, from its labels, after.
+            .map(|g| ActiveLease::of_grant(g, LeaseState::Held))
             .collect();
         super::spend_bids(&mut input.drones, &held);
         input.leases.extend(held);
@@ -247,6 +241,7 @@ mod tests {
 
     fn job(id: u64, labels: &[&str]) -> QueuedJob {
         QueuedJob {
+            workflow_id: None,
             id,
             repo: "dx-corp/mono".to_owned(),
             name: format!("job {id}"),
@@ -369,6 +364,7 @@ mod tests {
             admission: None,
             pr_turn: crate::allocator::PrTurn::default(),
             larger_hold: crate::allocator::LargerHold::default(),
+            mint_mem_mib: Default::default(),
         };
         let (mut grants, _) = place(&groups, &mut input, &[], summarize);
         grants.extend(allocate_reserved(&input, &[]).grants);
@@ -415,7 +411,8 @@ mod tests {
             class,
             scope,
             state,
-            disk_mib: disk_labels_mib(&labels),
+            disk_mib: crate::classes::disk_labels_mib(&labels),
+            mem_mib: None,
         }
     }
 

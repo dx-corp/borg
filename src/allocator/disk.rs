@@ -4,7 +4,7 @@
 //! the same [`DiskLedger`]: the drone's last free reading, less what each
 //! lease on it holds, must still cover what the new start needs.
 
-use super::{ActiveLease, DroneState, LeaseState, free_room, free_slots};
+use super::{ActiveLease, DroneState, LeaseState, MintMem, class_mint_spec, free_room, free_slots};
 use crate::classes::{Class, Classes};
 use crate::envcontract::ContractSettings;
 
@@ -130,13 +130,20 @@ impl DiskLedger {
 /// Whole leases of `class` that `drone` can start now beside `held`: what its
 /// memory, vCPU and caps leave ([`free_slots`]), and no more than its disk
 /// admits. `/status`, its metrics and standby yielding count room with this.
+///
+/// A new lease is sized by `mint` where it names the class
+/// ([`class_mint_spec`]); a
+/// drone whose whole budget is under the class size still hosts none.
 pub(crate) fn admissible_slots(
     drone: &DroneState,
     held: &[ActiveLease],
     class: Class,
-    classes: &Classes,
+    (classes, mint): (&Classes, &MintMem),
 ) -> u32 {
+    if drone.mem_mib < classes.spec(class).mem_mib {
+        return 0;
+    }
     let room = free_room(drone, held, classes);
-    free_slots(drone, &room, class, classes.spec(class))
+    free_slots(drone, &room, class, &class_mint_spec(classes, mint, class))
         .min(DiskLedger::new(drone, held).slots(drone.disk_need(class)))
 }

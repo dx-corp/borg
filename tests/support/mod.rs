@@ -58,6 +58,13 @@ pub struct MockState {
     /// Queen jobs listings of these runs answer with this status instead.
     pub jobs_fail_runs: HashMap<u64, u16>,
     pub jobs: Vec<Value>,
+    /// Jobs of earlier attempts and of runs that have ended: listed only
+    /// when a run's jobs are asked for with `filter=all`, by `run_id`.
+    pub past_jobs: Vec<Value>,
+    /// Jobs listings asked for with `filter=all`, by run.
+    pub all_attempts_requests: Vec<u64>,
+    /// The workflow id the runs listing reports per run.
+    pub run_workflows: HashMap<u64, u64>,
     pub runners: Vec<Value>,
     pub mints: Vec<Value>,
     pub deleted: Vec<u64>,
@@ -301,10 +308,10 @@ async fn runs(
     }
     check_token(&h)?;
     let ids: Vec<Value> = if q.get("status").map(String::as_str) == Some("queued") {
-        lock(&s)
-            .queued_runs
+        let st = lock(&s);
+        st.queued_runs
             .iter()
-            .map(|id| json!({"id": id}))
+            .map(|id| json!({"id": id, "workflow_id": st.run_workflows.get(id)}))
             .collect()
     } else {
         vec![]
@@ -316,6 +323,7 @@ async fn jobs(
     State(s): State<Shared>,
     h: HeaderMap,
     Path((_o, _r, run)): Path<(String, String, u64)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::response::IntoResponse as _;
     // The janitor reads a run's jobs with its own token; queen jobs carry no run_id.
@@ -338,11 +346,21 @@ async fn jobs(
         return Err(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
     }
     let by_run = janitor || state.jobs_by_run;
+    let every_attempt = q.get("filter").map(String::as_str) == Some("all");
+    if every_attempt {
+        state.all_attempts_requests.push(run);
+    }
     let jobs: Vec<_> = state
         .jobs
         .iter()
         .filter(|job| !state.hide_completed_jobs || job["status"] != "completed")
         .filter(|job| !by_run || job["run_id"] == run)
+        .chain(
+            state
+                .past_jobs
+                .iter()
+                .filter(|job| every_attempt && job["run_id"] == run),
+        )
         .cloned()
         .collect();
     let body = json!({"jobs": jobs});
@@ -1114,6 +1132,7 @@ impl Harness {
                 state: LeaseStatus::Running,
                 created_at: at,
                 expires_at: at + 600,
+                reserve_mib: None,
             })
             .await
             .unwrap();

@@ -151,6 +151,7 @@ mod tests {
                 state: LeaseStatus::Pending,
                 created_at: 1,
                 expires_at: 100,
+                reserve_mib: None,
             })
             .await
             .unwrap();

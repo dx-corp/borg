@@ -1,6 +1,7 @@
 //! HTTP endpoints for work units; see [`crate::units`].
 //!
-//! Clients (bearer: client token): `POST /v1/units`, `GET /v1/units/{id}`,
+//! Clients (bearer: client token): `POST /v1/units`, `POST /v1/units/reuse`,
+//! `GET /v1/units/{id}`,
 //! `GET /v1/units/{id}/log?from=N&wait=S`, `POST /v1/units/{id}/cancel`.
 //! Drones (bearer: drone token): `POST /v1/units/{id}/log?offset=N`,
 //! `GET /v1/units/{id}/bundle` and `POST /v1/units/{id}/result`; units reach
@@ -34,6 +35,7 @@ const READ_CHUNK: usize = 256 * 1024;
 pub fn routes() -> Router<Arc<Queen>> {
     Router::new()
         .route("/v1/units", post(submit))
+        .route("/v1/units/reuse", post(reuse))
         .route("/v1/units/{id}", get(show))
         .route("/v1/units/{id}/log", get(read_log).post(append_log))
         .route("/v1/units/{id}/bundle", put(put_bundle).get(get_bundle))
@@ -96,8 +98,25 @@ async fn submit(
     headers: HeaderMap,
     Json(req): Json<SubmitUnit>,
 ) -> Result<(StatusCode, Json<SubmitResponse>), ApiError> {
-    enabled(&queen)?;
-    let client = authenticate_client(&queen, &headers).await?;
+    submit_or_reuse(&queen, &headers, req, false).await
+}
+
+async fn reuse(
+    State(queen): State<Arc<Queen>>,
+    headers: HeaderMap,
+    Json(req): Json<SubmitUnit>,
+) -> Result<(StatusCode, Json<SubmitResponse>), ApiError> {
+    submit_or_reuse(&queen, &headers, req, true).await
+}
+
+async fn submit_or_reuse(
+    queen: &Queen,
+    headers: &HeaderMap,
+    req: SubmitUnit,
+    reuse_only: bool,
+) -> Result<(StatusCode, Json<SubmitResponse>), ApiError> {
+    enabled(queen)?;
+    let client = authenticate_client(queen, headers).await?;
     req.validate().map_err(ApiError::BadRequest)?;
     let max_scope = queen.store().client_max_scope(&client).await?;
     if req.scope < max_scope {
@@ -108,26 +127,29 @@ async fn submit(
         )));
     }
     let cfg = &queen.config().units;
-    let timeout = req
-        .timeout_secs
-        .unwrap_or(cfg.default_timeout_secs)
-        .clamp(1, cfg.max_timeout_secs);
     let store = queen.store();
     let t = now();
-    // Joining or reusing a result costs nothing, so it is allowed even when the
-    // client is at its limit of queued units.
-    if store.client_active_units(&client).await? >= cfg.max_queued_per_client
-        && store
+    let submitted = if reuse_only {
+        store
             .find_reusable_unit(&req, cfg.receipt_ttl_secs, t)
             .await?
-            .is_none()
-    {
-        return Err(ApiError::TooMany);
-    }
-    let id = crate::queen::new_unit_id();
-    let submitted = store
-        .submit_unit(&req, &client, &id, timeout, cfg.receipt_ttl_secs, t)
-        .await?;
+            .ok_or(ApiError::NotFound)?
+    } else if store.client_active_units(&client).await? >= cfg.max_queued_per_client {
+        // A join or receipt does not add work to this client's queue.
+        store
+            .find_reusable_unit(&req, cfg.receipt_ttl_secs, t)
+            .await?
+            .ok_or(ApiError::TooMany)?
+    } else {
+        let timeout = req
+            .timeout_secs
+            .unwrap_or(cfg.default_timeout_secs)
+            .clamp(1, cfg.max_timeout_secs);
+        let id = crate::queen::new_unit_id();
+        store
+            .submit_unit(&req, &client, &id, timeout, cfg.receipt_ttl_secs, t)
+            .await?
+    };
     let mut superseded = Vec::new();
     let (outcome, unit, status) = match submitted {
         Submitted::New(u) => {
@@ -148,7 +170,7 @@ async fn submit(
     };
     // Shared de-duplication may return another client's unit. Temporary
     // approvals must not gain that owner's receipt, logs or cancellation power.
-    authorize_unit(&queen, &client, &unit).await?;
+    authorize_unit(queen, &client, &unit).await?;
     tracing::info!(
         "unit {} {outcome} for {} {} by {client}",
         unit.id,

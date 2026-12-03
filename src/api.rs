@@ -24,11 +24,12 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 mod handoff;
+mod job_memory;
 mod sanitize;
 mod serve;
 mod wire;
 pub use serve::{RUNTIME_SHUTDOWN, SHUTDOWN_GRACE, block_on_bounded, serve, serve_with_grace};
-pub use wire::{LeaseGrant, ResultRequest};
+pub use wire::{LeaseGrant, LeaseReserve, ResultRequest};
 
 use crate::allocator::{
     ActiveLease, AdmissionState, DroneState, HostCaps, Reservation, Unmet, admissible_slots,
@@ -229,6 +230,12 @@ pub struct HeartbeatResponse {
     /// memory only and never log it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_credential: Option<crate::mirror_auth::MirrorCredential>,
+    /// What each lease this drone runs reserves now: the drone's local
+    /// admission ledger follows it. A lease with no size holds its class's
+    /// memory, which is every lease with `job_memory` off. Absent from older
+    /// queens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lease_reserve: Vec<wire::LeaseReserve>,
 }
 
 #[derive(Debug)]
@@ -684,7 +691,8 @@ async fn heartbeat(
                 runner_name: l.runner_name,
                 jit_config: l.jit_config?,
                 expires_at: l.expires_at,
-                memory: lease_memory(&queen, l.class),
+                memory: job_memory::lease_memory(&queen, l.class, None),
+                reserve_mem_mib: None,
                 min_free_disk_bytes: Some(
                     queen
                         .config()
@@ -743,10 +751,12 @@ async fn heartbeat(
                 jit_config: l.jit_config?,
                 expires_at: l.expires_at,
                 min_free_disk_bytes: None,
-                memory: lease_memory(&queen, l.class),
+                memory: job_memory::lease_memory(&queen, l.class, l.reserve_mib),
+                reserve_mem_mib: job_memory::applied_reserve(&queen, l.reserve_mib),
             })
         })
         .collect();
+    let lease_reserve = job_memory::lease_reserves(&queen, &drone, &req.active_leases).await?;
     let mirror_credential = match queen.mirror_auth() {
         Some(mirror) => match mirror.credential().await {
             Ok(credential) => Some(credential),
@@ -788,14 +798,8 @@ async fn heartbeat(
         start_standby,
         drop_standby,
         mirror_credential,
+        lease_reserve,
     }))
-}
-
-/// The memory limit a lease of `class` runs under, if limits are on.
-fn lease_memory(queen: &Queen, class: Class) -> Option<crate::drone::memlimit::LeaseMemory> {
-    let cfg = queen.config();
-    let mem = cfg.classes.spec(class).mem_mib;
-    cfg.lease_memory.as_ref().map(|m| m.limit(mem))
 }
 
 async fn lease_result(
@@ -809,7 +813,9 @@ async fn lease_result(
         exit_code: req.exit_code,
         duration_secs: req.duration_secs,
         peak_rss_mib: req.peak_rss_mib,
-        oom_killed: req.oom_killed,
+        // A kill in the drone's container while the lease ran counts for
+        // the job as well: it was part of what the host had no memory for.
+        oom_killed: req.oom_killed || req.host_oom,
     };
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let finish = queen
@@ -822,11 +828,14 @@ async fn lease_result(
         if result.oom_killed && finish == Finish::Ended {
             // The job outgrew its memory limit and was killed alone: its own
             // outcome, recorded for the fleet, never a host failure.
-            let reason = format!("lease {id}: a job process was OOM-killed at its memory limit");
+            let reason = job_memory::kill_reason(&id, req.oom_killed);
             queen
                 .store()
                 .record_health_event(now, &drone, "oom_killed", &reason)
                 .await?;
+            // The job's next run is sized by this kill, not by what was
+            // learned before it.
+            queen.forget_job_memory();
         }
         // A drone that reports its lease's result was not lost, whether or
         // not the rerunner already decided the record.
@@ -960,6 +969,8 @@ pub struct DroneStatus {
     pub trust: Trust,
     /// The drone runs work units; only such drones are given one.
     pub runs_units: bool,
+    /// Classes excluded from work-unit placement by the queen configuration.
+    pub disallowed_unit_classes: Vec<Class>,
     pub hostname: Option<String>,
     pub kind: Option<crate::probe::HostKind>,
     pub vcpu: Option<u32>,
@@ -1102,6 +1113,9 @@ pub struct Status {
     pub drones: Vec<DroneStatus>,
     /// Per class: schedulable slots on alive drones next to unmet demand.
     capacity: BTreeMap<Class, CapacityStatus>,
+    /// The fresh accepting drones that admit deploy jobs, since when there
+    /// have been none, and whether `deploy_uncovered` is raised.
+    deploy_coverage: crate::queen::DeployCoverage,
     /// Names of drones whose heartbeat is older than `drone_stale_secs`.
     stale_drones: Vec<String>,
     /// Demand the allocator could not place. Counts jobs that non-borg runners
@@ -1137,6 +1151,10 @@ pub struct Status {
     pub health_systemic: bool,
     pub homeostasis: Vec<KeyReport>,
     pub profiles: Vec<crate::profile::ClassProfile>,
+    /// Learned per-job memory reservations: what a new runner reserves, what
+    /// the active leases hold against their class sizes, reserved against
+    /// used memory over the last day, and the jobs furthest from their class.
+    pub job_memory: crate::jobmem::JobMemoryView,
     pub wake: crate::wake::WakeView,
     /// Build-box reclaim: bytes ever really deleted and the newest audit
     /// entries.
@@ -1267,6 +1285,13 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
     let active = queen.store().active_leases().await?;
 
     let mut held: Vec<ActiveLease> = active.iter().map(crate::queen::as_active).collect();
+    // What a runner minted at the last pass reserved, so free slots are
+    // counted by the size the next grant takes.
+    let mint = if cfg.job_memory.applies() {
+        snap.job_memory.mint_mem()
+    } else {
+        crate::allocator::MintMem::new()
+    };
     // Placed work units hold capacity like running leases.
     if cfg.units.enabled {
         use crate::units::UnitState;
@@ -1323,7 +1348,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
                 } else {
                     // The room the allocator would place in: memory, vCPU
                     // and caps, and no more than the disk admits.
-                    admissible_slots(&state, &held, class, &cfg.classes)
+                    admissible_slots(&state, &held, class, (&cfg.classes, &mint))
                 };
                 free_slots_here.insert(class, free);
                 theoretical_here.insert(
@@ -1362,6 +1387,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
             class_disk_admission: disk.classes,
             trust: d.trust,
             runs_units: d.runs_units,
+            disallowed_unit_classes: cfg.units.disallowed_classes(&d.name),
             hostname: d.capacity.as_ref().map(|c| c.hostname.clone()),
             kind: d.capacity.as_ref().map(|c| c.kind),
             vcpu: d.capacity.as_ref().map(|c| c.vcpu),
@@ -1432,7 +1458,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
     let admitting = crate::allocator::admitting_by_drone(
         &states,
         &held,
-        &cfg.classes,
+        (&cfg.classes, &mint),
         cfg.admission.as_ref().map(|a| a.thresholds()),
     );
     free_by_class.clear();
@@ -1552,6 +1578,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         queue: snap.queue,
         drones,
         capacity,
+        deploy_coverage: snap.deploy_coverage,
         stale_drones,
         unmet: snap.unmet,
         unmet_placeable: snap.unmet_placeable,
@@ -1568,6 +1595,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         health_systemic: snap.health_systemic,
         homeostasis: snap.homeostasis,
         profiles: snap.profiles,
+        job_memory: snap.job_memory,
         wake: snap.wake,
         // Disabled units show only `enabled: false`: old records are not
         // live state, and no unit is placed or served.
@@ -1864,6 +1892,22 @@ pub fn render_metrics(status: &Status) -> String {
             .collect(),
     );
     gauge(
+        "borg_deploy_live_drones",
+        "Fresh accepting drones that admit deploy jobs; deploy jobs queue forever at 0.",
+        vec![(
+            String::new(),
+            f64::from(u32::try_from(status.deploy_coverage.live_drones.len()).unwrap_or(u32::MAX)),
+        )],
+    );
+    gauge(
+        "borg_deploy_uncovered",
+        "1 while the deploy_uncovered health event is raised: no live deploy drone for capacity_alarm.after_secs.",
+        vec![(
+            String::new(),
+            f64::from(u8::from(status.deploy_coverage.alarm)),
+        )],
+    );
+    gauge(
         "borg_static_runners_offline",
         "Non-borg runners GitHub reports offline, by name.",
         status
@@ -2036,6 +2080,7 @@ pub fn render_metrics(status: &Status) -> String {
                 .collect(),
         );
     }
+    job_memory::metrics(&status.job_memory, &mut gauge);
     gauge(
         "borg_drone_free_mem_mib",
         "Memory budget left on a drone after its active leases.",
@@ -2303,7 +2348,8 @@ pub fn render_metrics(status: &Status) -> String {
     gauge(
         "borg_drone_host_invariant_failing",
         "1 for each host invariant a drone reports broken (ip_forward, docker_daemon, \
-         container_network, disk); it takes no leases while one other than disk fails.",
+         container_network, disk, slots); it takes no leases while one other than disk fails. \
+         slots: every slot directory holds files the drone cannot remove.",
         status
             .drones
             .iter()
@@ -2405,6 +2451,13 @@ pub fn render_metrics(status: &Status) -> String {
                     f64::from(u32::try_from(g.state.members.len()).unwrap_or(0)),
                 )
             })
+            .collect(),
+    );
+    let gate = status.rollout.gate.iter();
+    gauge(
+        "borg_rollout_canary_replacements",
+        "Canaries the current rollout replaced, by reason (stuck: still holding work long after it was told the target).",
+        gate.flat_map(|g| g.state.canary_replacement_series())
             .collect(),
     );
     gauge(

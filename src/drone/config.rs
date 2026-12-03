@@ -329,6 +329,15 @@ pub struct DroneConfig {
         skip_serializing_if = "crate::drone::dockerproxy::DockerProxySettings::is_off"
     )]
     pub docker_proxy: crate::drone::dockerproxy::DockerProxySettings,
+    /// Memory reservations and job shares for everything this host builds,
+    /// and tokens for builds the queen does not place; off by default. See
+    /// [`crate::drone::admission`]. Omitted when off, so older drones can
+    /// still read a config written by a newer one.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::drone::admission::LocalAdmissionSettings::is_off"
+    )]
+    pub local_admission: crate::drone::admission::LocalAdmissionSettings,
 }
 
 /// Slot directories when neither `slots` nor `max_leases` is set.
@@ -436,6 +445,9 @@ impl DroneConfig {
         if self.docker_proxy.enabled && self.docker_endpoint_dir().is_none() {
             return bad("docker_proxy needs docker_proxy.socket_dir or state_dir");
         }
+        self.local_admission
+            .validate()
+            .map_err(DroneConfigError::Invalid)?;
         self.validate_caches()
     }
 

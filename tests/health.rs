@@ -54,6 +54,7 @@ impl Fleet {
             state: LeaseStatus::Done,
             created_at: 0,
             expires_at: 0,
+            reserve_mib: None,
         };
         let t = JobTelemetry {
             job_name: "job".into(),
@@ -87,6 +88,7 @@ impl Fleet {
             state: LeaseStatus::Done,
             created_at: 0,
             expires_at: 0,
+            reserve_mib: None,
         };
         let t = JobTelemetry {
             job_name: format!("job (shard {offset})"),

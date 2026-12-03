@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 
 use crate::allocator::{
-    ActiveLease, DroneState, LeaseState, QueueAge, Unmet, free_room, free_slots,
+    ActiveLease, DroneState, LeaseState, MintMem, QueueAge, Unmet, free_room, free_slots, mint_spec,
 };
 use crate::classes::{Class, Classes, Scope};
 
@@ -68,6 +68,9 @@ pub struct Running {
     pub started_at: i64,
     /// Already told to stop; its drone is not yet free.
     pub preempted: bool,
+    /// What the lease reserves when the queen sized it by its job; `None`
+    /// is its class size. See [`ActiveLease::mem_mib`].
+    pub mem_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +94,9 @@ pub struct PreemptInput<'a> {
     pub running: &'a [Running],
     /// Demand the allocator could not place this pass.
     pub unmet: &'a [Unmet],
+    /// What a runner minted now for the starving demand reserves, where
+    /// under its class size: the size the allocator would place it at.
+    pub mint: &'a MintMem,
     pub queue_ages: &'a [QueueAge],
     pub now: i64,
 }
@@ -102,6 +108,10 @@ type Held = Vec<(Option<usize>, ActiveLease)>;
 /// is gone: it must still take leases, its trust must admit the scope (a
 /// shared drone never runs deploy work, so cancelling there frees nothing the
 /// starving demand can use), and the remaining room must fit the class.
+/// Every other lease keeps what it reserves, which for a job that outgrew
+/// its class is more than the class size: cancelling beside such a job frees
+/// less than class sizes suggest. The starving runner is sized as the
+/// allocator would mint it, on a drone whose budget fits its whole class.
 fn frees_room_for(
     input: &PreemptInput<'_>,
     held: &Held,
@@ -125,8 +135,10 @@ fn frees_room_for(
     // of what it wrote, and its running reserve is an estimate of writes to
     // come, not space in hand: a disk shortage is never cancelled away.
     let all: Vec<ActiveLease> = held.iter().map(|(_, l)| l.clone()).collect();
+    let spec = mint_spec(input.classes, input.mint, class, scope);
     !drone.blocked_classes.contains(&class)
-        && free_slots(drone, &room, class, input.classes.spec(class)) > 0
+        && drone.mem_mib >= input.classes.spec(class).mem_mib
+        && free_slots(drone, &room, class, &spec) > 0
         && drone.disk_admits(&all, class)
 }
 
@@ -147,6 +159,7 @@ pub fn select(input: &PreemptInput<'_>) -> Vec<Victim> {
                     scope: r.scope,
                     state: LeaseState::Running,
                     disk_mib: None,
+                    mem_mib: r.mem_mib,
                 },
             )
         }))
@@ -209,6 +222,9 @@ pub fn select(input: &PreemptInput<'_>) -> Vec<Victim> {
             *owner = None;
             lease.class = class;
             lease.scope = scope;
+            let spec = mint_spec(input.classes, input.mint, class, scope);
+            let on_drone = input.drones.iter().find(|d| d.id == lease.drone_id);
+            lease.mem_mib = Some(on_drone.map_or(spec, |d| d.sized(&spec)).mem_mib);
         }
         out.push(Victim {
             lease_id: r.lease_id.clone(),
@@ -280,6 +296,7 @@ mod tests {
             scope,
             started_at,
             preempted: false,
+            mem_mib: None,
         }
     }
 
@@ -310,6 +327,16 @@ mod tests {
         running: &[Running],
         demand: &Demand,
     ) -> Vec<String> {
+        pick_minted(settings, drones, running, demand, &MintMem::new())
+    }
+
+    fn pick_minted(
+        settings: &PreemptSettings,
+        drones: &[DroneState],
+        running: &[Running],
+        demand: &Demand,
+        mint: &MintMem,
+    ) -> Vec<String> {
         select(&PreemptInput {
             classes: &Classes::default(),
             settings,
@@ -317,12 +344,84 @@ mod tests {
             others: &[],
             running,
             unmet: &demand.0,
+            mint,
             queue_ages: &demand.1,
             now: NOW,
         })
         .into_iter()
         .map(|v| v.lease_id)
         .collect()
+    }
+
+    #[test]
+    fn a_job_is_not_cancelled_when_what_the_others_reserve_leaves_no_room() {
+        // 36 GiB: a heavy main job and a light pull-request job. By class
+        // sizes (24 + 2.5 GiB) cancelling the light job leaves the starving
+        // medium main job (12 GiB) its room.
+        let classes = Classes::default();
+        let drones = [drone("a", 36 * 1024, 16)];
+        let heavy = run("heavy", "a", Class::Heavy, Scope::Main, 0);
+        let light = run("light", "a", Class::Light, Scope::Pr, 0);
+        let demand = starving(&[MEDIUM_MAIN], 900);
+        let by_class = [heavy.clone(), light.clone()];
+        assert_eq!(pick(&settings(), &drones, &by_class, &demand), ["light"]);
+        // The heavy job is known to need 34 GiB and the light one 1 GiB:
+        // cancelling the light job leaves 2 GiB, so it is not cancelled.
+        let sized = [
+            Running {
+                mem_mib: Some(34 * 1024),
+                ..heavy
+            },
+            Running {
+                mem_mib: Some(1024),
+                ..light.clone()
+            },
+        ];
+        assert!(pick(&settings(), &drones, &sized, &demand).is_empty());
+        // Sizes under the class cut the other way: beside a heavy job known
+        // to need 4 GiB, class sizes hid room a cancellation does free.
+        let tight = [drone(
+            "a",
+            classes.heavy.mem_mib + classes.light.mem_mib,
+            16,
+        )];
+        let small_heavy = Running {
+            mem_mib: Some(4 * 1024),
+            ..run("heavy", "a", Class::Heavy, Scope::Main, 0)
+        };
+        let sized = [
+            small_heavy,
+            Running {
+                mem_mib: Some(10 * 1024),
+                ..light
+            },
+        ];
+        assert_eq!(pick(&settings(), &tight, &sized, &demand), ["light"]);
+    }
+
+    #[test]
+    fn starving_demand_is_sized_as_its_runner_would_be_minted() {
+        // 26 GiB beside a heavy job (24 GiB): cancelling the light
+        // pull-request job (2.5 GiB) leaves 2 GiB, no room for a medium job
+        // at its class size.
+        let drones = [drone("a", 26 * 1024, 16)];
+        let running = [
+            run("heavy", "a", Class::Heavy, Scope::Main, 0),
+            run("light", "a", Class::Light, Scope::Pr, 0),
+        ];
+        let demand = starving(&[MEDIUM_MAIN], 900);
+        assert!(pick(&settings(), &drones, &running, &demand).is_empty());
+        // The queued medium main jobs are known to need 2 GiB: it fits.
+        let mint = MintMem::from([(MEDIUM_MAIN, 2048)]);
+        assert_eq!(
+            pick_minted(&settings(), &drones, &running, &demand, &mint),
+            ["light"]
+        );
+        // A drone under the medium class size hosts none, whatever the
+        // mint size: the runner may be handed a job that needs it all.
+        let small = [drone("a", 8 * 1024, 16)];
+        let alone = [run("light", "a", Class::Light, Scope::Pr, 0)];
+        assert!(pick_minted(&settings(), &small, &alone, &demand, &mint).is_empty());
     }
 
     const MEDIUM_MAIN: (Class, Scope) = (Class::Medium, Scope::Main);

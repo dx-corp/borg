@@ -331,6 +331,7 @@ fn opts(r: &Repo, queen: Option<String>, marker: &str) -> RunOptions {
         publish: false,
         remote_only: false,
         result_file: None,
+        give_up_unplaceable: false,
         argv: vec!["sh".into(), "-c".into(), format!("touch {marker}; exit 7")],
     }
 }

@@ -14,14 +14,14 @@ fn admitting_by_drone_counts_live_memory_and_the_node_pool() {
     let pooled = [on_node("a", 20 * 1024), on_node("b", 20 * 1024)];
     let mut drones = vec![small, clear];
     drones.extend(pooled);
-    let by_drone = admitting_by_drone(&drones, &[], &queen_classes(), None);
+    let by_drone = admitting_by_drone(&drones, &[], (&queen_classes(), &MintMem::new()), None);
     let light = |id: &str| by_drone[id][&Class::Light];
     assert_eq!(light("vm240"), 0);
     assert_eq!(light("clear"), 14, "28 GiB of 2 GiB jobs");
     let heavy = |id: &str| by_drone[id][&Class::Heavy];
     // Each pooled drone alone fits two heavy, their node's 16 GiB one.
     assert_eq!(heavy("a") + heavy("b"), 1);
-    let idle = idle_after(&drones, &[], &queen_classes(), None);
+    let idle = idle_after(&drones, &[], (&queen_classes(), &MintMem::new()), None);
     let light_idle = idle.iter().find(|c| c.class == Class::Light).unwrap();
     let summed: u32 = by_drone.values().map(|m| m[&Class::Light]).sum();
     assert_eq!(

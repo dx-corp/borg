@@ -164,6 +164,7 @@ fn lease_row(id: &str, runner: &str) -> LeaseRow {
         state: LeaseStatus::Running,
         created_at: 0,
         expires_at: 0,
+        reserve_mib: None,
     }
 }
 
@@ -338,6 +339,7 @@ fn the_queued_family_picks_the_owned_host_that_runs_it_fastest() {
             admission: None,
             pr_turn: PrTurn::default(),
             larger_hold: crate::allocator::LargerHold::default(),
+            mint_mem_mib: Default::default(),
         });
         a.grants[0].drone_id.clone()
     };
@@ -434,4 +436,40 @@ fn no_units_leave_runner_demand_unchanged() {
     expected.sort_by_key(|u| (u.class, u.scope));
     assert_eq!(with_unit_demand(&unmet, &[]), expected);
     assert!(with_unit_demand(&[], &[]).is_empty());
+}
+
+/// Two medium work units wait. Runners are minted at a learned 2 GiB, so the
+/// pass counts two idle medium slots in 4 GiB; a unit needs its class size
+/// and fits neither. Burst must not deduct the units from its demand.
+#[test]
+fn burst_counts_class_sized_room_for_a_class_with_queued_units() {
+    let idle = |medium, light| {
+        vec![
+            crate::allocator::ClassIdle {
+                class: Class::Light,
+                idle_slots: light,
+            },
+            crate::allocator::ClassIdle {
+                class: Class::Medium,
+                idle_slots: medium,
+            },
+        ]
+    };
+    let units = vec![
+        queued_unit(Class::Medium, Scope::Pr, UnitState::Queued, false),
+        queued_unit(Class::Medium, Scope::Pr, UnitState::Queued, false),
+        // Not placeable yet: no demand, so light keeps its runner-sized count.
+        queued_unit(Class::Light, Scope::Pr, UnitState::Queued, true),
+    ];
+    let learned = idle(2, 6);
+    assert_eq!(
+        job_memory::burst_idle(&learned, || idle(0, 1), &units),
+        idle(0, 6)
+    );
+    // With no unit waiting the runner-sized count stands and the
+    // class-sized one is never worked out.
+    assert_eq!(
+        job_memory::burst_idle(&learned, || unreachable!("no unit waits"), &[]),
+        learned
+    );
 }

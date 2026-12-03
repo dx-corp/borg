@@ -26,17 +26,24 @@
 //! build-heavy-1, build-medium-1 and wsl-desktop lost about 1,000 leases in
 //! six hours that way while the queen still counted them as free.
 //!
-//! [`Slots::retry_fouled`] runs after every cleanup and on every heartbeat,
-//! so a drone whose slots are all fouled still recovers once the directories
-//! become removable. It holds each fouled slot while it removes it: no lease
+//! [`Slots::retry_fouled`] runs beside every heartbeat, so a drone whose
+//! slots are all fouled still recovers once the directories become
+//! removable. It holds each fouled slot while it removes it: no lease
 //! can take the slot meanwhile, and two retries never work on one slot.
+//!
+//! Until 2026-12-01 nothing made them removable but an operator with root,
+//! and a retry that failed said nothing: build-heavy-1 and gha-heavy-pve50-1
+//! sat with 16 of 16 slots fouled for about eight hours. The retry now
+//! removes them as root through Docker ([`RootRemover`]), one that still
+//! fails logs why once per reason, and a drone whose every slot is fouled reports
+//! the `slots` host invariant.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::classes::Class;
-use crate::drone::cleanup::remove_lease_dir;
+use crate::drone::cleanup::{RootRemover, remove_lease_dir};
 use crate::drone::fsops::FsOps;
 
 /// The holder recorded for a fouled slot while a retry removes it.
@@ -46,8 +53,9 @@ pub struct Slots {
     capacity: usize,
     /// slot index -> lease id
     held: Mutex<BTreeMap<usize, String>>,
-    /// Slots whose directory a cleanup could not remove.
-    fouled: Mutex<BTreeSet<usize>>,
+    /// Slots whose directory a cleanup could not remove, each with the last
+    /// retry failure logged for it (empty before the first).
+    fouled: Mutex<BTreeMap<usize, String>>,
 }
 
 /// A slot held by a lease; released on drop.
@@ -80,14 +88,14 @@ impl Slots {
         Arc::new(Self {
             capacity,
             held: Mutex::new(BTreeMap::new()),
-            fouled: Mutex::new(BTreeSet::new()),
+            fouled: Mutex::new(BTreeMap::new()),
         })
     }
 
     /// Keep every later lease out of slot `index` until [`Slots::clear`].
     pub fn foul(&self, index: usize) {
         if let Ok(mut fouled) = self.fouled.lock() {
-            fouled.insert(index);
+            fouled.entry(index).or_default();
         }
     }
 
@@ -105,19 +113,43 @@ impl Slots {
 
     /// Whether any slot is fouled.
     pub fn any_fouled(&self) -> bool {
-        self.fouled.lock().is_ok_and(|f| !f.is_empty())
+        self.fouled_count() > 0
+    }
+
+    /// How many slots are fouled.
+    pub fn fouled_count(&self) -> usize {
+        self.fouled.lock().map_or(0, |f| f.len())
+    }
+
+    /// Log why fouled slot `index` is still there, once per reason: retries
+    /// run on every heartbeat.
+    fn note_retry_failure(&self, index: usize, why: &str) {
+        let Ok(mut fouled) = self.fouled.lock() else {
+            return;
+        };
+        if let Some(last) = fouled.get_mut(&index)
+            && last != why
+        {
+            tracing::warn!("slot {index} is still fouled, no lease takes it: {why}");
+            why.clone_into(last);
+        }
     }
 
     /// Try to remove every fouled slot no lease holds, holding each while it
     /// is removed, and let leases use the ones that are gone. Blocking.
     /// Returns the slots made usable again.
-    pub fn retry_fouled(self: &Arc<Self>, fs: &dyn FsOps, work_root: &Path) -> Vec<usize> {
+    pub fn retry_fouled(
+        self: &Arc<Self>,
+        fs: &dyn FsOps,
+        root: Option<&RootRemover>,
+        work_root: &Path,
+    ) -> Vec<usize> {
         let claimed: Vec<SlotGuard> = {
             let (Ok(mut held), Ok(fouled)) = (self.held.lock(), self.fouled.lock()) else {
                 return Vec::new();
             };
             fouled
-                .iter()
+                .keys()
                 .copied()
                 .filter(|i| !held.contains_key(i))
                 .collect::<Vec<_>>()
@@ -133,11 +165,14 @@ impl Slots {
         };
         let mut cleared = Vec::new();
         for guard in claimed {
-            if remove_lease_dir(fs, work_root, &slot_name(guard.index)).is_ok() {
-                // Cleared while still held: the slot is offered only once its
-                // directory is gone.
-                self.clear(guard.index);
-                cleared.push(guard.index);
+            match remove_lease_dir(fs, root, work_root, &slot_name(guard.index)) {
+                Ok(_) => {
+                    // Cleared while still held: the slot is offered only once
+                    // its directory is gone.
+                    self.clear(guard.index);
+                    cleared.push(guard.index);
+                }
+                Err(e) => self.note_retry_failure(guard.index, &e.to_string()),
             }
         }
         cleared
@@ -149,7 +184,10 @@ impl Slots {
             .held
             .lock()
             .map(|h| h.keys().copied().collect::<BTreeSet<_>>());
-        let fouled = self.fouled.lock().map(|f| f.clone());
+        let fouled = self
+            .fouled
+            .lock()
+            .map(|f| f.keys().copied().collect::<BTreeSet<_>>());
         match (held, fouled) {
             (Ok(held), Ok(fouled)) => fouled.difference(&held).copied().collect(),
             _ => Vec::new(),
@@ -160,8 +198,9 @@ impl Slots {
     /// lowest for a heavy lease, the highest for any other.
     pub fn acquire(self: &Arc<Self>, lease_id: &str, class: Class) -> Option<SlotGuard> {
         let mut held = self.held.lock().ok()?;
-        let fouled = self.fouled.lock().ok()?.clone();
-        let mut free = (0..self.capacity).filter(|i| !held.contains_key(i) && !fouled.contains(i));
+        let fouled = self.fouled.lock().ok()?;
+        let mut free =
+            (0..self.capacity).filter(|i| !held.contains_key(i) && !fouled.contains_key(i));
         let index = match class {
             Class::Heavy => free.next(),
             Class::Light | Class::Medium => free.next_back(),
@@ -344,7 +383,7 @@ mod tests {
         let a = slots.acquire("a", Class::Light).unwrap();
         std::fs::create_dir_all(work.path().join("slot-0/_work/_tool")).unwrap();
         // The cleanup path: removal fails, the slot is fouled.
-        if remove_lease_dir(&fs, work.path(), &slot_name(a.index())).is_err() {
+        if remove_lease_dir(&fs, None, work.path(), &slot_name(a.index())).is_err() {
             slots.foul(a.index());
         }
         drop(a);
@@ -353,15 +392,84 @@ mod tests {
             "every slot fouled"
         );
         assert!(
-            slots.retry_fouled(&fs, work.path()).is_empty(),
+            slots.retry_fouled(&fs, None, work.path()).is_empty(),
             "still stuck"
         );
         assert!(slots.acquire("b", Class::Light).is_none());
         // An operator fixes ownership; the next heartbeat's retry frees it.
         fs.stuck.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(slots.retry_fouled(&fs, work.path()), [0]);
+        assert_eq!(slots.retry_fouled(&fs, None, work.path()), [0]);
         assert!(!work.path().join("slot-0").exists());
         assert_eq!(slots.acquire("b", Class::Light).unwrap().index(), 0);
+    }
+
+    #[test]
+    fn a_slot_fouled_by_root_owned_files_is_freed_through_docker() {
+        // build-heavy-1 on 2026-12-01: 16 of 16 slots fouled for eight hours.
+        use crate::drone::cleanup::root_owned::Host;
+        let work = tempfile::tempdir().unwrap();
+        let host = Host::fouled();
+        let slots = Slots::new(2);
+        for slot in ["slot-0", "slot-1"] {
+            std::fs::create_dir_all(work.path().join(slot).join("_work/_tool/node")).unwrap();
+        }
+        slots.foul(0);
+        slots.foul(1);
+        assert_eq!(slots.fouled_count(), slots.capacity());
+        assert!(slots.acquire("a", Class::Light).is_none());
+
+        // Without Docker's root the retry frees nothing, as before.
+        assert!(
+            slots
+                .retry_fouled(host.as_ref(), None, work.path())
+                .is_empty()
+        );
+        assert_eq!(
+            slots.retry_fouled(host.as_ref(), Some(&host.remover()), work.path()),
+            [0, 1]
+        );
+        assert_eq!(slots.fouled_count(), 0);
+        assert!(!work.path().join("slot-0").exists());
+        assert!(!work.path().join("slot-1").exists());
+        assert_eq!(slots.acquire("a", Class::Light).unwrap().index(), 1);
+    }
+
+    #[test]
+    fn a_failed_docker_removal_leaves_the_slot_fouled() {
+        use crate::drone::cleanup::root_owned::Host;
+        let work = tempfile::tempdir().unwrap();
+        let host = Host::fouled();
+        host.container_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let slots = Slots::new(1);
+        std::fs::create_dir_all(work.path().join("slot-0/_work/_temp")).unwrap();
+        slots.foul(0);
+        let remover = host.remover();
+        for _ in 0..2 {
+            assert!(
+                slots
+                    .retry_fouled(host.as_ref(), Some(&remover), work.path())
+                    .is_empty()
+            );
+        }
+        assert_eq!(slots.fouled_idle(), [0], "the retry let go of the slot");
+        assert!(slots.acquire("a", Class::Light).is_none());
+        assert!(work.path().join("slot-0").exists());
+        // The reason is kept, so the same failure is logged once.
+        let why = slots.fouled.lock().unwrap()[&0].clone();
+        assert!(
+            why.contains("removal as root through docker failed"),
+            "{why}"
+        );
+
+        // Docker works again: the next retry frees it.
+        host.container_fails
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            slots.retry_fouled(host.as_ref(), Some(&remover), work.path()),
+            [0]
+        );
+        assert_eq!(slots.acquire("a", Class::Light).unwrap().index(), 0);
     }
 
     #[test]
