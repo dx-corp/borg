@@ -270,3 +270,36 @@ fn a_class_counts_its_free_slots_by_the_largest_scope_being_minted() {
     assert_eq!(idle(&mixed), Some(3));
     assert_eq!(idle(&MintMem::new()), Some(2));
 }
+
+/// A job known to need more than the drone's whole budget takes the drone
+/// alone. The drone's own system memory is charged to its room, so an idle
+/// drone shows less than its budget free; the job must still be placed there,
+/// and only there while nothing else runs. The live case: platform-api's
+/// publish learned at 34368 MiB, the deploy drone's budget 30044 MiB with
+/// about 2.1 GiB used by its own system, and every pass refused it.
+#[test]
+fn a_whole_drone_lease_takes_an_idle_drone_whose_system_uses_some_memory() {
+    let mut drone = host("a");
+    drone.mem_mib = 30044;
+    drone.live.mem_used_mib = Some(2157);
+    let learned = MintMem::from([((Class::Heavy, Scope::Main), 34368)]);
+    let idle = AllocatorInput {
+        mint_mem_mib: learned.clone(),
+        ..input(&[(Class::Heavy, Scope::Main, 1)], vec![drone.clone()])
+    };
+    let a = allocate(&idle);
+    assert_eq!(count(&a, Class::Heavy, Scope::Main), 1);
+    assert_eq!(a.grants[0].mem_mib, 30044);
+    // Beside any other lease it still waits for the drone to empty.
+    let busy = AllocatorInput {
+        leases: vec![sized(Class::Light, Some(512))],
+        mint_mem_mib: learned,
+        ..input(&[(Class::Heavy, Scope::Main, 1)], vec![drone])
+    };
+    let a = allocate(&busy);
+    assert!(a.grants.is_empty());
+    assert_eq!(
+        a.decisions[0].candidates[0].rejection_reasons,
+        [Rejection::Memory]
+    );
+}
