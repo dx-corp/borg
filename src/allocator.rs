@@ -1313,9 +1313,20 @@ impl Free<'_> {
         if spec.docker && !self.drone.docker {
             reasons.push(Rejection::Docker);
         }
-        if self.drone.mem_mib < class_mem_mib || self.mem_mib < spec.mem_mib {
+        // A lease sized at the drone's whole budget takes the drone alone. The
+        // memory the drone's own system uses is charged to its room
+        // ([`charge_live_memory`]), so even an idle drone never shows its whole
+        // budget free: such a lease fits whenever the drone is idle and its
+        // room holds the class (platform-api's publish, known to need 34 GiB,
+        // queued for a day on the 30 GiB deploy drone with 28 GiB idle room).
+        let whole_idle_drone = spec.mem_mib >= self.drone.mem_mib
+            && self.in_flight == 0
+            && self.granted.is_empty()
+            && self.mem_room() >= class_mem_mib;
+        if self.drone.mem_mib < class_mem_mib || (self.mem_mib < spec.mem_mib && !whole_idle_drone)
+        {
             reasons.push(Rejection::Memory);
-        } else if self.mem_room() < spec.mem_mib {
+        } else if self.mem_room() < spec.mem_mib && !whole_idle_drone {
             reasons.push(Rejection::HostMemory);
         }
         if !self.disk.admits(self.drone.disk_need(class)) {
