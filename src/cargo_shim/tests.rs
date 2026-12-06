@@ -618,3 +618,46 @@ async fn a_build_that_ignores_the_request_is_killed_after_the_grace() {
     assert!(!alive(&compiler), "the compiler survived the kill");
     assert!(!signal_group("-0", pgid.unwrap()).await);
 }
+
+#[test]
+fn a_drone_that_does_not_answer_gets_a_fix_for_why() {
+    let error = |kind| AcquireError::Unavailable {
+        path: PathBuf::from("/var/lib/borg/admission.sock"),
+        source: std::io::Error::from(kind),
+    };
+    let denied = unavailable_fix(&error(std::io::ErrorKind::PermissionDenied));
+    assert!(denied.contains("usermod -aG borg"), "{denied}");
+    assert!(denied.contains("new login session"), "{denied}");
+    let missing = unavailable_fix(&error(std::io::ErrorKind::NotFound));
+    let start = if cfg!(target_os = "macos") {
+        "launchctl kickstart"
+    } else {
+        "systemctl restart borg-drone"
+    };
+    assert!(missing.contains(start), "{missing}");
+    for fix in [denied, missing] {
+        assert!(fix.contains("BORG_CARGO_BYPASS=1"), "{fix}");
+    }
+}
+
+#[test]
+fn the_shim_answers_as_cargo_and_as_bargo() {
+    for name in [
+        "cargo",
+        "bargo",
+        "/home/u/.local/bin/cargo",
+        "/opt/bin/bargo",
+        "cargo.exe",
+    ] {
+        assert!(answers_as_cargo(Path::new(name)), "{name}");
+    }
+    for name in [
+        "borg",
+        "/usr/local/bin/borg",
+        "cargo-slot",
+        "bargo2",
+        "rustc",
+    ] {
+        assert!(!answers_as_cargo(Path::new(name)), "{name}");
+    }
+}

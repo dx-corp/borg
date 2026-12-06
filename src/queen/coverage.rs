@@ -101,7 +101,12 @@ pub(super) fn placed(
 /// `held` (the allocator's leases, units included and this tick's grants)
 /// among the accepting `drones`: a cap lowered below the
 /// standbys a drone already holds leaves the extra ones unstarted.
+///
+/// `pinned` promotions come first and start only standbys on their group's
+/// drones, whose runners carry the labels the pinned jobs ask for; class
+/// `promote` then takes from the standbys left.
 pub(super) fn promotions(
+    pinned: &[PinnedPromotion],
     promote: &[Promotion],
     active: &[LeaseRow],
     held: &[ActiveLease],
@@ -115,7 +120,11 @@ pub(super) fn promotions(
         .collect();
     let mut starts = StandbyStarts::new(held);
     let mut out = BTreeSet::new();
-    for p in promote {
+    let wanted = pinned
+        .iter()
+        .map(|p| (p.promote, Some(&p.drones)))
+        .chain(promote.iter().map(|p| (*p, None)));
+    for (p, on) in wanted {
         let mut standby: Vec<(&LeaseRow, &DroneState)> = active
             .iter()
             .filter(|l| {
@@ -123,6 +132,8 @@ pub(super) fn promotions(
                     && l.scope == Scope::Deploy
                     && l.class == p.class
                     && fresh.contains_key(&l.drone)
+                    && on.is_none_or(|on| on.contains(&l.drone))
+                    && !out.contains(&l.id)
             })
             .filter_map(|l| {
                 let drone = *accepting.get(l.drone.as_str())?;
@@ -130,15 +141,23 @@ pub(super) fn promotions(
             })
             .collect();
         standby.sort_by(|(a, _), (b, _)| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        out.extend(
-            standby
-                .into_iter()
-                .filter(|(l, drone)| starts.take(drone, l.class))
-                .take(usize::try_from(p.count).unwrap_or(usize::MAX))
-                .map(|(l, _)| l.id.clone()),
-        );
+        let started: Vec<String> = standby
+            .into_iter()
+            .filter(|(l, drone)| starts.take(drone, l.class))
+            .take(usize::try_from(p.count).unwrap_or(usize::MAX))
+            .map(|(l, _)| l.id.clone())
+            .collect();
+        out.extend(started);
     }
     out
+}
+
+/// Standbys to start for pinned deploy demand: only those on `drones`, the
+/// group's drones, carry the labels its jobs ask for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PinnedPromotion {
+    pub(super) drones: BTreeSet<String>,
+    pub(super) promote: Promotion,
 }
 
 /// Whether `drone` could run deploy work of a class this pass left unmet: it
@@ -401,7 +420,7 @@ mod tests {
             let mut drone = deploy_1();
             drone.class_caps = cap.map(|n| (Class::Heavy, n)).into_iter().collect();
             let held: Vec<ActiveLease> = active.iter().map(as_active).collect();
-            promotions(&promote, &active, &held, &fresh, &[drone])
+            promotions(&[], &promote, &active, &held, &fresh, &[drone])
         };
         assert_eq!(started(Some(1)), BTreeSet::new());
         assert_eq!(started(Some(0)), BTreeSet::new());
@@ -457,8 +476,59 @@ mod tests {
             count: 1,
         }];
         assert_eq!(
-            promotions(&promote, &active, &held, &fresh, &drones),
+            promotions(&[], &promote, &active, &held, &fresh, &drones),
             BTreeSet::from(["newer".to_owned()])
+        );
+    }
+
+    /// A pinned job's standby is started on a drone carrying its labels, the
+    /// older standby elsewhere goes to class demand, and none starts twice.
+    #[test]
+    fn pinned_promotions_start_standbys_only_on_their_groups_drones() {
+        let capacity = || Capacity {
+            hostname: "h".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            kind: crate::probe::HostKind::Wsl,
+            vcpu: 8,
+            mem_mib: 30_045,
+            free_disk_mib: None,
+            docker_usable: true,
+            mise_version: None,
+            git_version: None,
+        };
+        let on = |drone: &str, id: &str, created_at: i64| LeaseRow {
+            drone: drone.into(),
+            created_at,
+            ..row(id, Class::Medium, LeaseStatus::Standby)
+        };
+        let active = vec![on("plain", "older", 1), on("gcp", "pinned", 2)];
+        let fresh = HashMap::from([
+            ("plain".to_owned(), capacity()),
+            ("gcp".to_owned(), capacity()),
+        ]);
+        let drone = |id: &str| {
+            let mut d = deploy_1();
+            d.id = id.into();
+            d
+        };
+        let drones = [drone("plain"), drone("gcp")];
+        let held: Vec<ActiveLease> = active.iter().map(as_active).collect();
+        let medium = Promotion {
+            class: Class::Medium,
+            count: 1,
+        };
+        let pinned = [PinnedPromotion {
+            drones: BTreeSet::from(["gcp".to_owned()]),
+            promote: medium,
+        }];
+        assert_eq!(
+            promotions(&pinned, &[], &active, &held, &fresh, &drones),
+            BTreeSet::from(["pinned".to_owned()])
+        );
+        assert_eq!(
+            promotions(&pinned, &[medium], &active, &held, &fresh, &drones),
+            BTreeSet::from(["older".to_owned(), "pinned".to_owned()])
         );
     }
 
@@ -640,6 +710,7 @@ mod tests {
         }];
         let started = |free| {
             promotions(
+                &[],
                 &promote,
                 &active,
                 &held,

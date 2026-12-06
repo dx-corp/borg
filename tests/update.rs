@@ -125,6 +125,7 @@ impl HealthProbe for FakeHealth {
             version,
             at: 1,
             pid: 1,
+            starting: false,
         })
     }
 }

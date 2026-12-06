@@ -109,6 +109,29 @@ pub fn render_text(report: &Explanation) -> String {
             d.requested.mem_mib,
             d.pressure
         );
+        if let Some(family) = &d.sized_for {
+            let _ = writeln!(out, "  sized for {family}: {} MiB", d.requested.mem_mib);
+        }
+        for skip in &d.skipped {
+            let _ = writeln!(
+                out,
+                "  skipped {}: needs {} MiB, drone has {} MiB{}",
+                skip.family,
+                skip.need_mib,
+                skip.most_room_mib,
+                skip.drone_id
+                    .as_deref()
+                    .map(|id| format!(" ({id})"))
+                    .unwrap_or_default()
+            );
+            if let Some(host) = &skip.reserved {
+                let _ = writeln!(
+                    out,
+                    "  reserved {host} for {} (needs {} MiB, waited {}s)",
+                    skip.family, skip.need_mib, skip.waited_secs
+                );
+            }
+        }
         for host in &d.candidates {
             let _ = writeln!(
                 out,
@@ -263,6 +286,7 @@ mod tests {
             pr_turn: PrTurn::default(),
             larger_hold: LargerHold::default(),
             mint_mem_mib: Default::default(),
+            mint_fit: Default::default(),
         })
         .decisions
         .remove(0);

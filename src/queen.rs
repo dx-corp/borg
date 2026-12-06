@@ -749,6 +749,8 @@ impl Queen {
             }
         }
         let (queue, demand, queue_ages, queued_families) = self.summarize(&jobs, now);
+        self.release_idle_pending(&ours, &mut active, &demand, now)
+            .await?;
 
         if let Err(e) = self.assess_health(now_ts).await {
             tracing::warn!("health assessment failed: {e}");
@@ -831,10 +833,19 @@ impl Queen {
                 );
             }
         }
+        // Labels burst drones enroll with pin their jobs even before such a
+        // drone runs, so the jobs reach burst as pinned demand.
+        let pool_labels = self
+            .cfg
+            .burst
+            .as_ref()
+            .map(crate::burst::BurstSettings::pool_labels)
+            .unwrap_or_default();
         let (demand, queue_ages, pinned_groups) = pinned::split_demand(
             &jobs,
             &self.cfg.classes,
             &extra_labels,
+            &pool_labels,
             (demand, queue_ages),
             now,
             |j| self.summarize(j, now),
@@ -871,6 +882,7 @@ impl Queen {
             pr_turn: self.pr_turn(),
             larger_hold: LargerHold::default(),
             mint_mem_mib: job_memory.applied_mint(),
+            mint_fit: job_memory.applied_fit(),
         };
         let mut unit_reserved = Vec::new();
         let mut deploy_grants = Vec::new();
@@ -925,7 +937,7 @@ impl Queen {
             // Do not refill its eligible reserved host with new CI this tick.
             spend_bids(&mut runner_input.drones, &spent_bids);
         }
-        let (mut pinned_grants, mut pinned_decisions) =
+        let (mut pinned_grants, mut pinned_decisions, pinned_unmet, pinned_promote) =
             pinned::place(&pinned_groups, &mut runner_input, &unit_reserved, |j| {
                 self.summarize(j, now)
             });
@@ -1149,17 +1161,26 @@ impl Queen {
                 &drone_rows,
                 &held_after,
                 &burst_unmet,
-                &job_memory::burst_idle(
-                    &idle_after,
-                    || {
-                        crate::allocator::idle_after(
-                            &runner_input.drones,
-                            &held_after,
-                            (&runner_input.classes, &Default::default()),
-                            runner_input.admission,
-                        )
-                    },
-                    &queued_units,
+                &pinned_unmet,
+                (
+                    &job_memory::burst_idle(
+                        &idle_after,
+                        || {
+                            crate::allocator::idle_after(
+                                &runner_input.drones,
+                                &held_after,
+                                (&runner_input.classes, &Default::default()),
+                                runner_input.admission,
+                            )
+                        },
+                        &queued_units,
+                    ),
+                    &crate::allocator::idle_by_scope(
+                        &runner_input.drones,
+                        &held_after,
+                        (&runner_input.classes, &runner_input.mint_mem_mib),
+                        runner_input.admission,
+                    ),
                 ),
             )
             .await;
@@ -1168,7 +1189,14 @@ impl Queen {
         }
 
         let (promote, held) = (&allocation.promote, &runner_input.leases);
-        let start_standby = promotions(promote, &active, held, &capacities, &placement_drones);
+        let start_standby = promotions(
+            &pinned_promote,
+            promote,
+            &active,
+            held,
+            &capacities,
+            &placement_drones,
+        );
         for id in &start_standby {
             if let Some(l) = active.iter().find(|l| &l.id == id) {
                 self.note_served(l.class, l.scope, now_ts);
@@ -1868,6 +1896,7 @@ impl Queen {
                     pr_turn: PrTurn::default(),
                     larger_hold: LargerHold::with_elsewhere(policy.larger.to_vec()),
                     mint_mem_mib: Default::default(),
+                    mint_fit: Default::default(),
                 },
                 &reservations,
                 &backlog,
@@ -2452,7 +2481,8 @@ impl Queen {
         rows: &[DroneRow],
         leases: &[ActiveLease],
         unmet: &[Unmet],
-        idle: &[ClassIdle],
+        pinned: &[crate::burst::PinnedUnmet],
+        (idle, scope_idle): (&[ClassIdle], &[crate::allocator::ScopeIdle]),
     ) -> Option<BurstView> {
         let base = self.cfg.burst.as_ref()?;
         // Overrides are read every pass, so a control write applies at the
@@ -2499,16 +2529,27 @@ impl Queen {
             (true, Some(gce)) => self.discover_burst_vms(cfg, gce, rows, now).await,
             _ => Vec::new(),
         };
+        let pools = cfg.pools();
         let mut drones: Vec<ObservedDrone> = rows
             .iter()
-            .filter(|d| d.name.starts_with(&cfg.drone_prefix))
+            .filter(|d| crate::burst::pool_of(&pools, &d.name).is_some())
             .map(|d| ObservedDrone {
                 name: d.name.clone(),
                 alive: d
                     .last_heartbeat
                     .is_some_and(|t| now - t <= self.cfg.drone_stale_secs),
-                leases: u32::try_from(leases.iter().filter(|l| l.drone_id == d.name).count())
-                    .unwrap_or(u32::MAX),
+                // A standby is an unstarted warm runner: it runs nothing, and
+                // the queen tops every deploy-serving drone up with one, so
+                // counting it kept the GCP deploy drones from ever going idle
+                // (three n2d-standard-16 held all day on 2026-12-05). Deleting
+                // a drone ends its standbys with it (`remove_drone`).
+                leases: u32::try_from(
+                    leases
+                        .iter()
+                        .filter(|l| l.drone_id == d.name && l.state != LeaseState::Standby)
+                        .count(),
+                )
+                .unwrap_or(u32::MAX),
             })
             .collect();
         let (plan, mut vms) = {
@@ -2540,7 +2581,9 @@ impl Queen {
                 &crate::burst::Observed {
                     now,
                     unmet,
+                    pinned,
                     idle,
+                    scope_idle,
                     drones: &drones,
                     vms,
                     breaker_tripped: breaker.tripped(),
@@ -2567,8 +2610,8 @@ impl Queen {
         };
         let view = {
             let mut sim = self.lock_burst();
-            for zone in &failed_zones {
-                sim.state.cool_zone(zone, now + ZONE_COOLDOWN_SECS);
+            for (pool, zone) in &failed_zones {
+                sim.state.cool_zone(pool, zone, now + ZONE_COOLDOWN_SECS);
             }
             sim.state.count(now, plan.outcome);
             for d in &decisions {
@@ -2667,7 +2710,7 @@ impl Queen {
     /// Carry burst actions out for real. Each action becomes one decision,
     /// `<kind>` on success or `<kind>_failed` with the error; a failed action
     /// leaves the VM record as it was, so the next pass retries it. Returns
-    /// the decisions and the zones whose create failed.
+    /// the decisions and the pools and zones whose create failed.
     #[allow(
         clippy::too_many_lines,
         reason = "one arm per action; splitting hides the shared decision shape"
@@ -2679,7 +2722,7 @@ impl Queen {
         actions: &[BurstAction],
         rows: &[DroneRow],
         now: i64,
-    ) -> (Vec<BurstDecision>, Vec<String>) {
+    ) -> (Vec<BurstDecision>, Vec<(String, String)>) {
         let short = |e: &dyn std::fmt::Display| e.to_string().chars().take(300).collect::<String>();
         let Some(gce) = self.gce.as_ref() else {
             let d = BurstDecision::new(
@@ -2693,25 +2736,30 @@ impl Queen {
         };
         let mut out = Vec::new();
         let mut failed_zones = Vec::new();
+        let pools = cfg.pools();
         for a in actions {
             let (action, drone, detail) = match a {
-                BurstAction::Create { zone } => {
-                    let (drone, vm) = crate::burst::new_vm_names(cfg, now, |n| {
+                BurstAction::Create { pool, zone } => {
+                    let Some(pool) = pools.iter().find(|p| &p.name == pool) else {
+                        continue;
+                    };
+                    let (drone, vm) = crate::burst::new_vm_names(pool, now, |n| {
                         vms.iter().any(|v| v.drone == n) || rows.iter().any(|r| r.name == n)
                     });
+                    let what = format!("pool {} ({})", pool.name, pool.machine_type);
                     match self
-                        .create_burst_vm(cfg, gce, vms, (&drone, &vm, zone), now)
+                        .create_burst_vm(cfg, pool, gce, vms, (&drone, &vm, zone), now)
                         .await
                     {
-                        Ok(None) => ("create", Some(drone), format!("{vm} in {zone}")),
+                        Ok(None) => ("create", Some(drone), format!("{vm} in {zone}, {what}")),
                         Ok(Some(unconfirmed)) => (
                             "create",
                             Some(drone),
-                            format!("{vm} in {zone}; create not confirmed: {unconfirmed}"),
+                            format!("{vm} in {zone}, {what}; create not confirmed: {unconfirmed}"),
                         ),
                         Err(e) => {
-                            failed_zones.push(zone.clone());
-                            ("create_failed", Some(drone), format!("{zone}: {e}"))
+                            failed_zones.push((pool.name.clone(), zone.clone()));
+                            ("create_failed", Some(drone), format!("{zone}, {what}: {e}"))
                         }
                     }
                 }
@@ -2791,6 +2839,7 @@ impl Queen {
     async fn create_burst_vm(
         &self,
         cfg: &BurstSettings,
+        pool: &crate::burst::Pool,
         gce: &GceClient,
         vms: &mut Vec<BurstVm>,
         (drone, vm, zone): (&str, &str, &str),
@@ -2812,7 +2861,9 @@ impl Queen {
         let g = cfg.gce();
         let authkey = crate::tskey::mint_for_vm(g, vm).await?;
         // Read before enrolling: with no template the queen creates nothing.
-        let (template_ref, template) = gce.burst_template(g).await?;
+        let (template_ref, template) = gce
+            .burst_template(g, pool.instance_template.as_deref())
+            .await?;
         let token = crate::admin::enroll_drone(&self.store, drone, now)
             .await
             .map_err(|e| format!("enroll {drone}: {e}"))?;
@@ -2821,6 +2872,7 @@ impl Queen {
             &VmSpec {
                 vm,
                 drone,
+                pool,
                 tailscale_authkey: &authkey,
                 enroll_token: &token,
             },
@@ -2868,96 +2920,6 @@ impl Queen {
         }
     }
 
-    /// Reconcile the VM records with the burst VMs Compute Engine actually
-    /// runs (by label), so a VM the queen lost track of still counts toward
-    /// `max_drones` and is cleaned up. A VM whose drone is enrolled but has
-    /// no live record is adopted and then handled like any other. A VM whose
-    /// drone is not enrolled can never serve (its token is gone or never
-    /// existed) and is deleted now; it stays recorded, and counted, until a
-    /// delete succeeds, and a failed delete is retried on the next pass.
-    async fn discover_burst_vms(
-        &self,
-        cfg: &BurstSettings,
-        gce: &GceClient,
-        rows: &[DroneRow],
-        now: i64,
-    ) -> Vec<BurstDecision> {
-        let listed = match gce.list_burst_instances().await {
-            Ok(listed) => listed,
-            Err(e) => {
-                tracing::warn!("burst: list burst VMs failed: {e}");
-                return vec![BurstDecision::new(
-                    now,
-                    false,
-                    "discover_failed",
-                    None,
-                    e.to_string().chars().take(300).collect(),
-                )];
-            }
-        };
-        let mut doomed: Vec<(String, crate::gce::ListedVm)> = Vec::new();
-        {
-            let mut sim = self.lock_burst();
-            for l in listed {
-                let tracked = sim.vms.iter().any(|v| v.vm == l.vm && v.ended_at.is_none());
-                let ours = !l.drone.is_empty() && l.drone.starts_with(&cfg.drone_prefix);
-                let enrolled = ours && rows.iter().any(|r| r.name == l.drone);
-                let drone = if ours { l.drone.clone() } else { l.vm.clone() };
-                if !tracked {
-                    let created = l.created_at.map_or(now, |t| t.min(now));
-                    let mut vm =
-                        crate::burst::new_vm(drone.clone(), l.vm.clone(), l.zone.clone(), created);
-                    if !enrolled {
-                        // Not provisioning: it never will. Draining also
-                        // makes the rule delete it if the delete below fails.
-                        vm.draining_at = Some(now);
-                    }
-                    sim.vms.push(vm);
-                    tracing::warn!(
-                        "burst: found unrecorded VM {} in {} ({drone})",
-                        l.vm,
-                        l.zone
-                    );
-                }
-                if !enrolled {
-                    doomed.push((drone, l));
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for (drone, l) in doomed {
-            let (action, detail) = match gce.delete_instance(&l.zone, &l.vm).await {
-                Ok(_) => {
-                    {
-                        let mut sim = self.lock_burst();
-                        for v in sim.vms.iter_mut().filter(|v| v.vm == l.vm) {
-                            v.ended_at.get_or_insert(now);
-                        }
-                    }
-                    // Its tailnet device, if it ever joined, has the drone label's name.
-                    if l.drone.starts_with(&cfg.drone_prefix) {
-                        crate::tskey::remove_device(cfg.gce(), &l.drone).await;
-                    }
-                    (
-                        "delete",
-                        format!("orphan {} in {}: drone not enrolled", l.vm, l.zone),
-                    )
-                }
-                Err(e) => (
-                    "delete_failed",
-                    format!(
-                        "orphan {} in {}: {}",
-                        l.vm,
-                        l.zone,
-                        e.to_string().chars().take(300).collect::<String>()
-                    ),
-                ),
-            };
-            out.push(BurstDecision::new(now, false, action, Some(drone), detail));
-        }
-        out
-    }
-
     pub(crate) fn class_slots(&self, drones: &[DroneState]) -> BTreeMap<Class, u32> {
         Class::ALL
             .into_iter()
@@ -2978,10 +2940,12 @@ impl Queen {
 
 mod admission;
 mod build;
+mod burst_discover;
 mod capacity_alarm;
 mod coverage;
 mod families;
 mod hostlost;
+mod idle_pending;
 mod job_memory;
 mod pinned;
 mod rollout_pass;

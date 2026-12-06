@@ -115,6 +115,7 @@ impl Queen {
             version: build.version,
             at: now,
             pid: std::process::id(),
+            starting: false,
         };
         match tokio::task::spawn_blocking(move || crate::update::health::write(&path, &record))
             .await

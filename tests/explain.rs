@@ -34,6 +34,7 @@ fn input(drones: Vec<DroneState>, count: u32) -> AllocatorInput {
         pr_turn: PrTurn::default(),
         larger_hold: LargerHold::default(),
         mint_mem_mib: Default::default(),
+        mint_fit: Default::default(),
     }
 }
 

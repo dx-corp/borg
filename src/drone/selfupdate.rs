@@ -151,12 +151,24 @@ impl SelfUpdate {
 
     /// Record a successful heartbeat for the updater's health check.
     pub fn record_health(&self, version: &str, now: i64) -> io::Result<()> {
+        self.write_health(version, now, false)
+    }
+
+    /// Record that this build is up and starting (sweeping, probing the
+    /// host) before its first heartbeat, so the updater waits for it instead
+    /// of rolling back a slow start.
+    pub fn record_starting(&self, version: &str, now: i64) -> io::Result<()> {
+        self.write_health(version, now, true)
+    }
+
+    fn write_health(&self, version: &str, now: i64, starting: bool) -> io::Result<()> {
         health::write(
             &self.health_path(),
             &HealthRecord {
                 version: version.to_owned(),
                 at: now,
                 pid: std::process::id(),
+                starting,
             },
         )
     }

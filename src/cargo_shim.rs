@@ -49,6 +49,8 @@ pub const INFRASTRUCTURE_EXIT: i32 = 125;
 pub const REFUSED_EXIT: i32 = 2;
 /// Exit code of a build stopped at its time limit, as `timeout(1)` uses.
 pub const TIMEOUT_EXIT: i32 = 124;
+/// The shell's exit code for a command it cannot find.
+const COMMAND_NOT_FOUND_EXIT: i32 = 127;
 
 /// The profile every gated build gets unless the caller set its own value
 /// (`docs/development.md`, "Rust builds for agents").
@@ -803,7 +805,8 @@ async fn run_local(build: LocalBuild<'_>) -> i32 {
         Ok(grant) => grant,
         Err(error @ AcquireError::Unavailable { .. }) => {
             eprintln!(
-                "borg cargo: not building: {error}. Builds on this host are admitted by its borg drone; start it (macOS: sudo launchctl kickstart -k system/org.borg.drone) and run this again. BORG_CARGO_BYPASS=1 builds without admission, for repairing the drone only."
+                "borg cargo: not building: {error}. {}",
+                unavailable_fix(&error)
             );
             return INFRASTRUCTURE_EXIT;
         }
@@ -891,6 +894,41 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+/// Names the binary answers to as the cargo shim, by the file it was started
+/// as: `cargo`, installed ahead of the real one on `PATH`, and `bargo`, the
+/// same shim under a name of its own that never shadows anything.
+pub const SHIM_NAMES: [&str; 2] = ["cargo", "bargo"];
+
+/// Whether a binary started as `argv0` is the cargo shim.
+pub fn answers_as_cargo(argv0: &Path) -> bool {
+    argv0
+        .file_stem()
+        .is_some_and(|stem| SHIM_NAMES.iter().any(|name| stem == *name))
+}
+
+/// What to do when no drone answers on the admission socket.
+pub fn unavailable_fix(error: &AcquireError) -> String {
+    let denied = matches!(
+        error,
+        AcquireError::Unavailable { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied
+    );
+    let bypass = "BORG_CARGO_BYPASS=1 builds without admission, for repairing the drone only.";
+    if denied {
+        // The socket is the drone user's and its group's (0660).
+        return format!(
+            "The drone answers only its own group: add this user to it (Linux: sudo usermod -aG borg \"$USER\"), then open a new login session, since a running one keeps the groups it started with. {bypass}"
+        );
+    }
+    let start = if cfg!(target_os = "macos") {
+        "sudo launchctl kickstart -k system/org.borg.drone"
+    } else {
+        "sudo systemctl restart borg-drone"
+    };
+    format!(
+        "Builds on this host are admitted by its borg drone; start it ({start}) and run this again. {bypass}"
+    )
+}
+
 /// Submit the build as a work unit. `Err` says why the fleet did not finish
 /// it; nothing ran to completion there.
 async fn run_fleet(
@@ -906,14 +944,25 @@ async fn run_fleet(
     if queen.is_none() || token.is_none() {
         return Err("no queen or client token is configured".to_owned());
     }
-    // A unit for this platform runs on this host's drone. When that drone is
-    // not taking fleet work, a unit would only wait out its pickup limit.
+    // A unit runs on this host's drone when it takes fleet work. When it
+    // does not (a shared workstation whose drone only admits local builds),
+    // another drone of this platform may; with neither, a unit would only
+    // wait out its pickup limit, so the fleet is asked only for a running
+    // unit to join or a receipt to reuse.
     let socket = admission::default_socket();
     let placement = match (admission::status(&socket).await, queen.as_deref()) {
         (Ok(drone), Some(queen)) if drone.fleet_ready() => {
             crate::unit_status::placeable_here(queen, drone.hostname.as_deref(), class).await
         }
-        (Ok(_), _) => Err("this host's drone is not taking fleet work now".to_owned()),
+        (Ok(drone), Some(queen)) => crate::unit_status::placeable_elsewhere(
+            queen,
+            drone.hostname.as_deref(),
+            &crate::run::local_platform(),
+            class,
+        )
+        .await
+        .map_err(|why| format!("this host's drone is not taking fleet work now, and {why}")),
+        (Ok(_), None) => Err("this host's drone is not taking fleet work now".to_owned()),
         (Err(error), _) => Err(error.to_string()),
     };
     if !inv.locked {
@@ -955,7 +1004,10 @@ async fn run_fleet(
         remote_only: false,
         result_file: None,
         give_up_unplaceable: true,
-        argv: unit_argv(real, &snap.prefix, &profile, args),
+        // `cargo` as the drone's PATH resolves it: the path of this host's
+        // cargo means nothing on another drone, and a unit keyed by it would
+        // never match the same check submitted from another host.
+        argv: unit_argv(Path::new("cargo"), &snap.prefix, &profile, args),
     };
     // Cargo writes its progress and diagnostics to standard error, and a
     // unit's log is both streams in order, so that is where it goes.
@@ -965,6 +1017,14 @@ async fn run_fleet(
             Ok(()) => error,
             Err(why) => format!("{why}: {error}"),
         })?;
+    // The shell's "command not found": the drone has no cargo on its PATH,
+    // which says nothing about this build.
+    if result.exit_code == COMMAND_NOT_FOUND_EXIT {
+        return Err(format!(
+            "unit {} found no cargo on the drone (exit {COMMAND_NOT_FOUND_EXIT})",
+            result.unit_id.as_deref().unwrap_or("?")
+        ));
+    }
     if let (Some(provenance), Some(unit)) = (&result.provenance, &result.unit_id) {
         eprintln!(
             "borg cargo: unit {unit} ({provenance}) for tree {} exited {}",

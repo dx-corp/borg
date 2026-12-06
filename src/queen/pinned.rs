@@ -18,8 +18,11 @@ use crate::allocator::{
     ActiveLease, AllocatorInput, Demand, Grant, LeaseState, PlacementDecision, QueueAge,
     Reservation, allocate_reserved,
 };
+use crate::burst::PinnedUnmet;
 use crate::classes::{Class, Classes, parse_disk_label};
 use crate::github::QueuedJob;
+
+use super::coverage::PinnedPromotion;
 
 /// `Queen::summarize` of some jobs: its queue, demand, ages and families.
 type Summary<Q, F> = (Q, Vec<Demand>, Vec<QueueAge>, F);
@@ -52,11 +55,12 @@ pub(super) fn split_demand<Q, F>(
     jobs: &[QueuedJob],
     classes: &Classes,
     extra_labels: &HashMap<String, Vec<String>>,
+    pool_labels: &[String],
     (demand, ages): (Vec<Demand>, Vec<QueueAge>),
     now: OffsetDateTime,
     summarize: impl Fn(&[QueuedJob]) -> Summary<Q, F>,
 ) -> (Vec<Demand>, Vec<QueueAge>, BTreeMap<PinKey, PinnedGroup>) {
-    let (unpinned, groups) = split(jobs, classes, extra_labels);
+    let (unpinned, groups) = split(jobs, classes, extra_labels, pool_labels);
     if groups.is_empty() {
         return (demand, ages, groups);
     }
@@ -69,15 +73,19 @@ pub(super) fn split_demand<Q, F>(
 /// labels. Runs after deploy and unit claims and before class demand: the
 /// grants are added to `input` as running leases, which hold room in the class
 /// pass but never count as cover for class demand. Pinned demand left unmet is
-/// not burst or wake demand: a new VM would not carry the label.
+/// not wake demand, and is burst demand only for a burst pool whose drones
+/// enroll with every label the group asks for (returned as `PinnedUnmet`):
+/// no other new drone would carry them.
 pub(super) fn place<Q, F>(
     groups: &BTreeMap<PinKey, PinnedGroup>,
     input: &mut AllocatorInput,
     reserved: &[Reservation],
     summarize: impl Fn(&[QueuedJob]) -> Summary<Q, F>,
-) -> (Vec<Grant>, Vec<PlacementDecision>) {
+) -> Placed {
     let mut grants = Vec::new();
     let mut decisions = Vec::new();
+    let mut unmet = Vec::new();
+    let mut promote = Vec::new();
     for group in groups.values() {
         let (_, demand, ages, _) = summarize(&group.jobs);
         let mut sub = input.clone();
@@ -108,6 +116,12 @@ pub(super) fn place<Q, F>(
         sub.queue_ages = ages;
         sub.warm_floors = Vec::new();
         let mut placed = allocate_reserved(&sub, reserved);
+        if !group.wants.is_empty() {
+            unmet.extend(placed.unmet.iter().map(|u| PinnedUnmet {
+                labels: group.wants.clone(),
+                unmet: *u,
+            }));
+        }
         // The runner carries the job's disk labels as the job spells them
         // (GitHub matches labels by name, case-insensitively), so GitHub
         // hands it the job.
@@ -125,9 +139,24 @@ pub(super) fn place<Q, F>(
         input.leases.extend(held);
         grants.extend(placed.grants);
         decisions.extend(placed.decisions);
+        // Standbys on the group's drones carry its labels and cover its
+        // deploy jobs in this pass, so it mints nothing for them: start them,
+        // or the jobs wait behind runners that never start.
+        promote.extend(placed.promote.into_iter().map(|p| PinnedPromotion {
+            drones: group.drones.clone(),
+            promote: p,
+        }));
     }
-    (grants, decisions)
+    (grants, decisions, unmet, promote)
 }
+
+/// What [`place`] grants, decides, leaves unmet and promotes.
+pub(super) type Placed = (
+    Vec<Grant>,
+    Vec<PlacementDecision>,
+    Vec<PinnedUnmet>,
+    Vec<PinnedPromotion>,
+);
 
 /// The labels a pinned group asks for (lower case, as GitHub compares them).
 pub(super) type PinKey = BTreeSet<String>;
@@ -136,8 +165,10 @@ pub(super) type PinKey = BTreeSet<String>;
 /// ones pinned to the drones carrying those labels.
 ///
 /// A job is pinned by the labels it asks for that some fresh drone offers in
-/// `extra_labels` (already sanitized: never a class label). A label no drone
-/// offers pins nothing (`self-hosted`, `Linux`, `X64`, or a static runner's
+/// `extra_labels` (already sanitized: never a class label), or that a burst
+/// pool's drones enroll with (`pool_labels`), so the job is not counted as
+/// class demand that a runner without the label would never take. A label no
+/// drone or pool offers pins nothing (`self-hosted`, `Linux`, `X64`, or a static runner's
 /// own lane label), so such jobs keep today's class placement. A pinned job
 /// whose labels no single drone covers is dropped from demand: no runner
 /// borg can mint would be handed it.
@@ -146,6 +177,7 @@ pub(super) fn split(
     jobs: &[QueuedJob],
     classes: &Classes,
     extra_labels: &HashMap<String, Vec<String>>,
+    pool_labels: &[String],
 ) -> (Vec<QueuedJob>, BTreeMap<PinKey, PinnedGroup>) {
     let carried: BTreeMap<&str, BTreeSet<String>> = extra_labels
         .iter()
@@ -156,7 +188,12 @@ pub(super) fn split(
             )
         })
         .collect();
-    let offered: BTreeSet<&String> = carried.values().flatten().collect();
+    let pooled: BTreeSet<String> = classes
+        .sanitize_extra_labels(pool_labels)
+        .iter()
+        .map(|l| l.to_ascii_lowercase())
+        .collect();
+    let offered: BTreeSet<&String> = carried.values().flatten().chain(&pooled).collect();
     let mut unpinned = Vec::new();
     let mut groups: BTreeMap<PinKey, PinnedGroup> = BTreeMap::new();
     for job in jobs {
@@ -188,6 +225,7 @@ pub(super) fn split(
                 .filter(|(_, has)| wants.is_subset(has))
                 .map(|(drone, _)| (*drone).to_owned())
                 .collect(),
+            wants: wants.clone(),
             disk_gib,
             disk_labels: disk_labels.clone(),
             jobs: Vec::new(),
@@ -203,6 +241,8 @@ pub(super) fn split(
 pub(super) struct PinnedGroup {
     /// Fresh drones whose runners carry every label of the group.
     pub(super) drones: BTreeSet<String>,
+    /// The offered labels the jobs ask for (lower case), disk labels aside.
+    pub(super) wants: BTreeSet<String>,
     /// Free work disk the group's jobs ask for (`borg-disk-<N>g`), GiB: the
     /// largest of their disk labels.
     pub(super) disk_gib: Option<u64>,
@@ -269,7 +309,7 @@ mod tests {
             job(2, &["self-hosted", "Linux", "X64", "ci-medium-pr"]),
             job(3, &["internal-arc", "some-static-lane"]),
         ];
-        let (unpinned, groups) = split(&jobs, &Classes::default(), &fleet());
+        let (unpinned, groups) = split(&jobs, &Classes::default(), &fleet(), &[]);
         assert_eq!(unpinned, jobs);
         assert!(groups.is_empty());
     }
@@ -281,7 +321,7 @@ mod tests {
             job(2, &["ci-heavy"]),
             job(3, &["ci-heavy", "highmem"]),
         ];
-        let (unpinned, groups) = split(&jobs, &Classes::default(), &fleet());
+        let (unpinned, groups) = split(&jobs, &Classes::default(), &fleet(), &[]);
         assert_eq!(unpinned, [jobs[1].clone()]);
         let key: PinKey = ["highmem".to_owned()].into();
         let g = &groups[&key];
@@ -297,13 +337,13 @@ mod tests {
     #[test]
     fn several_labels_need_one_drone_carrying_all_of_them() {
         let jobs = [job(1, &["ci-medium", "on-prem", "highmem"])];
-        let (_, groups) = split(&jobs, &Classes::default(), &fleet());
+        let (_, groups) = split(&jobs, &Classes::default(), &fleet(), &[]);
         let g = groups.values().next().unwrap();
         assert_eq!(g.drones, ["vm-2".to_owned()].into_iter().collect());
 
         let mut no_single = fleet();
         no_single.remove("vm-2");
-        let (unpinned, groups) = split(&jobs, &Classes::default(), &no_single);
+        let (unpinned, groups) = split(&jobs, &Classes::default(), &no_single, &[]);
         assert!(unpinned.is_empty(), "no runner borg mints could take it");
         assert!(groups.values().next().unwrap().drones.is_empty());
     }
@@ -335,10 +375,22 @@ mod tests {
         drones: Vec<crate::allocator::DroneState>,
         leases: Vec<ActiveLease>,
     ) -> Vec<Grant> {
-        let classes = Classes::default();
         let extra: HashMap<String, Vec<String>> =
             drones.iter().map(|d| (d.id.clone(), Vec::new())).collect();
-        let (unpinned, groups) = split(jobs, &classes, &extra);
+        placed_full(jobs, drones, leases, &extra, &[]).0
+    }
+
+    /// Split and place `jobs` on `drones` carrying `extra` labels, with burst
+    /// pools offering `pool_labels`: every grant and the pinned unmet demand.
+    fn placed_full(
+        jobs: &[QueuedJob],
+        drones: Vec<crate::allocator::DroneState>,
+        leases: Vec<ActiveLease>,
+        extra: &HashMap<String, Vec<String>>,
+        pool_labels: &[String],
+    ) -> (Vec<Grant>, Vec<PinnedUnmet>) {
+        let classes = Classes::default();
+        let (unpinned, groups) = split(jobs, &classes, extra, pool_labels);
         let summarize = |jobs: &[QueuedJob]| {
             let demand: Vec<Demand> = jobs
                 .iter()
@@ -365,10 +417,120 @@ mod tests {
             pr_turn: crate::allocator::PrTurn::default(),
             larger_hold: crate::allocator::LargerHold::default(),
             mint_mem_mib: Default::default(),
+            mint_fit: Default::default(),
         };
-        let (mut grants, _) = place(&groups, &mut input, &[], summarize);
+        let (mut grants, _, unmet, _) = place(&groups, &mut input, &[], summarize);
         grants.extend(allocate_reserved(&input, &[]).grants);
-        grants
+        (grants, unmet)
+    }
+
+    #[test]
+    fn a_burst_pool_label_pins_its_jobs_and_reports_them_unmet_until_a_drone_carries_it() {
+        // A medium deploy job asking for the deploy pool's label, no drone
+        // carrying it: no runner is minted on the plain drone (GitHub would
+        // never hand it the job), and the job is pinned unmet demand for a
+        // pool with that label.
+        let jobs = [job(1, &["borg-ci-medium-deploy", "GCP-usc1"])];
+        let pool = ["gcp-usc1".to_owned()];
+        let plain: HashMap<String, Vec<String>> = [("plain".to_owned(), Vec::new())].into();
+        let (unpinned, groups) = split(&jobs, &Classes::default(), &plain, &pool);
+        assert!(unpinned.is_empty());
+        assert!(groups.values().next().unwrap().drones.is_empty());
+        let (grants, unmet) =
+            placed_full(&jobs, vec![drone("plain", 69)], Vec::new(), &plain, &pool);
+        assert!(grants.is_empty(), "{grants:?}");
+        assert_eq!(
+            unmet,
+            [PinnedUnmet {
+                labels: ["gcp-usc1".to_owned()].into(),
+                unmet: crate::allocator::Unmet {
+                    class: Class::Medium,
+                    scope: crate::classes::Scope::Deploy,
+                    count: 1,
+                },
+            }]
+        );
+        // Without the pool the label pins nothing: today's class demand.
+        let (unpinned, groups) = split(&jobs, &Classes::default(), &plain, &[]);
+        assert_eq!(unpinned.len(), 1);
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn a_standby_on_a_labelled_drone_is_promoted_for_pinned_deploy_jobs() {
+        // The deploy drone carrying the pool's label holds a medium deploy
+        // standby: it covers the pinned job, so nothing is minted or left
+        // unmet, and the group promotes it rather than leave the job queued.
+        let jobs = [job(1, &["borg-ci-medium-deploy", "gcp-usc1"])];
+        let extra: HashMap<String, Vec<String>> =
+            [("gcp-deploy-q1".to_owned(), vec!["gcp-usc1".to_owned()])].into();
+        let classes = Classes::default();
+        let (_, groups) = split(&jobs, &classes, &extra, &["gcp-usc1".to_owned()]);
+        let summarize = |_: &[QueuedJob]| {
+            let demand = vec![Demand {
+                class: Class::Medium,
+                scope: crate::classes::Scope::Deploy,
+                count: 1,
+            }];
+            ((), demand, Vec::new(), ())
+        };
+        let mut input = AllocatorInput {
+            classes,
+            demand: Vec::new(),
+            drones: vec![drone("gcp-deploy-q1", 69)],
+            leases: vec![ActiveLease {
+                drone_id: "gcp-deploy-q1".into(),
+                class: Class::Medium,
+                scope: crate::classes::Scope::Deploy,
+                state: LeaseState::Standby,
+                disk_mib: None,
+                mem_mib: None,
+            }],
+            warm_floors: Vec::new(),
+            queue_ages: Vec::new(),
+            served: Vec::new(),
+            starvation_after_secs: None,
+            weights: crate::bid::ScoreWeights::default(),
+            admission: None,
+            pr_turn: crate::allocator::PrTurn::default(),
+            larger_hold: crate::allocator::LargerHold::default(),
+            mint_mem_mib: Default::default(),
+            mint_fit: Default::default(),
+        };
+        let (grants, _, unmet, promote) = place(&groups, &mut input, &[], summarize);
+        assert!(grants.is_empty(), "{grants:?}");
+        assert!(unmet.is_empty(), "{unmet:?}");
+        assert_eq!(
+            promote,
+            [PinnedPromotion {
+                drones: ["gcp-deploy-q1".to_owned()].into(),
+                promote: crate::allocator::Promotion {
+                    class: Class::Medium,
+                    count: 1,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn pinned_jobs_are_placed_only_on_drones_carrying_the_label() {
+        // Once a drone carries the pool's label, the job goes only there.
+        let jobs = [job(1, &["borg-ci-medium-pr", "gcp-usc1"])];
+        let extra: HashMap<String, Vec<String>> = [
+            ("plain".to_owned(), Vec::new()),
+            ("gcp-deploy-q1".to_owned(), vec!["gcp-usc1".to_owned()]),
+        ]
+        .into();
+        let (grants, unmet) = placed_full(
+            &jobs,
+            vec![drone("plain", 69), drone("gcp-deploy-q1", 69)],
+            Vec::new(),
+            &extra,
+            &["gcp-usc1".to_owned()],
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert_eq!(grants[0].drone_id, "gcp-deploy-q1");
+        assert!(unmet.is_empty());
     }
 
     #[test]
@@ -377,7 +539,7 @@ mod tests {
             job(1, &["borg-ci-medium-pr", "borg-disk-32g"]),
             job(2, &["borg-ci-medium-pr"]),
         ];
-        let (unpinned, groups) = split(&jobs, &Classes::default(), &fleet());
+        let (unpinned, groups) = split(&jobs, &Classes::default(), &fleet(), &[]);
         assert_eq!(unpinned, [jobs[1].clone()]);
         let g = &groups[&PinKey::from(["borg-disk-32g".to_owned()])];
         assert_eq!(g.disk_gib, Some(32));

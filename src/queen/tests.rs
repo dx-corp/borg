@@ -340,6 +340,7 @@ fn the_queued_family_picks_the_owned_host_that_runs_it_fastest() {
             pr_turn: PrTurn::default(),
             larger_hold: crate::allocator::LargerHold::default(),
             mint_mem_mib: Default::default(),
+            mint_fit: Default::default(),
         });
         a.grants[0].drone_id.clone()
     };

@@ -9,6 +9,7 @@ MARK=/var/lib/borg-burst-bootstrapped
 QUEEN_URL='__QUEEN_URL__'
 DRONE='__DRONE__'
 TAG='__TAG__'
+TRUST='__TRUST__'
 MAX_VCPU='__MAX_VCPU__'
 MAX_MEM_MIB='__MAX_MEM_MIB__'
 MD=http://metadata.google.internal/computeMetadata/v1/instance/attributes
@@ -48,7 +49,7 @@ else
 fi
 install -m 755 ./borg /usr/local/bin/borg
 /usr/local/bin/borg drone install --queen "$QUEEN_URL" --token-file "$W/drone.token" \
-  --trust shared --max-vcpu "$MAX_VCPU" --max-mem-mib "$MAX_MEM_MIB"
+  --trust "$TRUST" --max-vcpu "$MAX_VCPU" --max-mem-mib "$MAX_MEM_MIB" __EXTRA_LABEL_ARGS__
 rc=$?
 shred -u drone.token
 [ "$rc" -eq 0 ] || { echo "borg-burst: drone install rc=$rc"; exit 14; }

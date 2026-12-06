@@ -124,6 +124,8 @@ pub struct Drone {
     host_view: Option<hostview::HostView>,
     /// The queen wants another version: stop taking leases until idle.
     update_wanted: AtomicBool,
+    /// Consecutive heartbeats whose `docker info` probe missed.
+    docker_misses: invariants::DockerMisses,
     /// Removes fouled slots as root, beside the heartbeats.
     fouled_retry: Arc<FouledRetry>,
     /// The last tools probe, reused for a minute.
@@ -274,6 +276,7 @@ impl Drone {
             selfupdate,
             host_view,
             update_wanted: AtomicBool::new(false),
+            docker_misses: invariants::DockerMisses::default(),
             fouled_retry,
             invariant_failures: Mutex::new(Vec::new()),
             network_probe: Arc::default(),
@@ -801,7 +804,7 @@ impl Drone {
         }
         f.extend(invariants::fast_checks(
             self.host.as_ref(),
-            docker_usable,
+            self.docker_misses.answers(docker_usable),
             disk_blocked,
         ));
         if let Ok(p) = self.network_probe.lock()
@@ -897,6 +900,23 @@ impl Drone {
             .flatten()
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
         let _ = self.reported_version.set(version);
+    }
+
+    /// Tell the updater this build is up before the startup sweep and the
+    /// first heartbeat, which can take minutes on a loaded host
+    /// ([`crate::update::health::HealthRecord::starting`]).
+    async fn record_starting(&self) {
+        let Some(su) = &self.selfupdate else {
+            return;
+        };
+        self.measure_version().await;
+        let Some(own) = self.reported_version.get() else {
+            return;
+        };
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if let Err(e) = su.record_starting(own, now) {
+            tracing::warn!("write starting health record: {e}");
+        }
     }
 
     /// What a successful heartbeat means for self-update: the queen has the
@@ -1014,6 +1034,7 @@ impl Drone {
     }
 
     pub async fn run(self, shutdown: impl std::future::Future<Output = ()>) {
+        self.record_starting().await;
         self.startup_sweep().await;
         let mut tasks = JoinSet::new();
         let cache_background = self.caches.spawn_background();
@@ -1048,7 +1069,16 @@ impl Drone {
                         self.fouled_retry.kick();
                         continue;
                     }
-                    match self.heartbeat_once(self.cfg.accept_leases, &mut tasks).await {
+                    // A heartbeat on a loaded host can take minutes (docker
+                    // probes that time out). Stopping must not wait for it:
+                    // on 2026-12-03 dev-desktop took 2m19s to stop, past
+                    // systemd's patience and the updater's health window.
+                    // Dropping it starts no lease; the queen requeues a grant.
+                    let beat = tokio::select! {
+                        r = self.heartbeat_once(self.cfg.accept_leases, &mut tasks) => r,
+                        () = &mut shutdown => break,
+                    };
+                    match beat {
                         Ok(_) => {
                             failures = 0;
                             last_ok_at = time::OffsetDateTime::now_utc().unix_timestamp();

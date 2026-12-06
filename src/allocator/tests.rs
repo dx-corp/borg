@@ -4,7 +4,9 @@ mod admitting;
 mod deploy_turns;
 mod disk_reserve;
 mod job_memory;
+mod mint_fit;
 mod reservations;
+mod scope_idle;
 mod single_heavy_slot;
 
 /// 28 GiB host with 16 vCPU and Docker, already net of the OS reserve.
@@ -53,6 +55,7 @@ fn input(demand: &[(Class, Scope, u32)], drones: Vec<DroneState>) -> AllocatorIn
         pr_turn: PrTurn::default(),
         larger_hold: LargerHold::default(),
         mint_mem_mib: Default::default(),
+        mint_fit: Default::default(),
     }
 }
 
