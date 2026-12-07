@@ -2032,14 +2032,19 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
     )
     .unwrap();
     let spawn = || {
-        tokio::process::Command::new(crate::admin_cli::borg_bin())
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test fixture: run two Cargo-built borg queens against one temporary config to prove failover; owned children killed on drop"
+        )]
+        let child = tokio::process::Command::new(crate::admin_cli::borg_bin())
             .args(["queen", "run", "--config"])
             .arg(&cfg)
             .env("BORG_APP_PRIVATE_KEY", &h.private_pem)
             .env_remove("BORG_JANITOR_TOKEN")
             .kill_on_drop(true)
             .spawn()
-            .unwrap()
+            .unwrap();
+        child
     };
     let mut primary = spawn();
     let store = h.queen.store();
