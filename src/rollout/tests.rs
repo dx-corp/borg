@@ -70,6 +70,7 @@ fn drone(name: &str, os: &str, version: &str, since: i64) -> DroneView {
         version_since: Some(since),
         slots: BTreeMap::new(),
         in_service: true,
+        labels: BTreeSet::new(),
     }
 }
 
@@ -1217,6 +1218,55 @@ fn a_wave_never_drains_the_last_busy_drone_of_a_scope() {
         c.state.members.contains(&"borg-deploy".to_owned()),
         "{:?}",
         c.waiting
+    );
+}
+
+#[test]
+fn a_wave_never_drains_the_last_drone_carrying_a_label() {
+    // 12/07: GCP deploy drones counted as another home for pve50's deploy
+    // work, but only pve50 carries cgroup-host-ns, which the Dex gate and the
+    // promotion smoke ask for. The wave cordoned it behind a finalizer that
+    // waited on a gate only pve50 could run.
+    let mut f = morning_fleet();
+    set_version(&mut f, &["pve-a"], NEW, 0);
+    let mut deploy = drone("borg-deploy", "linux", OLD, 0);
+    deploy.trust = Trust::Deploy;
+    deploy.has_active_leases = true;
+    deploy.slots = [(Class::Medium, 2), (Class::Light, 4)].into();
+    deploy.labels = ["cgroup-host-ns".to_owned()].into();
+    f.push(deploy);
+    let s = RolloutSettings {
+        canary_oses: vec!["linux".into()],
+        ..settings()
+    };
+    let gcp = |labels: &[&str]| {
+        let mut g = burst("gcp-deploy-1");
+        g.trust = Trust::DeployOnly;
+        g.slots = [(Class::Medium, 3), (Class::Light, 3)].into();
+        g.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+        set_version(std::slice::from_mut(&mut g), &["gcp-deploy-1"], NEW, 0);
+        g
+    };
+
+    // A deploy drone without the label does not free it.
+    let mut g = f.clone();
+    g.push(gcp(&["gcp-usc1"]));
+    let a = advance(1000, &s, OLD, NEW, Some(last_wave(1000)), &g, &[], &[]);
+    assert!(!a.state.members.contains(&"borg-deploy".to_owned()));
+    let why = a.waiting.as_deref().unwrap();
+    assert!(
+        why.contains("borg-deploy waits: it is the last drone in service"),
+        "{why}"
+    );
+
+    // One that carries it (and more) does.
+    let mut g = f.clone();
+    g.push(gcp(&["cgroup-host-ns", "gcp-usc1"]));
+    let b = advance(1000, &s, OLD, NEW, Some(last_wave(1000)), &g, &[], &[]);
+    assert!(
+        b.state.members.contains(&"borg-deploy".to_owned()),
+        "{:?}",
+        b.waiting
     );
 }
 

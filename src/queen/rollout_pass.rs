@@ -217,6 +217,12 @@ impl Queen {
                             .collect()
                     })
                     .unwrap_or_default(),
+                labels: self
+                    .cfg
+                    .classes
+                    .sanitize_extra_labels(&d.extra_labels)
+                    .into_iter()
+                    .collect(),
             })
             .collect();
         let Some(previous) = self

@@ -436,6 +436,11 @@ pub struct DroneView {
     /// Leases of each class the drone holds when empty; capacity a told drone
     /// takes out of service until it updates.
     pub(crate) slots: BTreeMap<Class, u32>,
+    /// Its extra placement labels (`cgroup-host-ns`, `gcp-usc1`, ...). A job
+    /// that asks for one runs only on a drone that carries it, so
+    /// [`last_of_scope`] counts only drones carrying all of them as another
+    /// home for its work.
+    pub(crate) labels: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -568,7 +573,11 @@ fn out_of_service(
 /// updating runs that class in a scope `d`'s trust admits. On 12/05 a wave
 /// drained borg-deploy-pve50, the only deploy-trusted drone, behind one long
 /// lease, and every deploy job waited 70 minutes. An idle drone updates at
-/// once, so only a busy one is held back.
+/// once, so only a busy one is held back. Another drone counts only when it
+/// carries every extra label `d` carries: on 12/07 GCP deploy drones counted
+/// for pve50, which alone carries `cgroup-host-ns`; the wave cordoned it
+/// behind a promotion finalizer that waited on a Dex gate only pve50 could
+/// run, and every promotion stalled.
 fn last_of_scope(
     st: &RolloutState,
     drones: &[DroneView],
@@ -599,6 +608,7 @@ fn last_of_scope(
                     && !o.held
                     && o.in_service
                     && !updating(o)
+                    && d.labels.is_subset(&o.labels)
                     && serves(o, c, scope)
             });
             if !other {
