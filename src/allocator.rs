@@ -160,6 +160,12 @@ pub struct LiveFacts {
     /// The admission state this drone settled in on the previous pass.
     #[serde(default)]
     pub(crate) admission_prev: Option<AdmissionState>,
+    /// The least memory (MiB) a limited cgroup above the drone leaves
+    /// ([`crate::envcontract::EnvFacts::mem_headroom_mib`]); `None` when no
+    /// ancestor sets a limit or it was not measured. A `borg-mem-<N>g` job
+    /// is placed only where this is at least N.
+    #[serde(default)]
+    pub(crate) mem_headroom_mib: Option<u64>,
 }
 
 /// One node's memory as a drone on it reports it.

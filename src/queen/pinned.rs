@@ -113,8 +113,13 @@ pub(super) fn place<Q, F>(
         if let Some(need) = mem_need {
             // A grant is never sized over its drone's whole budget
             // (`DroneState::sized`), so a drone whose budget is under the
-            // floor could only take it short: it is no candidate.
-            sub.drones.retain(|d| d.mem_mib >= need);
+            // floor could only take it short: it is no candidate. Nor is one
+            // whose cgroups leave less than the floor: a slice the drone
+            // shares with other work fills without the queen's leases, and
+            // the job's own memory probe measures the slice.
+            sub.drones.retain(|d| {
+                d.mem_mib >= need && d.live.mem_headroom_mib.is_none_or(|room| room >= need)
+            });
             raise_mint_floor(&mut sub, need);
         }
         // A disk label raises every class's floor on these drones for this
@@ -711,6 +716,67 @@ mod tests {
         // The runner's labels declare the floor, so its lease keeps it.
         let held = ActiveLease::of_grant(&grants[0], LeaseState::Pending);
         assert_eq!(held.mem_floor_mib, Some(18 << 10));
+    }
+
+    #[test]
+    fn a_memory_label_skips_a_drone_whose_cgroups_leave_less_than_the_floor() {
+        // `shared` has the budget and no queen leases, but the slice it
+        // shares with other work leaves 11 GiB: the job's own probe would
+        // fail there. `roomy` reports 30 GiB of cgroup headroom; `unknown`
+        // reports none (no limited ancestor) and stays a candidate.
+        let floored = [job(1, &["borg-ci-medium-pr", "borg-mem-18g"])];
+        let extra = |ids: &[&str]| -> HashMap<String, Vec<String>> {
+            ids.iter()
+                .map(|id| ((*id).to_owned(), Vec::new()))
+                .collect()
+        };
+        let with_headroom = |name: &str, mib: Option<u64>| {
+            let mut d = drone(name, 69);
+            d.live.mem_headroom_mib = mib;
+            d
+        };
+        let (grants, _) = placed_minted(
+            &floored,
+            vec![with_headroom("shared", Some(11 << 10))],
+            Vec::new(),
+            &extra(&["shared"]),
+            &[],
+            crate::allocator::MintMem::default(),
+        );
+        assert!(grants.is_empty(), "{grants:?}");
+        let (grants, _) = placed_minted(
+            &floored,
+            vec![
+                with_headroom("shared", Some(11 << 10)),
+                with_headroom("roomy", Some(30 << 10)),
+            ],
+            Vec::new(),
+            &extra(&["shared", "roomy"]),
+            &[],
+            crate::allocator::MintMem::default(),
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert_eq!(grants[0].drone_id, "roomy");
+        let (grants, _) = placed_minted(
+            &floored,
+            vec![with_headroom("unknown", None)],
+            Vec::new(),
+            &extra(&["unknown"]),
+            &[],
+            crate::allocator::MintMem::default(),
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        // An unlabelled job ignores headroom: general admission is unchanged.
+        let plain = [job(1, &["borg-ci-medium-pr"])];
+        let (grants, _) = placed_minted(
+            &plain,
+            vec![with_headroom("shared", Some(2 << 10))],
+            Vec::new(),
+            &extra(&["shared"]),
+            &[],
+            crate::allocator::MintMem::default(),
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
     }
 
     fn active(drone: &str, labels: &[&str], state: LeaseState) -> ActiveLease {

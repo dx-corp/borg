@@ -152,6 +152,7 @@ impl Queen {
                 }),
             mem_psi_pm: facts.mem_psi_some_avg10_pm,
             admission_prev: self.admission_prev(&drone.name),
+            mem_headroom_mib: facts.mem_headroom_mib,
         }
     }
 }
