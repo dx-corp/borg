@@ -1450,6 +1450,7 @@ dedupe_same_sha = true
     /// The queen fetches `config/borg/queen.json` from main and keeps its
     /// old config when the new one fails validation, without a visible
     /// error. Validate the committed file here so CI refuses it instead.
+    #[cfg(borg_mono)]
     #[test]
     fn the_committed_queen_config_validates() {
         let text = include_str!("../../../../config/borg/queen.json");

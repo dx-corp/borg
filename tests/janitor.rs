@@ -250,6 +250,7 @@ async fn a_delivery_run_whose_job_starts_before_the_cancel_is_kept() {
     assert!(h.state().cancelled.is_empty());
 }
 
+#[cfg(borg_mono)]
 #[test]
 fn the_deployed_queen_config_supersedes_unstarted_publish_runs() {
     // config/borg/queen.json must list Publish Images, and every light job it
@@ -1572,6 +1573,7 @@ async fn dead_merge_queue_runs_are_opt_in_and_unreadable_refs_keep_runs() {
     assert!(h.state().cancelled.is_empty());
 }
 
+#[cfg(borg_mono)]
 #[test]
 fn the_deployed_queen_config_places_promotion_gates_on_the_deploy_lane() {
     // dx-corp/k8s runs its promotion gate jobs on this label: they must be

@@ -67,7 +67,7 @@ libsqlite3-sys = { path = "sqlite-compat" }
 [lints.rust]
 non_ascii_idents = "deny"
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(borg_mono)"] }
 unused_lifetimes = "warn"
 
 [lints.clippy]
