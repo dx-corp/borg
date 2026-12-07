@@ -196,7 +196,7 @@ impl Queen {
                 drain_eta_secs: drain_eta.get(d.name.as_str()).copied().unwrap_or(0),
                 version: d.version.clone(),
                 version_since: d.version_since,
-                shared: d.trust == crate::classes::Trust::Shared,
+                trust: d.trust,
                 runs_jobs: d.accepting,
                 burst: self.cfg.drone_expiry.is_burst(&d.name),
                 // What placement admits: a suspect cool-down or a contract

@@ -1,0 +1,100 @@
+//! Reconciling the queen's burst VM records with what Compute Engine runs.
+
+use super::Queen;
+use crate::burst::{BurstSettings, Decision as BurstDecision};
+use crate::gce::GceClient;
+use crate::store::DroneRow;
+
+impl Queen {
+    /// Reconcile the VM records with the burst VMs Compute Engine actually
+    /// runs (by label), so a VM the queen lost track of still counts toward
+    /// `max_drones` and is cleaned up. A VM whose drone is enrolled but has
+    /// no live record is adopted and then handled like any other. A VM whose
+    /// drone is not enrolled can never serve (its token is gone or never
+    /// existed) and is deleted now; it stays recorded, and counted, until a
+    /// delete succeeds, and a failed delete is retried on the next pass.
+    pub(super) async fn discover_burst_vms(
+        &self,
+        cfg: &BurstSettings,
+        gce: &GceClient,
+        rows: &[DroneRow],
+        now: i64,
+    ) -> Vec<BurstDecision> {
+        let listed = match gce.list_burst_instances().await {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::warn!("burst: list burst VMs failed: {e}");
+                return vec![BurstDecision::new(
+                    now,
+                    false,
+                    "discover_failed",
+                    None,
+                    e.to_string().chars().take(300).collect(),
+                )];
+            }
+        };
+        let mut doomed: Vec<(String, crate::gce::ListedVm)> = Vec::new();
+        let pools = cfg.pools();
+        let owned = |drone: &str| crate::burst::pool_of(&pools, drone).is_some();
+        {
+            let mut sim = self.lock_burst();
+            for l in listed {
+                let tracked = sim.vms.iter().any(|v| v.vm == l.vm && v.ended_at.is_none());
+                let ours = !l.drone.is_empty() && owned(&l.drone);
+                let enrolled = ours && rows.iter().any(|r| r.name == l.drone);
+                let drone = if ours { l.drone.clone() } else { l.vm.clone() };
+                if !tracked {
+                    let created = l.created_at.map_or(now, |t| t.min(now));
+                    let mut vm =
+                        crate::burst::new_vm(drone.clone(), l.vm.clone(), l.zone.clone(), created);
+                    if !enrolled {
+                        // Not provisioning: it never will. Draining also
+                        // makes the rule delete it if the delete below fails.
+                        vm.draining_at = Some(now);
+                    }
+                    sim.vms.push(vm);
+                    tracing::warn!(
+                        "burst: found unrecorded VM {} in {} ({drone})",
+                        l.vm,
+                        l.zone
+                    );
+                }
+                if !enrolled {
+                    doomed.push((drone, l));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (drone, l) in doomed {
+            let (action, detail) = match gce.delete_instance(&l.zone, &l.vm).await {
+                Ok(_) => {
+                    {
+                        let mut sim = self.lock_burst();
+                        for v in sim.vms.iter_mut().filter(|v| v.vm == l.vm) {
+                            v.ended_at.get_or_insert(now);
+                        }
+                    }
+                    // Its tailnet device, if it ever joined, has the drone label's name.
+                    if owned(&l.drone) {
+                        crate::tskey::remove_device(cfg.gce(), &l.drone).await;
+                    }
+                    (
+                        "delete",
+                        format!("orphan {} in {}: drone not enrolled", l.vm, l.zone),
+                    )
+                }
+                Err(e) => (
+                    "delete_failed",
+                    format!(
+                        "orphan {} in {}: {}",
+                        l.vm,
+                        l.zone,
+                        e.to_string().chars().take(300).collect::<String>()
+                    ),
+                ),
+            };
+            out.push(BurstDecision::new(now, false, action, Some(drone), detail));
+        }
+        out
+    }
+}

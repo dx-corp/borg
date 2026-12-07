@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::Queen;
-use crate::allocator::{ClassIdle, DroneState, MintMem};
+use crate::allocator::{ClassIdle, DroneState, MintFits, MintMem};
 use crate::classes::Class;
 use crate::github::{QueuedJob, WorkflowJob};
 use crate::jobmem::{
-    ClassReserved, JobMemoryProfiles, JobMemoryView, JobRef, bound_reserve, build_job_memory,
-    mint_mem,
+    ClassReserved, JobMemoryProfiles, JobMemoryView, JobRef, QueuedFit, bound_reserve,
+    build_job_memory, mint_fits, mint_mem,
 };
 use crate::store::{LeaseRow, LeaseStatus};
 use crate::telemetry::MAX_REPORT_ROWS;
@@ -22,6 +22,8 @@ use crate::units::{Unit, UnitState};
 pub(super) struct PassMemory {
     /// What a runner minted now reserves, where under its class size.
     mint: MintMem,
+    /// The queued jobs each grant is sized for; see [`crate::allocator::MintFit`].
+    fit: MintFits,
     /// Whether `mint` and the lease reservations are in force.
     applied: bool,
     pub(super) view: JobMemoryView,
@@ -34,6 +36,15 @@ impl PassMemory {
             self.mint.clone()
         } else {
             MintMem::new()
+        }
+    }
+
+    /// The queued jobs this pass sizes grants for: empty unless applied.
+    pub(super) fn applied_fit(&self) -> MintFits {
+        if self.applied {
+            self.fit.clone()
+        } else {
+            MintFits::new()
         }
     }
 }
@@ -390,9 +401,11 @@ impl Queen {
     ///
     /// - a lease whose job GitHub reports in progress on its runner reserves
     ///   what that job is known to need (its class size if nothing is known);
-    /// - a pending lease with no job yet reserves what a runner of its class
-    ///   and scope minted now would, since it takes one of the same queued
-    ///   jobs;
+    /// - a pending lease with no job yet keeps what it was minted at, the
+    ///   need of the queued job it was sized for, but never under the floor
+    ///   of its class and scope ([`crate::allocator::MintFit::floor_mib`])
+    ///   nor over what a runner of them minted now would cover; with no job
+    ///   of its own key queued it reserves what such a runner would;
     /// - a standby, and a busy lease whose job is not in the listing, keep
     ///   what they hold.
     ///
@@ -427,6 +440,27 @@ impl Queen {
                     class,
                 };
                 Some((scope, job))
+            }),
+        );
+        let fit = mint_fits(
+            &profiles,
+            classes,
+            |class| self.limit_mib(class),
+            queued.iter().filter_map(|j| {
+                let (class, scope) = j.labels.iter().find_map(|l| classes.parse_label(l))?;
+                let job = JobRef {
+                    repo: &j.repo,
+                    workflow_id: j.workflow_id,
+                    job_name: &j.name,
+                    class,
+                };
+                let age = now.saturating_sub(j.created_at.unix_timestamp());
+                let age_secs = u64::try_from(age).unwrap_or(0);
+                Some(QueuedFit {
+                    scope,
+                    job,
+                    age_secs,
+                })
             }),
         );
         // Per runner, the job in progress on it: repository, workflow, name.
@@ -464,7 +498,18 @@ impl Queen {
                     ),
                     job,
                 ),
-                (None, LeaseStatus::Pending) => mint.get(&(lease.class, lease.scope)).copied(),
+                (None, LeaseStatus::Pending) => {
+                    let key = (lease.class, lease.scope);
+                    let cover = mint.get(&key).copied();
+                    match fit.get(&key) {
+                        Some(f) => {
+                            let held = lease.reserve_mib.unwrap_or(class_mem);
+                            let mib = held.max(f.floor_mib).min(cover.unwrap_or(class_mem));
+                            (mib != class_mem).then_some(mib)
+                        }
+                        None => cover,
+                    }
+                }
                 (None, _) => lease.reserve_mib,
             };
             // Dry-run holds class sizes, like off.
@@ -486,6 +531,7 @@ impl Queen {
         PassMemory {
             view: JobMemoryView::of(settings, &profiles, &mint, by_class.into_values().collect()),
             mint,
+            fit,
             applied,
         }
     }

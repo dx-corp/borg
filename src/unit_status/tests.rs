@@ -279,3 +279,35 @@ fn work_unit_restrictions_override_positive_runner_slots() {
     assert!(placeable_in(&status, "mac-studio", Class::Light).is_err());
     assert!(placeable_in(&status, "mac-studio", Class::Medium).is_ok());
 }
+
+#[test]
+fn another_linux_drone_can_take_what_this_host_does_not() {
+    let status = json!({"drones": [
+        {"hostname": "dev-desktop", "kind": "lxc", "runs_units": true, "accepting": false,
+         "fresh": true, "theoretical_slots": {"light": 0, "medium": 0, "heavy": 0}},
+        {"hostname": "wsl-host", "kind": "wsl", "runs_units": true, "accepting": true,
+         "fresh": true, "disallowed_unit_classes": ["heavy"],
+         "theoretical_slots": {"light": 8, "medium": 2, "heavy": 1}},
+        {"hostname": "mac-studio", "kind": "bare", "runs_units": true, "accepting": true,
+         "fresh": true, "theoretical_slots": {"light": 8, "medium": 4, "heavy": 2}},
+        {"hostname": "stale-vm", "kind": "vm", "runs_units": true, "accepting": true,
+         "fresh": false, "theoretical_slots": {"light": 8, "medium": 4, "heavy": 2}},
+    ]});
+    let here = Some("dev-desktop");
+    assert!(placeable_elsewhere_in(&status, here, "linux-x86_64", Class::Medium).is_ok());
+    // The only Linux drone with a heavy slot does not run heavy units, a
+    // bare host may be a Mac, and a drone that stopped heartbeating counts
+    // for nothing.
+    let heavy = placeable_elsewhere_in(&status, here, "linux-x86_64", Class::Heavy).unwrap_err();
+    assert!(
+        heavy.starts_with("no other linux-x86_64 drone can take heavy work"),
+        "{heavy}"
+    );
+    // This host's own entry never counts, however many slots it lists.
+    assert!(
+        placeable_elsewhere_in(&status, Some("wsl-host"), "linux-x86_64", Class::Medium).is_err()
+    );
+    // The status names no platform, so a Mac never sends its work away.
+    assert!(placeable_elsewhere_in(&status, here, "macos-aarch64", Class::Light).is_err());
+    assert!(placeable_elsewhere_in(&json!({}), here, "linux-x86_64", Class::Light).is_err());
+}

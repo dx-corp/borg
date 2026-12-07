@@ -542,79 +542,93 @@ fn the_snapshot_holds_tracked_edits_reports_untracked_files_and_leaves_staging_a
     assert!(snapshot(Path::new("/")).is_err());
 }
 
-/// A build stand-in in its own process group: a shell that starts a
-/// grandchild (the "compiler") and waits for it. Returns the shell and the
-/// grandchild's pid.
+/// Both the shell (cargo) and its background compiler inherit the pipe's
+/// write end. EOF proves both have exited, even if init has yet to reap them.
 #[cfg(unix)]
-async fn build_with_a_compiler(dir: &Path, prelude: &str) -> (tokio::process::Child, String) {
-    let pid_file = dir.join("compiler.pid");
-    let script = format!(
-        "{prelude} sleep 300 & echo $! > {}; wait",
-        pid_file.display()
-    );
+async fn assert_build_and_compiler_stop(prelude: &str, grace: Duration) {
+    use tokio::io::AsyncReadExt;
+
+    let script = format!("{prelude} sleep 300 & printf R; wait");
     #[allow(
         clippy::disallowed_methods,
         reason = "a fixed shell script standing in for cargo and a compiler in this test"
     )]
     let mut command = tokio::process::Command::new("/bin/sh");
-    command.args(["-c", &script]).process_group(0);
-    let child = command.spawn().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let compiler = loop {
-        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
-        if pid.ends_with('\n') {
-            break pid.trim().to_owned();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the compiler never started"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    (child, compiler)
-}
+    command
+        .args(["-c", &script])
+        .stdout(std::process::Stdio::piped())
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
+    let pgid = child.id();
+    let mut pipe = child.stdout.take().unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(20), pipe.read_u8())
+        .await
+        .expect("the compiler never started")
+        .unwrap();
+    assert_eq!(ready, b'R');
 
-#[cfg(unix)]
-fn alive(pid: &str) -> bool {
-    use crate::drone::exec::Exec;
-    crate::drone::exec::SystemExec
-        .run("kill", &["-0", pid])
-        .is_ok_and(|out| out.success)
+    stop_group(&mut child, pgid, StopSignal::Terminate, grace).await;
+    // Read the nonblocking pipe immediately: waiting here could hide a
+    // compiler that outlives the token and exits later.
+    assert_eq!(
+        rustix::io::read(&pipe, &mut [0_u8; 1]),
+        Ok(0),
+        "the build or compiler still holds the pipe after stop_group returned"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn stopping_a_build_stops_its_compilers_before_the_token_can_be_released() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut child, compiler) = build_with_a_compiler(dir.path(), "").await;
-    let pgid = child.id();
-    assert!(alive(&compiler));
-    stop_group(
-        &mut child,
-        pgid,
-        StopSignal::Terminate,
-        Duration::from_secs(10),
-    )
-    .await;
-    // Not only the process the shim started: the one it started is gone too.
-    assert!(!alive(&compiler), "the compiler outlived its build");
-    assert!(!signal_group("-0", pgid.unwrap()).await);
+    assert_build_and_compiler_stop("", Duration::from_secs(10)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn a_build_that_ignores_the_request_is_killed_after_the_grace() {
-    let dir = tempfile::tempdir().unwrap();
     // The shell and what it starts ignore SIGTERM, as a wedged linker would.
-    let (mut child, compiler) = build_with_a_compiler(dir.path(), "trap '' TERM;").await;
-    let pgid = child.id();
-    stop_group(
-        &mut child,
-        pgid,
-        StopSignal::Terminate,
-        Duration::from_millis(300),
-    )
-    .await;
-    assert!(!alive(&compiler), "the compiler survived the kill");
-    assert!(!signal_group("-0", pgid.unwrap()).await);
+    assert_build_and_compiler_stop("trap '' TERM;", Duration::from_millis(300)).await;
+}
+
+#[test]
+fn a_drone_that_does_not_answer_gets_a_fix_for_why() {
+    let error = |kind| AcquireError::Unavailable {
+        path: PathBuf::from("/var/lib/borg/admission.sock"),
+        source: std::io::Error::from(kind),
+    };
+    let denied = unavailable_fix(&error(std::io::ErrorKind::PermissionDenied));
+    assert!(denied.contains("usermod -aG borg"), "{denied}");
+    assert!(denied.contains("new login session"), "{denied}");
+    let missing = unavailable_fix(&error(std::io::ErrorKind::NotFound));
+    let start = if cfg!(target_os = "macos") {
+        "launchctl kickstart"
+    } else {
+        "systemctl restart borg-drone"
+    };
+    assert!(missing.contains(start), "{missing}");
+    for fix in [denied, missing] {
+        assert!(fix.contains("BORG_CARGO_BYPASS=1"), "{fix}");
+    }
+}
+
+#[test]
+fn the_shim_answers_as_cargo_and_as_bargo() {
+    for name in [
+        "cargo",
+        "bargo",
+        "/home/u/.local/bin/cargo",
+        "/opt/bin/bargo",
+        "cargo.exe",
+    ] {
+        assert!(answers_as_cargo(Path::new(name)), "{name}");
+    }
+    for name in [
+        "borg",
+        "/usr/local/bin/borg",
+        "cargo-slot",
+        "bargo2",
+        "rustc",
+    ] {
+        assert!(!answers_as_cargo(Path::new(name)), "{name}");
+    }
 }

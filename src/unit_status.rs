@@ -396,6 +396,68 @@ pub fn placeable_in(status: &Value, hostname: &str, class: Class) -> Result<(), 
     }
 }
 
+/// Host kinds that only run Linux. A Mac drone reports `bare`, as a Linux
+/// host on bare metal does, so `bare` never proves the platform.
+const LINUX_KINDS: [&str; 3] = ["wsl", "lxc", "vm"];
+
+/// Whether the queen's status lists a drone other than `hostname` that runs
+/// `platform` work and has a slot for `class` (the [`placeable_in`] rules).
+/// For a host whose own drone takes no fleet work, such as a shared Linux
+/// workstation whose drone only admits local builds: a check from there can
+/// still run on another Linux drone. The status does not name a drone's
+/// platform, so only Linux is matched, by host kind; elsewhere this is
+/// always a refusal and the build stays on this host.
+pub fn placeable_elsewhere_in(
+    status: &Value,
+    hostname: Option<&str>,
+    platform: &str,
+    class: Class,
+) -> Result<(), String> {
+    let class = class.as_str();
+    if !platform.starts_with("linux-") {
+        return Err(format!("no other {platform} drone is known to the queen"));
+    }
+    let pointer = format!("/theoretical_slots/{class}");
+    let placeable = status
+        .get("drones")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| hostname.is_none_or(|h| d.get("hostname").and_then(Value::as_str) != Some(h)))
+        .any(|d| {
+            d.get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| LINUX_KINDS.contains(&kind))
+                && d.get("runs_units").and_then(Value::as_bool) == Some(true)
+                && d.get("accepting").and_then(Value::as_bool) != Some(false)
+                && d.get("fresh").and_then(Value::as_bool) != Some(false)
+                && !d
+                    .get("disallowed_unit_classes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocked| blocked.iter().any(|v| v.as_str() == Some(class)))
+                && d.pointer(&pointer)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|slots| slots > 0)
+        });
+    if placeable {
+        Ok(())
+    } else {
+        Err(format!(
+            "no other {platform} drone can take {class} work (work-unit restrictions, not accepting, Docker the class requires, the build environment, or caps)"
+        ))
+    }
+}
+
+/// [`placeable_elsewhere_in`] against the live queen.
+pub async fn placeable_elsewhere(
+    queen: &str,
+    hostname: Option<&str>,
+    platform: &str,
+    class: Class,
+) -> Result<(), String> {
+    placeable_elsewhere_in(&queen_status(queen).await?, hostname, platform, class)
+}
+
 /// [`placeable_in`] against the live queen. Without a hostname from the
 /// drone (an older drone) nothing is known, which is not a refusal.
 pub async fn placeable_here(

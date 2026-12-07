@@ -17,6 +17,11 @@ pub struct HealthRecord {
     /// Unix seconds of the last success.
     pub at: i64,
     pub pid: u32,
+    /// The daemon is up but has not finished its first heartbeat yet (a
+    /// drone's startup sweep and host probes can take minutes on a loaded
+    /// host). It is not health: it tells the updater to wait longer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
 }
 
 /// Write the record atomically (temporary file, then rename).
@@ -56,6 +61,7 @@ mod tests {
             version: "1.2.3".into(),
             at: 100,
             pid: 7,
+            starting: false,
         };
         write(&path, &rec).unwrap();
         assert_eq!(FileHealth(path.clone()).current(), Some(rec));

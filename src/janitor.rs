@@ -20,6 +20,10 @@
 //! that attest closure verdicts (bounded by `verdict_wait_secs` from its
 //! first failure), so its passing units are banked and the next main run
 //! does not test them again.
+//! An unstarted run that holds its concurrency group is never cancelled for
+//! the newer run waiting on that group (`pending`): GitHub keeps only the
+//! newest tip pending, so the holder runs to a verdict however long it waits
+//! for a runner.
 //!
 //! A push to a pull request branch makes every run of the older commit
 //! pointless, but GitHub keeps them queued and they occupy runner demand. Two
@@ -1064,6 +1068,7 @@ impl Janitor {
             // concurrency group: on a starved fleet the first job finishes
             // and every other job waits for a runner, with GitHub still
             // reporting the run as `queued` and no job `in_progress`.
+            out.listed |= !jobs.jobs.is_empty();
             for job in &jobs.jobs {
                 if !is_verdict_job(&job.name, light) {
                     out.include(&job.status, job.conclusion.as_deref());
@@ -1269,6 +1274,10 @@ struct JobStates {
     verdict_pending: bool,
     /// When the earliest job that cannot pass completed (unix seconds).
     first_nonpassing_at: Option<i64>,
+    /// The run lists any job: it got past its workflow concurrency group. A
+    /// run waiting on that group lists none, while a holder whose jobs wait on
+    /// job-level groups reads `pending` too.
+    listed: bool,
 }
 
 impl JobStates {
@@ -1364,15 +1373,34 @@ fn verdict_hold(jobs: JobStates, wait_secs: u64, now: i64) -> VerdictHold {
 /// once a job cannot pass (failure, or a completed cancellation or timeout).
 /// A started run whose verdict may still pass is the batch verdict for every
 /// push since the previous one and is never cancelled here.
+///
+/// An unstarted run that holds its concurrency group (`queued`) is never
+/// cancelled for a newer run that waits on that group (`pending`): GitHub
+/// already keeps only the newest tip pending, and cancelling the holder only
+/// hands the group to a run that is just as unstarted. On a starved fleet
+/// every holder waited minutes for a runner, so each pass cancelled it and
+/// main had no verdict from 2026-12-02T18:58Z for over 34 hours (run
+/// 47269718659: cancelled queued, superseded by pending run 47270018339).
+/// A red holder still goes once a job of it cannot pass.
+///
+/// A holder whose jobs wait on job-level concurrency groups reads `pending`
+/// like a run waiting on the workflow group, so a run that lists any job is a
+/// holder whatever its status (2026-12-04: Publish Images run 47284768717,
+/// `changes` done and its publish jobs queued, was cancelled as "pending" for
+/// the newer tip, and with it the tool-executor publish of an outage fix).
 fn superseded_push_action(
     run: &Run,
-    newer: u64,
+    newer: &Run,
     jobs: JobStates,
     cancel_running: bool,
 ) -> Option<(String, Kind)> {
     let branch = run.head_branch.as_deref().unwrap_or("?");
     let started = run.status == "in_progress" || jobs.started;
+    let holds_group = run.status != "pending" || jobs.listed;
+    let holder_of_pending_tip = holds_group && newer.status == "pending";
+    let newer = newer.id;
     match (started, jobs.nonpassing && cancel_running) {
+        (false, _) if holder_of_pending_tip => None,
         (false, _) => Some((
             format!("on {branch}: superseded by run {newer}"),
             Kind::Stale,
@@ -1390,7 +1418,7 @@ fn superseded_push_action(
 /// the reason says so.
 fn push_action(
     run: &Run,
-    newer: u64,
+    newer: &Run,
     jobs: JobStates,
     cancel_running: bool,
     unstarted_only: bool,
@@ -1409,7 +1437,7 @@ fn listed(workflows: &[String], run: &Run) -> bool {
 }
 
 /// Queued, running and pending `push` runs on `branches` (of `workflows`,
-/// by path or name, when that list is not empty), each with the id of the
+/// by path or name, when that list is not empty), each with the
 /// newest such run of the same workflow on the same branch, when that newer
 /// run is on another commit. A run waiting for its concurrency group is
 /// `pending`; it is the newest tip the holder is compared against.
@@ -1417,7 +1445,7 @@ fn superseded_pushes<'a>(
     runs: &'a [Run],
     branches: &[String],
     workflows: &[String],
-) -> Vec<(&'a Run, u64)> {
+) -> Vec<(&'a Run, &'a Run)> {
     let mut newest: BTreeMap<(u64, &str), &Run> = BTreeMap::new();
     let on_branch = |r: &&'a Run| {
         matches!(r.status.as_str(), "queued" | "in_progress" | "pending")
@@ -1437,7 +1465,7 @@ fn superseded_pushes<'a>(
         .filter(on_branch)
         .filter_map(|r| {
             let n = newest[&(r.workflow_id, r.head_branch.as_deref().unwrap_or_default())];
-            supersedes(n, r).then_some((r, n.id))
+            supersedes(n, r).then_some((r, n))
         })
         .collect()
 }
@@ -1541,6 +1569,85 @@ mod tests {
         }
     }
 
+    /// A newer main run that holds no group yet is still `queued` (no
+    /// concurrency group, or a different one).
+    fn tip(id: u64) -> Run {
+        run(id, 1, "queued", "push", "tip", &[])
+    }
+
+    /// The main Platform CI holder (run 47269718659, 2026-12-04) waited for
+    /// a runner with no job started; the janitor cancelled it for the newest
+    /// tip pending on its group, every pass, so main never reached a verdict.
+    #[test]
+    fn an_unstarted_main_holder_is_never_cancelled_for_the_pending_tip() {
+        let ci = ".github/workflows/platform-ci.yml";
+        let mut holder = run(1, 1, "queued", "push", "old", &[]);
+        holder.path = ci.into();
+        let mut pending = run(2, 1, "pending", "push", "new", &[]);
+        pending.path = ci.into();
+        let runs = [holder, pending];
+        let candidates = superseded_pushes(&runs, &["main".into()], &[ci.into()]);
+        let [(holder, newer)] = candidates.as_slice() else {
+            panic!("the holder is superseded by the pending tip: {candidates:?}");
+        };
+        // No job started, or only skipped ones: still kept, with or without
+        // cancel_running, as a verdict run or as a delivery run.
+        let mut skipped = JobStates::default();
+        skipped.include("completed", Some("skipped"));
+        skipped.include("queued", None);
+        for jobs in [JobStates::default(), skipped] {
+            for cancel_running in [false, true] {
+                assert_eq!(
+                    superseded_push_action(holder, newer, jobs, cancel_running),
+                    None
+                );
+                for unstarted_only in [false, true] {
+                    assert_eq!(
+                        push_action(holder, newer, jobs, cancel_running, unstarted_only),
+                        None
+                    );
+                }
+            }
+        }
+        // Started and green: kept, as before.
+        let busy = JobStates {
+            started: true,
+            ..JobStates::default()
+        };
+        assert_eq!(superseded_push_action(holder, newer, busy, true), None);
+        // A red holder still yields to the pending tip.
+        let red = JobStates {
+            started: true,
+            nonpassing: true,
+            ..JobStates::default()
+        };
+        assert_eq!(
+            superseded_push_action(holder, newer, red, true).map(|(_, k)| k),
+            Some(Kind::Running)
+        );
+        // A holder whose jobs wait on job-level groups reads `pending` too:
+        // listing a job keeps it, as a verdict run or as a delivery run.
+        let mut publishing = run(1, 1, "pending", "push", "old", &[]);
+        publishing.path = ci.into();
+        let selected = JobStates {
+            listed: true,
+            ..JobStates::default()
+        };
+        for unstarted_only in [false, true] {
+            assert_eq!(
+                push_action(&publishing, newer, selected, true, unstarted_only),
+                None
+            );
+        }
+        // An older pending run is no holder: GitHub replaces it anyway.
+        let older_pending = run(0, 1, "pending", "push", "older", &[]);
+        assert_eq!(
+            superseded_push_action(&older_pending, newer, JobStates::default(), true)
+                .map(|(_, k)| k),
+            Some(Kind::Stale)
+        );
+    }
+
     fn picked(runs: &[Run]) -> Vec<(u64, u64)> {
         let mut v: Vec<_> = surplus(runs, &BTreeSet::new())
             .into_iter()
@@ -1564,7 +1671,7 @@ mod tests {
         ];
         let mut got: Vec<_> = superseded_pushes(&runs, &["main".into()], &[])
             .into_iter()
-            .map(|(r, n)| (r.id, n))
+            .map(|(r, n)| (r.id, n.id))
             .collect();
         got.sort_unstable();
         // Run 2 is running (superseded_push_action decides); run 4 shares run
@@ -1620,24 +1727,24 @@ mod tests {
         };
         // Not started: superseded is enough.
         assert_eq!(
-            superseded_push_action(&queued, 3, idle, false).map(|(_, k)| k),
+            superseded_push_action(&queued, &tip(3), idle, false).map(|(_, k)| k),
             Some(Kind::Stale)
         );
         // A queued run whose first job started, or finished while every
         // other job waits for a runner, is started: it holds the group.
-        assert_eq!(superseded_push_action(&queued, 3, busy, true), None);
-        assert_eq!(superseded_push_action(&queued, 3, busy, false), None);
+        assert_eq!(superseded_push_action(&queued, &tip(3), busy, true), None);
+        assert_eq!(superseded_push_action(&queued, &tip(3), busy, false), None);
         // Started and still green: its verdict may still pass; keep it.
-        assert_eq!(superseded_push_action(&running, 3, busy, true), None);
+        assert_eq!(superseded_push_action(&running, &tip(3), busy, true), None);
         // Started and red: cancel, counted as running, with the reason.
-        let (why, kind) = superseded_push_action(&running, 3, red, true).unwrap();
+        let (why, kind) = superseded_push_action(&running, &tip(3), red, true).unwrap();
         assert_eq!(kind, Kind::Running);
         assert!(
             why.ends_with("superseded by run 3 and has a job that cannot pass"),
             "{why}"
         );
         // Without cancel_running a started run is never cancelled.
-        assert_eq!(superseded_push_action(&running, 3, red, false), None);
+        assert_eq!(superseded_push_action(&running, &tip(3), red, false), None);
     }
 
     #[test]
@@ -1653,19 +1760,19 @@ mod tests {
             nonpassing: true,
             ..JobStates::default()
         };
-        let (why, kind) = push_action(&queued, 3, idle, true, true).unwrap();
+        let (why, kind) = push_action(&queued, &tip(3), idle, true, true).unwrap();
         assert_eq!(kind, Kind::Stale);
         assert!(why.ends_with("(delivery run, no job started)"), "{why}");
         // Started, even red and with cancel_running: never cancelled mid-flight.
-        assert_eq!(push_action(&running, 3, red, true, true), None);
+        assert_eq!(push_action(&running, &tip(3), red, true, true), None);
         assert_eq!(
-            push_action(&queued, 3, red, true, true),
+            push_action(&queued, &tip(3), red, true, true),
             None,
             "a started job"
         );
         // Non-delivery workflows keep the batch-verdict rule.
         assert_eq!(
-            push_action(&running, 3, red, true, false).map(|(_, k)| k),
+            push_action(&running, &tip(3), red, true, false).map(|(_, k)| k),
             Some(Kind::Running)
         );
     }
@@ -1846,7 +1953,7 @@ mod tests {
         assert!(!jobs.started, "a skipped job never acquired a runner");
         assert!(!jobs.nonpassing);
         assert_eq!(
-            superseded_push_action(&queued, 2, jobs, true).map(|(_, kind)| kind),
+            superseded_push_action(&queued, &tip(2), jobs, true).map(|(_, kind)| kind),
             Some(Kind::Stale)
         );
     }
@@ -1865,7 +1972,7 @@ mod tests {
         );
         assert_eq!(candidates.len(), 1);
         let (holder, newer) = candidates[0];
-        assert_eq!((holder.id, newer), (1, 2));
+        assert_eq!((holder.id, newer.id), (1, 2));
 
         for conclusion in ["cancelled", "timed_out"] {
             let mut jobs = JobStates::default();
@@ -1892,7 +1999,7 @@ mod tests {
                 jobs.include(status, Some(conclusion));
 
                 assert_eq!(
-                    superseded_push_action(&holder, 2, jobs, true),
+                    superseded_push_action(&holder, &tip(2), jobs, true),
                     None,
                     "unfinished job {status} {conclusion} must not retire healthy work"
                 );
@@ -1918,9 +2025,9 @@ mod tests {
 
             assert!(jobs.started, "{status} {conclusion:?}");
             assert_eq!(jobs.nonpassing, conclusion == Some("failure"));
-            assert_eq!(superseded_push_action(&queued, 2, jobs, false), None);
+            assert_eq!(superseded_push_action(&queued, &tip(2), jobs, false), None);
             assert_eq!(
-                superseded_push_action(&queued, 2, jobs, true).map(|(_, kind)| kind),
+                superseded_push_action(&queued, &tip(2), jobs, true).map(|(_, kind)| kind),
                 (conclusion == Some("failure")).then_some(Kind::Running),
                 "{status} {conclusion:?}"
             );

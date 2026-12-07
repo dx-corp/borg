@@ -626,6 +626,9 @@ pub struct AllocatorInput {
     /// What a runner granted this pass reserves when that is not its class
     /// size; see [`MintMem`]. Empty sizes every grant by its class.
     pub mint_mem_mib: MintMem,
+    /// The queued jobs each grant is sized for, where learned; see
+    /// [`MintFit`]. A key missing here is sized by `mint_mem_mib`.
+    pub mint_fit: MintFits,
 }
 
 impl AllocatorInput {
@@ -869,6 +872,12 @@ pub struct PlacementDecision {
     /// nothing was eligible. See [`PlacementReason`].
     #[serde(default)]
     pub(crate) reason: Option<PlacementReason>,
+    /// The queued job's family this grant was sized for; see [`MintFit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sized_for: Option<String>,
+    /// Larger queued jobs passed over because no drone had room for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<FitSkip>,
 }
 
 /// The score term that separated the winner from the runner-up, the best
@@ -932,6 +941,17 @@ pub struct Promotion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassIdle {
     pub class: Class,
+    pub idle_slots: u32,
+}
+
+/// Idle room for one class that work of one scope could take: slots on
+/// drones whose trust and admission accept that scope. [`ClassIdle`] counts a
+/// deploy-only drone's room as idle for the class, so pull-request work could
+/// look covered by slots it can never use ([`idle_by_scope`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeIdle {
+    pub class: Class,
+    pub scope: Scope,
     pub idle_slots: u32,
 }
 
@@ -1286,9 +1306,21 @@ impl Free<'_> {
         pressure: u16,
         reserved_for: Option<(Class, Scope)>,
     ) -> Candidate {
+        let spec = input.mint_spec(class, scope);
+        self.candidate_sized(input, (class, scope, &spec), pressure, reserved_for)
+    }
+
+    /// [`Free::candidate`] for a lease sized `spec`.
+    fn candidate_sized(
+        &self,
+        input: &AllocatorInput,
+        (class, scope, spec): (Class, Scope, &ClassSpec),
+        pressure: u16,
+        reserved_for: Option<(Class, Scope)>,
+    ) -> Candidate {
         // A lease granted now is sized by what the queued jobs of its class
         // need, but a drone hosts a class only if it fits the class size.
-        let spec = self.drone.sized(&input.mint_spec(class, scope));
+        let spec = self.drone.sized(spec);
         let class_mem_mib = input.classes.spec(class).mem_mib;
         let mut reasons = Vec::new();
         if !self.drone.accepting {
@@ -1706,6 +1738,47 @@ pub(crate) fn idle_after(
         .collect()
 }
 
+/// Idle slots per class and scope once `leases` hold their room: the slots
+/// [`idle_after`] counts, on only the drones whose trust admits the scope and
+/// whose CPU-pressure admission still takes it. On 2026-12-05 the three
+/// deploy-only GCP drones held 19 of 34 idle light slots, and the burst rule
+/// let them absorb 17 to 36 unmet light pull-request jobs, so the light pool
+/// never grew while those jobs queued.
+pub(crate) fn idle_by_scope(
+    drones: &[DroneState],
+    leases: &[ActiveLease],
+    (classes, mint): (&Classes, &MintMem),
+    admission: Option<AdmissionThresholds>,
+) -> Vec<ScopeIdle> {
+    let free = free_by_drone(drones, leases, classes, admission);
+    let mut out = Vec::new();
+    for class in Class::ALL {
+        let per_drone = class_idle_by_drone(
+            &free,
+            class,
+            &class_mint_spec(classes, mint, class),
+            classes.spec(class).mem_mib,
+            false,
+        );
+        for scope in Scope::ALL {
+            let idle_slots = per_drone
+                .iter()
+                .filter(|(id, _)| {
+                    free.get(id).is_some_and(|f| {
+                        f.drone.trust.admits(scope) && f.admission.admits(class, scope)
+                    })
+                })
+                .fold(0u32, |sum, (_, n)| sum.saturating_add(*n));
+            out.push(ScopeIdle {
+                class,
+                scope,
+                idle_slots,
+            });
+        }
+    }
+    out
+}
+
 type Counts = BTreeMap<(Class, Scope), u32>;
 
 fn sum_counts<I: IntoIterator<Item = (Class, Scope, u32)>>(items: I) -> Counts {
@@ -1849,23 +1922,164 @@ fn larger_holds<'a>(
 /// cannot use, the highest score, the tightest fit, then the id.
 type Rank<'a> = (bool, std::cmp::Reverse<i64>, u64, &'a str);
 
+/// Larger waiting work and the drones held for it ([`larger_holds`]).
+type HeldForLarger<'a, 'b> = (&'a [(Class, Scope, u32)], &'a BTreeMap<&'b str, Class>);
+
+/// One evaluation of every drone for a lease of `(class, scope)` sized
+/// `spec`: the candidates, the winner and why it won.
+struct Attempt {
+    candidates: Vec<Candidate>,
+    winner: Option<String>,
+    reason: Option<PlacementReason>,
+}
+
+impl Attempt {
+    /// The most room a drone turned down for memory alone had, and which:
+    /// a smaller lease may fit there. `None` when no drone was short only of
+    /// memory, so a smaller size cannot help.
+    fn short_of_memory(&self) -> Option<(u64, &str)> {
+        self.candidates
+            .iter()
+            .filter(|c| {
+                !c.rejection_reasons.is_empty()
+                    && c.rejection_reasons
+                        .iter()
+                        .all(|r| matches!(r, Rejection::Memory | Rejection::HostMemory))
+            })
+            .map(|c| (c.room.mem_mib, c.drone_id.as_str()))
+            .max_by_key(|&(room, id)| (room, std::cmp::Reverse(id)))
+    }
+}
+
+/// Evaluate every drone for one lease of `(class, scope)` sized `spec`,
+/// keeping off `kept_off` (a drone held for a larger job of the same key)
+/// and room `held` for `larger` waiting work.
+fn attempt(
+    input: &AllocatorInput,
+    free: &BTreeMap<&str, Free<'_>>,
+    pressure: &BTreeMap<Class, u16>,
+    reserved: &BTreeMap<String, (Class, Scope)>,
+    (larger, held): HeldForLarger<'_, '_>,
+    (scope, class): (Scope, Class),
+    (spec, kept_off): (&ClassSpec, Option<&str>),
+) -> Attempt {
+    let level = pressure.get(&class).copied().unwrap_or(0);
+    let mut candidates = Vec::new();
+    let mut winning_candidate = None;
+    let mut runner_up: Option<Candidate> = None;
+    let mut best: Option<Rank<'_>> = None;
+    let mut second: Option<Rank<'_>> = None;
+    // The best score on a drone larger work can use, which the winner may
+    // have been preferred over.
+    let mut best_capable: Option<i64> = None;
+    for (id, f) in free {
+        let mut candidate = f.candidate_sized(
+            input,
+            (class, scope, spec),
+            level,
+            reserved.get(*id).copied(),
+        );
+        candidate.larger_capable = larger
+            .iter()
+            .any(|&(c, s, _)| f.could_host(c, s, input, pressure));
+        // A drone already reserved for larger work keeps the reservation's
+        // own rule, which admits only a backfill it can prove safe.
+        if let Some(&big) = held.get(*id)
+            && reserved.get(*id).is_none_or(|r| r.0 < big)
+            && !f.spares(input, big, spec)
+        {
+            candidate.rejection_reasons.push(Rejection::HeldForLarger);
+            candidate.score = None;
+        }
+        if kept_off == Some(*id) {
+            candidate.rejection_reasons.push(Rejection::Reserved);
+            candidate.score = None;
+        }
+        if let Some(score) = candidate.score {
+            if candidate.larger_capable {
+                best_capable = best_capable.max(Some(score));
+            }
+            let rank: Rank<'_> = (
+                candidate.larger_capable,
+                std::cmp::Reverse(score),
+                f.mem_room().saturating_sub(f.drone.sized(spec).mem_mib),
+                *id,
+            );
+            if best.is_none_or(|b| rank < b) {
+                second = best;
+                runner_up = winning_candidate.take();
+                best = Some(rank);
+                winning_candidate = Some(candidate.clone());
+            } else if second.is_none_or(|b| rank < b) {
+                second = Some(rank);
+                runner_up = Some(candidate.clone());
+            }
+        }
+        if candidates.len() < MAX_CANDIDATES {
+            candidates.push(candidate);
+        }
+    }
+    let reason = winning_candidate.as_ref().map(|w| {
+        if !w.larger_capable && best_capable > w.score {
+            PlacementReason::SparesLarger
+        } else {
+            PlacementReason::of(w, runner_up.as_ref())
+        }
+    });
+    if let Some(candidate) = winning_candidate
+        && !candidates.iter().any(|c| c.drone_id == candidate.drone_id)
+    {
+        candidates.pop();
+        candidates.push(candidate);
+    }
+    Attempt {
+        candidates,
+        winner: best.map(|(_, _, _, id)| id.to_owned()),
+        reason,
+    }
+}
+
+/// The drone to hold for a passed-over job of `(class, scope)`: of those not
+/// already reserved that could host it and have leases to drain, the one
+/// with the most room, so the closest to fitting it.
+fn fit_hold_target(
+    input: &AllocatorInput,
+    free: &BTreeMap<&str, Free<'_>>,
+    pressure: &BTreeMap<Class, u16>,
+    reserved: &BTreeMap<String, (Class, Scope)>,
+    (scope, class): (Scope, Class),
+) -> Option<String> {
+    free.iter()
+        .filter(|(id, f)| {
+            !reserved.contains_key(**id)
+                && f.in_flight > 0
+                && f.could_host(class, scope, input, pressure)
+                && f.class_left(class) != Some(0)
+        })
+        .max_by_key(|(id, f)| (f.mem_room(), std::cmp::Reverse(**id)))
+        .map(|(id, _)| (*id).to_owned())
+}
+
 /// Place up to `wanted` runners of `(class, scope)` on the tightest-fitting
 /// drones, skipping drones reserved for something else and keeping off room
-/// held for larger waiting work (`waiting`, see [`LargerHold`]). Returns how
+/// held for larger waiting work (`waiting`, see [`LargerHold`]). Each grant
+/// is sized for the oldest queued job of the key some drone has room for
+/// ([`MintFit`]); a job passed over long enough holds a drone. Returns how
 /// many fit.
 #[allow(clippy::too_many_arguments)]
 fn place(
     input: &AllocatorInput,
     free: &mut BTreeMap<&str, Free<'_>>,
     pressure: &BTreeMap<Class, u16>,
-    reserved: &BTreeMap<String, (Class, Scope)>,
+    reserved: &mut BTreeMap<String, (Class, Scope)>,
     waiting: &Counts,
+    fit: &mut FitLadders,
     (scope, class): (Scope, Class),
     wanted: u32,
     out: &mut Allocation,
 ) -> u32 {
     let level = pressure.get(&class).copied().unwrap_or(0);
-    let spec = input.mint_spec(class, scope);
+    let cover = input.mint_spec(class, scope);
     let larger = larger_waiting(input, waiting, out, (scope, class));
     // Work that has waited past the hold may use held room; it still prefers
     // drones the larger work cannot use.
@@ -1887,66 +2101,73 @@ fn place(
         } else {
             larger_holds(input, free, pressure, reserved, &larger, outwaited)
         };
-        let mut candidates = Vec::new();
-        let mut winning_candidate = None;
-        let mut runner_up: Option<Candidate> = None;
-        let mut best: Option<Rank<'_>> = None;
-        let mut second: Option<Rank<'_>> = None;
-        // The best score on a drone larger work can use, which the winner
-        // may have been preferred over.
-        let mut best_capable: Option<i64> = None;
-        for (id, f) in free.iter() {
-            let mut candidate = f.candidate(input, class, scope, level, reserved.get(*id).copied());
-            candidate.larger_capable = larger
-                .iter()
-                .any(|&(c, s, _)| f.could_host(c, s, input, pressure));
-            // A drone already reserved for larger work keeps the reservation's
-            // own rule, which admits only a backfill it can prove safe.
-            if let Some(&big) = held.get(*id)
-                && reserved.get(*id).is_none_or(|r| r.0 < big)
-                && !f.spares(input, big, &spec)
+        let mut skipped: Vec<FitSkip> = Vec::new();
+        let mut chosen = None;
+        let mut reservation = None;
+        let tries = fit.tries((class, scope), cover.mem_mib);
+        let last = tries.len().saturating_sub(1);
+        for (i, t) in tries.into_iter().enumerate() {
+            let spec = ClassSpec {
+                mem_mib: t.mem_mib,
+                ..cover
+            };
+            let kept_off = fit.kept_off((class, scope), t.mem_mib).map(str::to_owned);
+            let a = attempt(
+                input,
+                free,
+                pressure,
+                reserved,
+                (&larger, &held),
+                (scope, class),
+                (&spec, kept_off.as_deref()),
+            );
+            let short = a.short_of_memory().map(|(room, id)| (room, id.to_owned()));
+            let placed_here = a.winner.is_some();
+            let step = t.step.clone();
+            chosen = Some((t, spec, a));
+            if placed_here {
+                break;
+            }
+            // Passed over only when some drone is short of memory alone and
+            // a smaller job is left to try: otherwise no smaller lease fits
+            // either, and an aged key is held as before.
+            let (Some((_, step)), Some(short)) = (step, short) else {
+                break;
+            };
+            if i == last {
+                break;
+            }
+            // No drone has room for it. Once it has waited long enough, hold
+            // the drone closest to fitting it.
+            let mut held_for = fit.held((class, scope)).map(|(id, _)| id.to_owned());
+            if held_for.is_none()
+                && step.age_secs >= SKIP_BOUND_SECS
+                && let Some(id) = fit_hold_target(input, free, pressure, reserved, (scope, class))
             {
-                candidate.rejection_reasons.push(Rejection::HeldForLarger);
-                candidate.score = None;
+                reserved.insert(id.clone(), (class, scope));
+                out.reserved_for.push(Reservation {
+                    drone_id: id.clone(),
+                    class,
+                    scope,
+                });
+                fit.hold((class, scope), id.clone(), step.need_mib);
+                reservation = Some(id.clone());
+                held_for = Some(id);
             }
-            if let Some(score) = candidate.score {
-                if candidate.larger_capable {
-                    best_capable = best_capable.max(Some(score));
-                }
-                let rank: Rank<'_> = (
-                    candidate.larger_capable,
-                    std::cmp::Reverse(score),
-                    f.mem_room().saturating_sub(f.drone.sized(&spec).mem_mib),
-                    *id,
-                );
-                if best.is_none_or(|b| rank < b) {
-                    second = best;
-                    runner_up = winning_candidate.take();
-                    best = Some(rank);
-                    winning_candidate = Some(candidate.clone());
-                } else if second.is_none_or(|b| rank < b) {
-                    second = Some(rank);
-                    runner_up = Some(candidate.clone());
-                }
-            }
-            if candidates.len() < MAX_CANDIDATES {
-                candidates.push(candidate);
-            }
+            skipped.push(FitSkip {
+                family: step.family,
+                need_mib: step.need_mib,
+                most_room_mib: short.0,
+                drone_id: Some(short.1),
+                waited_secs: step.age_secs,
+                reserved: held_for,
+            });
         }
-        let winner = best.map(|(_, _, _, id)| id);
-        let reason = winning_candidate.as_ref().map(|w| {
-            if !w.larger_capable && best_capable > w.score {
-                PlacementReason::SparesLarger
-            } else {
-                PlacementReason::of(w, runner_up.as_ref())
-            }
-        });
-        if let Some(candidate) = winning_candidate
-            && !candidates.iter().any(|c| c.drone_id == candidate.drone_id)
-        {
-            candidates.pop();
-            candidates.push(candidate);
-        }
+        let Some((t, spec, a)) = chosen else { break };
+        let sized_for = a
+            .winner
+            .as_ref()
+            .and_then(|_| t.step.as_ref().map(|(_, s)| s.family.clone()));
         if out.decisions.len() < MAX_DECISIONS {
             out.decisions.push(PlacementDecision {
                 class,
@@ -1954,16 +2175,18 @@ fn place(
                 grant_order: out.grants.len(),
                 requested: spec,
                 pressure: level,
-                candidates,
+                candidates: a.candidates,
                 total_candidates: free.len(),
-                reservation: None,
-                winner: winner.map(str::to_owned),
-                reason,
+                reservation,
+                winner: a.winner.clone(),
+                reason: a.reason,
+                sized_for,
+                skipped,
             });
         } else {
             out.omitted_decisions = out.omitted_decisions.saturating_add(1);
         }
-        let Some(f) = winner.and_then(|id| free.get_mut(id)) else {
+        let Some(f) = a.winner.as_deref().and_then(|id| free.get_mut(id)) else {
             break;
         };
         // What the lease holds on this drone: see [`DroneState::sized`].
@@ -1972,6 +2195,9 @@ fn place(
         f.charge_disk(class);
         *f.granted.entry((class, scope)).or_default() += 1;
         placed += 1;
+        if let Some((index, _)) = t.step {
+            fit.take((class, scope), index);
+        }
         out.grants.push(Grant {
             drone_id: f.drone.id.clone(),
             class,
@@ -2176,6 +2402,7 @@ fn allocate_inner(
     );
 
     let (mut need, mut promote, queued) = runner_need(input, &free);
+    let mut fit = FitLadders::new(input, |id| free.contains_key(id));
     let get = |m: &Counts, c, s| m.get(&(c, s)).copied().unwrap_or(0);
     let mut initial_need = need.clone();
     let pressure_backlog =
@@ -2312,8 +2539,9 @@ fn allocate_inner(
                         input,
                         &mut free,
                         &pressure,
-                        &reserved,
+                        &mut reserved,
                         &waiting,
+                        &mut fit,
                         (scope, class),
                         1,
                         &mut out,
@@ -2328,8 +2556,9 @@ fn allocate_inner(
                 input,
                 &mut free,
                 &pressure,
-                &reserved,
+                &mut reserved,
                 &waiting,
+                &mut fit,
                 (scope, class),
                 wanted,
                 &mut out,
@@ -2345,7 +2574,8 @@ fn allocate_inner(
         }
         *placed.entry((scope, class)).or_default() += n;
         need.insert((scope, class), 0);
-        if n < wanted {
+        // A drone already held for a passed-over job of this key drains for it.
+        if n < wanted && fit.held((class, scope)).is_none() {
             // Only a host something can drain from is worth holding: one with
             // leases of its own, or on a node pool where another drone has
             // some. Holding an idle host whose room is short for other reasons
@@ -2457,8 +2687,9 @@ fn allocate_inner(
                             input,
                             &mut free,
                             &pressure,
-                            &reserved,
+                            &mut reserved,
                             &waiting,
+                            &mut fit,
                             (scope, class),
                             1,
                             &mut out,
@@ -2473,8 +2704,9 @@ fn allocate_inner(
                     input,
                     &mut free,
                     &pressure,
-                    &reserved,
+                    &mut reserved,
                     &waiting,
+                    &mut fit,
                     (scope, class),
                     wanted,
                     &mut out,
@@ -2504,6 +2736,9 @@ fn allocate_inner(
 
 mod disk;
 pub(crate) use disk::{DiskLedger, admissible_slots};
+mod fit;
+use fit::FitLadders;
+pub use fit::{FitSkip, FitStep, MintFit, MintFits, SKIP_BOUND_SECS};
 
 #[cfg(test)]
 mod tests;

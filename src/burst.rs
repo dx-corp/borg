@@ -21,8 +21,17 @@
 //!   fleet of six took an hour to rebuild after its drones reached their run
 //!   limit together, while weight 704 waited. Nothing is created while a
 //!   drone is still provisioning, at `max_drones`, or without budget
-//!   headroom. Deploy jobs
-//!   never count: burst drones enroll with shared trust and cannot take them.
+//!   headroom. A scope the pool's trust cannot take weighs 0: the single
+//!   pool enrolls with shared trust, so deploy jobs never count for it.
+//! * **Pools**: `pools` declares several kinds of drone (template, trust,
+//!   caps, cost, extra runner labels). Each pool applies the rules above to
+//!   its own classes and scopes, its own VMs (by name prefix) and its own
+//!   `max_drones`; a class and scope belongs to at most one pool, so two
+//!   pools never create for the same jobs. A job pinned to a pool's
+//!   `extra_labels` counts for that pool only. `max_drones`, the budget, the
+//!   allowance and the breaker are shared by all pools; dollars are each
+//!   VM's hours at its own pool's rate. Without `pools` there is one pool,
+//!   `default`, from the top-level fields.
 //! * **Scale down** when no demand rule holds and a drone this queen created
 //!   has held no lease for `scale_down.idle_secs`. It is drained first (it
 //!   takes no new lease) and deleted on a later pass, and only when it holds
@@ -54,7 +63,9 @@
 //! scrubs the bootstrap secrets from instance metadata once the drone
 //! heartbeats, deletes the VM and its record, and persists the VM list in the
 //! store so spend survives a restart. A zone whose create failed is skipped
-//! for `ZONE_COOLDOWN_SECS` while another zone is available.
+//! by that pool for `ZONE_COOLDOWN_SECS` while another zone is available.
+//! `gce.zone_policy` `ordered` always takes the first open zone in the list;
+//! `spread` (the default) the one with the fewest of the pool's VMs.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -62,12 +73,16 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, Time};
 
-use crate::allocator::{ClassIdle, Unmet};
-use crate::classes::{Class, Scope};
+use crate::allocator::{ClassIdle, ScopeIdle, Unmet};
+use crate::classes::{Class, Scope, Trust};
 
 const HOUR: f64 = 3600.0;
 /// Decisions kept for `/status`.
 const RECENT_DECISIONS: usize = 20;
+/// Most burst drones across every pool. Each pool keeps its own cap of 10; the
+/// total lets several pools run at their caps at once (shared 6, light 6,
+/// deploy 3). The USD and drone-hour budgets still bound what they cost.
+const MAX_TOTAL_DRONES: u32 = 20;
 /// A simulated drone counts as enrolled this long after its simulated creation.
 pub(super) const SIMULATED_PROVISION_SECS: i64 = 720;
 /// After a failed create, prefer other zones for this long.
@@ -131,15 +146,18 @@ pub struct BurstSettings {
     /// Decide and log, but create and delete nothing.
     #[serde(default = "yes")]
     pub(super) dry_run: bool,
-    /// Most burst drones at once, counting ones created by hand.
+    /// Most burst drones at once, counting ones created by hand. With
+    /// `pools`, the cap across every pool; each pool also has its own.
     pub max_drones: u32,
     /// Name prefix of burst drones in the queen. Must be in
     /// `drone_expiry.burst_prefixes` so a dead drone's record goes away.
-    #[serde(default = "default_drone_prefix")]
-    pub(super) drone_prefix: String,
-    /// Used only to show spend in dollars.
-    #[serde(default = "default_hourly_cost")]
-    hourly_cost_usd: f64,
+    /// Default `gcp-burst-`; absent when `pools` is set.
+    #[serde(default)]
+    pub(super) drone_prefix: Option<String>,
+    /// Dollars per drone-hour, for the estimated USD budget and the view.
+    /// Default 1.20; absent when `pools` is set.
+    #[serde(default)]
+    hourly_cost_usd: Option<f64>,
     pub budget: BudgetSettings,
     /// The most the control API may set `max_drones` and the drone-hour
     /// budgets to (see [`crate::control`]). Absent: the configured values.
@@ -149,9 +167,16 @@ pub struct BurstSettings {
     /// breaker stops all creates (see [`Breaker`]).
     #[serde(default = "default_breaker_failures")]
     pub(crate) breaker_failures: u32,
-    scale_up: ScaleUpSettings,
+    /// The single pool's scale-up rule. Absent when `pools` is set.
+    #[serde(default)]
+    scale_up: Option<ScaleUpSettings>,
     scale_down: ScaleDownSettings,
     pub(super) gce: GceSettings,
+    /// Several kinds of burst drone, each planned on its own demand (see
+    /// [`PoolSettings`]). Absent: one pool, from `drone_prefix`,
+    /// `hourly_cost_usd`, `scale_up` and the `gce` block, with shared trust.
+    #[serde(default)]
+    pools: Option<Vec<PoolSettings>>,
     /// The founder's approval to create Compute Engine drones, with its end.
     /// Absent (the default) or expired, the queen creates no VM even with
     /// `enabled` set, and logs each refusal. Only the config file sets it; the
@@ -173,18 +198,21 @@ pub struct Allowance {
     pub(super) expires_at: String,
 }
 
-impl Allowance {
-    fn expires_unix(&self) -> Option<i64> {
-        OffsetDateTime::parse(
-            &self.expires_at,
-            &time::format_description::well_known::Rfc3339,
-        )
+/// Seconds since the epoch of an RFC 3339 time such as
+/// `2026-11-22T03:00:00Z`, or `None` if it does not parse.
+fn rfc3339_unix(at: &str) -> Option<i64> {
+    OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(OffsetDateTime::unix_timestamp)
+}
+
+impl Allowance {
+    fn expires_unix(&self) -> Option<i64> {
+        rfc3339_unix(&self.expires_at)
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetSettings {
     pub drone_hours_per_day: f64,
@@ -198,13 +226,125 @@ pub struct BudgetSettings {
     /// Headroom required per drone, old and new, before creating one.
     #[serde(default = "default_reserve")]
     reserve_hours: f64,
+    /// A founder-approved raise (or cut) that ends on its own: before its
+    /// `expires_at` the values it sets replace these, after it the queen
+    /// runs on these again with no restart and no config edit. See
+    /// [`BudgetSettings::at`].
+    #[serde(default)]
+    pub(super) temporary: Option<TemporaryBudget>,
 }
 
-/// Weight of one unmet job by scope. Deploy has none: burst drones enroll
-/// with shared trust and never take deploy work, so it cannot justify one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// `burst.budget.temporary`: any subset of the budget's values, in force
+/// until `expires_at` (founder, 2026-12-07: "extend gcp cap to 200 to get
+/// things published", "i just meant for one day").
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemporaryBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drone_hours_per_day: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drone_hours_per_month: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_estimated_usd_per_day: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_estimated_usd_per_month: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserve_hours: Option<f64>,
+    /// Replaces `burst.max_drones` (the cap across every pool) while it
+    /// lasts; each pool's own `max_drones` still binds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_drones: Option<u32>,
+    /// RFC 3339 UTC end, such as `2026-12-08T07:30:00Z`.
+    pub(super) expires_at: String,
+    /// Who approved it: the founder's handle.
+    pub(super) approved_by: String,
+    /// Why, in the founder's words or a link to them.
+    pub(super) reason: String,
+}
+
+impl TemporaryBudget {
+    fn expires_unix(&self) -> Option<i64> {
+        rfc3339_unix(&self.expires_at)
+    }
+
+    fn sets_nothing(&self) -> bool {
+        self.drone_hours_per_day.is_none()
+            && self.drone_hours_per_month.is_none()
+            && self.max_estimated_usd_per_day.is_none()
+            && self.max_estimated_usd_per_month.is_none()
+            && self.reserve_hours.is_none()
+            && self.max_drones.is_none()
+    }
+
+    /// `base` with the values this sets in place of its own.
+    fn applied_to(&self, base: &BudgetSettings) -> BudgetSettings {
+        BudgetSettings {
+            drone_hours_per_day: self.drone_hours_per_day.unwrap_or(base.drone_hours_per_day),
+            drone_hours_per_month: self
+                .drone_hours_per_month
+                .unwrap_or(base.drone_hours_per_month),
+            max_estimated_usd_per_day: self
+                .max_estimated_usd_per_day
+                .or(base.max_estimated_usd_per_day),
+            max_estimated_usd_per_month: self
+                .max_estimated_usd_per_month
+                .or(base.max_estimated_usd_per_month),
+            reserve_hours: self.reserve_hours.unwrap_or(base.reserve_hours),
+            temporary: None,
+        }
+    }
+}
+
+impl BudgetSettings {
+    /// The budget in force at `now`. Before `temporary.expires_at` it is
+    /// this budget with the temporary values applied, and keeps `temporary`
+    /// so `/status` shows the override and its end; from `expires_at` on it
+    /// is this budget alone, with `temporary` cleared.
+    pub(super) fn at(&self, now: i64) -> BudgetSettings {
+        match &self.temporary {
+            Some(t) if t.expires_unix().is_some_and(|end| now < end) => BudgetSettings {
+                temporary: Some(t.clone()),
+                ..t.applied_to(self)
+            },
+            _ => BudgetSettings {
+                temporary: None,
+                ..self.clone()
+            },
+        }
+    }
+
+    /// Why this budget's values are invalid, if they are.
+    fn problem(&self) -> Option<&'static str> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        let hours_ok = positive(self.drone_hours_per_day)
+            && positive(self.drone_hours_per_month)
+            && self.drone_hours_per_day <= self.drone_hours_per_month
+            && self.reserve_hours.is_finite()
+            && self.reserve_hours >= 0.0;
+        if !hours_ok {
+            return Some(
+                "needs 0 < drone_hours_per_day <= drone_hours_per_month and reserve_hours >= 0",
+            );
+        }
+        match (
+            self.max_estimated_usd_per_day,
+            self.max_estimated_usd_per_month,
+        ) {
+            (None, None) => None,
+            (Some(day), Some(month)) if positive(day) && positive(month) && day <= month => None,
+            _ => Some("needs both positive estimated USD limits, day <= month, or neither"),
+        }
+    }
+}
+
+/// Weight of one unmet job by scope. A scope the pool's drones cannot take
+/// (see [`Trust::admits`]) must weigh 0: the single pool enrolls with shared
+/// trust, so its deploy weight is always 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeWeights {
+    #[serde(default)]
+    deploy: u32,
     main: u32,
     pr: u32,
 }
@@ -212,14 +352,93 @@ pub struct ScopeWeights {
 impl ScopeWeights {
     fn of(self, scope: Scope) -> u32 {
         match scope {
-            Scope::Deploy => 0,
+            Scope::Deploy => self.deploy,
             Scope::Main => self.main,
             Scope::Pr => self.pr,
         }
     }
 }
 
+/// One kind of burst drone: its own template, names, trust, caps, cost and
+/// scale-up rule. Each pool plans on its own unmet demand and its own VMs;
+/// the budget, ceilings, allowance and breaker are shared by every pool.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolSettings {
+    /// Lowercase, dashes allowed; the `borg-burst-pool` label of its VMs.
+    name: String,
+    vm_prefix: String,
+    /// Must be covered by `drone_expiry.burst_prefixes`.
+    drone_prefix: String,
+    instance_template: String,
+    /// The template's machine type, for log lines only.
+    machine_type: String,
+    max_drones: u32,
+    hourly_cost_usd: f64,
+    /// The trust its drones enroll with (`borg drone install --trust`).
+    trust: Trust,
+    scale_up: ScaleUpSettings,
+    /// Default: `gce.zones`.
+    #[serde(default)]
+    zones: Option<Vec<String>>,
+    /// Default: `gce.drone_max_vcpu` and `gce.drone_max_mem_mib`.
+    #[serde(default)]
+    drone_max_vcpu: Option<u32>,
+    #[serde(default)]
+    drone_max_mem_mib: Option<u64>,
+    /// Runner labels its drones enroll with (`--extra-label`). A queued job
+    /// asking for them is pinned to drones carrying them, and its unmet
+    /// demand counts for this pool only.
+    #[serde(default)]
+    extra_labels: Vec<String>,
+}
+
+/// The single pool's name, when the config has no `pools`.
+pub(crate) const DEFAULT_POOL: &str = "default";
+
+/// A pool with every default resolved: what the rule and the create path use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pool {
+    pub(crate) name: String,
+    pub(crate) drone_prefix: String,
+    pub(crate) vm_prefix: String,
+    pub(crate) instance_template: Option<String>,
+    pub(crate) machine_type: String,
+    pub(crate) max_drones: u32,
+    pub(crate) hourly_cost_usd: f64,
+    pub(crate) trust: Trust,
+    scale_up: ScaleUpSettings,
+    pub(crate) zones: Vec<String>,
+    pub(crate) drone_max_vcpu: u32,
+    pub(crate) drone_max_mem_mib: u64,
+    pub(crate) extra_labels: Vec<String>,
+}
+
+impl Pool {
+    pub(crate) fn owns(&self, drone: &str) -> bool {
+        drone.starts_with(&self.drone_prefix)
+    }
+}
+
+/// The pool whose drone prefix `drone` has. Prefixes never nest (checked at
+/// load), so at most one does.
+pub(crate) fn pool_of<'a>(pools: &'a [Pool], drone: &str) -> Option<(usize, &'a Pool)> {
+    pools.iter().enumerate().find(|(_, p)| p.owns(drone))
+}
+
+/// How a pool picks a zone for a new VM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ZonePolicy {
+    /// The zone with the fewest of the pool's live VMs; ties to the first.
+    #[default]
+    Spread,
+    /// The first listed zone; a later one only while every earlier one cools
+    /// down after a failed create (a stockout).
+    Ordered,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScaleUpSettings {
     /// Classes whose unmet jobs count.
@@ -259,10 +478,16 @@ pub struct GceSettings {
     pub(crate) network: String,
     pub(crate) subnet: String,
     pub zones: Vec<String>,
+    /// `spread` (default) or `ordered`; see [`ZonePolicy`].
+    #[serde(default)]
+    pub(crate) zone_policy: ZonePolicy,
+    /// The single pool's machine type, for logs. Absent when `pools` is set.
+    #[serde(default)]
     pub machine_type: String,
     /// Instance names; the queen's service account is allowed only these.
-    #[serde(default = "default_vm_prefix")]
-    vm_prefix: String,
+    /// Default `borg-burst-`; absent when `pools` is set.
+    #[serde(default)]
+    vm_prefix: Option<String>,
     /// Accepted only as `false`, for configs written before Spot was banned:
     /// burst VMs are always STANDARD (founder, 2026-11-18: Spot drones cost
     /// more in egress than they saved). `true` fails validation.
@@ -350,6 +575,56 @@ fn dns_label(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// At least one zone, every one in [`DATA_REGION`].
+fn check_zones(key: &str, zones: &[String]) -> Result<(), String> {
+    if zones.is_empty() || zones.iter().any(|z| !dns_label(z)) {
+        return Err(format!("burst: {key} must name at least one zone"));
+    }
+    if zones.iter().any(|z| zone_region(z) != Some(DATA_REGION)) {
+        return Err(format!(
+            "burst: {key} must all be {DATA_REGION} zones (<region>-<letter>), where the registry and caches are"
+        ));
+    }
+    Ok(())
+}
+
+/// Pools never share a name, a prefix (or one nesting in another, which
+/// would make a drone's pool ambiguous), or a class and scope they scale up
+/// for: two pools counting the same unmet jobs would both create a drone.
+fn check_pools_apart(pools: &[Pool]) -> Result<(), String> {
+    let nests = |a: &str, b: &str| a.starts_with(b) || b.starts_with(a);
+    for (i, a) in pools.iter().enumerate() {
+        for b in &pools[i + 1..] {
+            if a.name == b.name {
+                return Err(format!("burst: two pools are named {:?}", a.name));
+            }
+            if nests(&a.drone_prefix, &b.drone_prefix) || nests(&a.vm_prefix, &b.vm_prefix) {
+                return Err(format!(
+                    "burst: pools {:?} and {:?} have overlapping drone_prefix or vm_prefix",
+                    a.name, b.name
+                ));
+            }
+            for class in &a.scale_up.classes {
+                if !b.scale_up.classes.contains(class) {
+                    continue;
+                }
+                if let Some(scope) = Scope::ALL
+                    .into_iter()
+                    .find(|s| a.scale_up.weights.of(*s) > 0 && b.scale_up.weights.of(*s) > 0)
+                {
+                    return Err(format!(
+                        "burst: pools {:?} and {:?} both scale up for {} {scope:?} jobs; each class and scope belongs to one pool",
+                        a.name,
+                        b.name,
+                        class.as_str()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl BurstSettings {
     // formal: begin burst_allowance/check_allowance.create_refusal
     /// Why no VM may be created at `now`, or `None` under an unexpired,
@@ -387,43 +662,65 @@ impl BurstSettings {
                 return bad("allowance.expires_at must be an RFC 3339 time");
             }
         }
-        let (b, up, down, gce) = (&self.budget, &self.scale_up, &self.scale_down, &self.gce);
-        if !(1..=10).contains(&self.max_drones) {
-            return bad("max_drones must be between 1 and 10");
+        let (b, down, gce) = (&self.budget, &self.scale_down, &self.gce);
+        if !(1..=MAX_TOTAL_DRONES).contains(&self.max_drones) {
+            return bad("max_drones must be between 1 and 20");
         }
-        if !dns_label(&self.drone_prefix) || !self.drone_prefix.ends_with('-') {
-            return bad(
-                "drone_prefix must be lowercase alphanumerics and dashes, ending in a dash",
-            );
+        match &self.pools {
+            None => {
+                if self.scale_up.is_none() {
+                    return bad("scale_up is required unless pools is set");
+                }
+            }
+            Some(pools) => {
+                if pools.is_empty() {
+                    return bad("pools must name at least one pool");
+                }
+                if self.drone_prefix.is_some()
+                    || self.hourly_cost_usd.is_some()
+                    || self.scale_up.is_some()
+                    || gce.vm_prefix.is_some()
+                    || gce.instance_template.is_some()
+                    || !gce.machine_type.is_empty()
+                {
+                    return bad(
+                        "with pools, drone_prefix, hourly_cost_usd, scale_up, gce.vm_prefix, gce.instance_template and gce.machine_type are set per pool, not at the top",
+                    );
+                }
+            }
         }
-        if !dns_label(&gce.vm_prefix) || !gce.vm_prefix.ends_with('-') {
-            return bad(
-                "gce.vm_prefix must be lowercase alphanumerics and dashes, ending in a dash",
-            );
+        if self
+            .hourly_cost_usd
+            .is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return bad("hourly_cost_usd must be positive");
         }
-        let positive = |v: f64| v.is_finite() && v > 0.0;
-        let budget_ok = positive(b.drone_hours_per_day)
-            && positive(b.drone_hours_per_month)
-            && b.drone_hours_per_day <= b.drone_hours_per_month
-            && b.reserve_hours.is_finite()
-            && b.reserve_hours >= 0.0
-            && positive(self.hourly_cost_usd);
-        if !budget_ok {
-            return bad(
-                "budget needs 0 < drone_hours_per_day <= drone_hours_per_month and reserve_hours >= 0",
-            );
+        if let Some(why) = b.problem() {
+            return bad(&format!("budget {why}"));
         }
-        match (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month) {
-            (None, None) => {}
-            (Some(day), Some(month)) if positive(day) && positive(month) && day <= month => {}
-            _ => {
-                return bad(
-                    "budget needs both positive estimated USD limits, day <= month, or neither",
-                );
+        // The temporary values are checked as the budget they make; the
+        // ceilings bound the control API, not this founder-approved block.
+        if let Some(t) = &b.temporary {
+            if t.approved_by.trim().is_empty() || t.reason.trim().is_empty() {
+                return bad("budget.temporary needs approved_by and reason");
+            }
+            if t.expires_unix().is_none() {
+                return bad("budget.temporary.expires_at must be an RFC 3339 time");
+            }
+            if t.max_drones
+                .is_some_and(|m| !(1..=MAX_TOTAL_DRONES).contains(&m))
+            {
+                return bad("budget.temporary.max_drones must be between 1 and 20");
+            }
+            if t.sets_nothing() {
+                return bad("budget.temporary must set at least one budget value");
+            }
+            if let Some(why) = t.applied_to(b).problem() {
+                return bad(&format!("budget with budget.temporary applied {why}"));
             }
         }
         if let Some(c) = &self.ceilings {
-            let ok = (self.max_drones..=10).contains(&c.max_drones)
+            let ok = (self.max_drones..=MAX_TOTAL_DRONES).contains(&c.max_drones)
                 && c.drone_hours_per_day.is_finite()
                 && c.drone_hours_per_day >= b.drone_hours_per_day
                 && c.drone_hours_per_month.is_finite()
@@ -431,50 +728,17 @@ impl BurstSettings {
                 && c.drone_hours_per_day <= c.drone_hours_per_month;
             if !ok {
                 return bad(
-                    "ceilings must be at least the configured max_drones and budgets, max_drones at most 10, day <= month",
+                    "ceilings must be at least the configured max_drones and budgets, max_drones at most 20, day <= month",
                 );
             }
         }
         if self.breaker_failures == 0 {
             return bad("breaker_failures must be at least 1");
         }
-        if up.classes.is_empty()
-            || up.min_weighted_unmet == 0
-            || up.sustained_secs <= 0
-            || up.step == 0
-            || up.weights == (ScopeWeights { main: 0, pr: 0 })
-        {
-            return bad(
-                "scale_up needs classes, a nonzero weight, min_weighted_unmet, sustained_secs and step",
-            );
-        }
         if down.idle_secs <= 0 || down.retire_margin_secs < 0 || down.provision_grace_secs <= 0 {
             return bad("scale_down needs positive idle_secs and provision_grace_secs");
         }
-        if gce.zones.is_empty() || gce.zones.iter().any(|z| !dns_label(z)) {
-            return bad("gce.zones must name at least one zone");
-        }
-        if gce
-            .zones
-            .iter()
-            .any(|z| zone_region(z) != Some(DATA_REGION))
-        {
-            return bad(&format!(
-                "gce.zones must all be {DATA_REGION} zones (<region>-<letter>), where the registry and caches are"
-            ));
-        }
-        if let Some(template) = &gce.instance_template {
-            let Some(path) = crate::gce::instance_template_path(template) else {
-                return bad(
-                    "gce.instance_template looks like projects/<project>/global/instanceTemplates/<name>",
-                );
-            };
-            if path.contains("/regions/") && !path.contains(&format!("/regions/{DATA_REGION}/")) {
-                return bad(&format!(
-                    "gce.instance_template must be global or a {DATA_REGION} template"
-                ));
-            }
-        }
+        check_zones("gce.zones", &gce.zones)?;
         if gce.spot {
             return bad(
                 "gce.spot is not supported: Spot VMs are banned (egress and cost, founder 2026-11-18); burst drones are STANDARD",
@@ -484,7 +748,6 @@ impl BurstSettings {
             ("project", &gce.project),
             ("network", &gce.network),
             ("subnet", &gce.subnet),
-            ("machine_type", &gce.machine_type),
         ] {
             if v.is_empty() {
                 return bad(&format!("gce.{name} is required"));
@@ -499,6 +762,11 @@ impl BurstSettings {
         if gce.drone_max_vcpu == 0 || gce.drone_max_mem_mib == 0 {
             return bad("gce.drone_max_vcpu and gce.drone_max_mem_mib must be positive");
         }
+        let pools = self.pools();
+        for p in &pools {
+            self.validate_pool(p)?;
+        }
+        check_pools_apart(&pools)?;
         if !self.dry_run {
             // The tailnet OAuth client is only used to mint a join key when a
             // VM is created; draining and deleting never need it, and a create
@@ -528,13 +796,177 @@ impl BurstSettings {
             {
                 return bad("gce.queen_url must be an http(s) URL");
             }
-            if self.enabled && gce.instance_template.is_none() {
+            if self.enabled && pools.iter().any(|p| p.instance_template.is_none()) {
                 return bad(
                     "gce.instance_template is required to run burst live: burst VMs are created from the CI host template, never from settings in this file",
                 );
             }
         }
         Ok(())
+    }
+
+    /// One pool's own fields. Names in errors are the config's: the single
+    /// pool's top-level keys, or `pools[<name>].<key>`.
+    fn validate_pool(&self, p: &Pool) -> Result<(), String> {
+        let single = self.pools.is_none();
+        let key = |k: &str, top: &str| {
+            if single {
+                top.to_owned()
+            } else {
+                format!("pools[{}].{k}", p.name)
+            }
+        };
+        let bad = |m: String| Err(format!("burst: {m}"));
+        if !single && (!dns_label(&p.name) || p.name.len() > 63 || p.name.ends_with('-')) {
+            return bad(format!(
+                "pool name {:?} must be lowercase alphanumerics and dashes, at most 63 characters, not ending in a dash",
+                p.name
+            ));
+        }
+        if !single && !(1..=10).contains(&p.max_drones) {
+            return bad(format!(
+                "{} must be between 1 and 10",
+                key("max_drones", "")
+            ));
+        }
+        if !dns_label(&p.drone_prefix) || !p.drone_prefix.ends_with('-') {
+            return bad(format!(
+                "{} must be lowercase alphanumerics and dashes, ending in a dash",
+                key("drone_prefix", "drone_prefix")
+            ));
+        }
+        if !dns_label(&p.vm_prefix) || !p.vm_prefix.ends_with('-') {
+            return bad(format!(
+                "{} must be lowercase alphanumerics and dashes, ending in a dash",
+                key("vm_prefix", "gce.vm_prefix")
+            ));
+        }
+        if !(p.hourly_cost_usd.is_finite() && p.hourly_cost_usd > 0.0) {
+            return bad(format!(
+                "{} must be positive",
+                key("hourly_cost_usd", "hourly_cost_usd")
+            ));
+        }
+        let up = &p.scale_up;
+        if up.classes.is_empty()
+            || up.min_weighted_unmet == 0
+            || up.sustained_secs <= 0
+            || up.step == 0
+            || Scope::ALL.iter().all(|s| up.weights.of(*s) == 0)
+        {
+            return bad(format!(
+                "{} needs classes, a nonzero weight, min_weighted_unmet, sustained_secs and step",
+                key("scale_up", "scale_up")
+            ));
+        }
+        if let Some(scope) = Scope::ALL
+            .into_iter()
+            .find(|s| up.weights.of(*s) > 0 && !p.trust.admits(*s))
+        {
+            return bad(format!(
+                "{} gives {scope:?} jobs weight, but {} drones never take them",
+                key("scale_up.weights", "scale_up.weights"),
+                p.trust.as_str()
+            ));
+        }
+        if !single {
+            check_zones(&key("zones", ""), &p.zones)?;
+            if p.machine_type.is_empty() {
+                return bad(format!("{} is required", key("machine_type", "")));
+            }
+            if p.drone_max_vcpu == 0 || p.drone_max_mem_mib == 0 {
+                return bad(format!(
+                    "{} and drone_max_mem_mib must be positive",
+                    key("drone_max_vcpu", "")
+                ));
+            }
+            if let Some(l) = p
+                .extra_labels
+                .iter()
+                .find(|l| !crate::classes::valid_extra_label(l))
+            {
+                return bad(format!(
+                    "{} entry {l:?} is not a valid runner label",
+                    key("extra_labels", "")
+                ));
+            }
+        } else if self.gce.machine_type.is_empty() {
+            return bad("gce.machine_type is required".to_owned());
+        }
+        if let Some(template) = &p.instance_template {
+            let name = key("instance_template", "gce.instance_template");
+            let Some(path) = crate::gce::instance_template_path(template) else {
+                return bad(format!(
+                    "{name} looks like projects/<project>/global/instanceTemplates/<name>"
+                ));
+            };
+            if path.contains("/regions/") && !path.contains(&format!("/regions/{DATA_REGION}/")) {
+                return bad(format!("{name} must be global or a {DATA_REGION} template"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every pool with its defaults resolved, in config order. Without
+    /// `pools`, the single pool from the top-level fields, with shared trust;
+    /// none when that has no `scale_up` (which validation rejects).
+    pub(crate) fn pools(&self) -> Vec<Pool> {
+        let g = &self.gce;
+        match &self.pools {
+            Some(pools) => pools
+                .iter()
+                .map(|p| Pool {
+                    name: p.name.clone(),
+                    drone_prefix: p.drone_prefix.clone(),
+                    vm_prefix: p.vm_prefix.clone(),
+                    instance_template: Some(p.instance_template.clone()),
+                    machine_type: p.machine_type.clone(),
+                    max_drones: p.max_drones,
+                    hourly_cost_usd: p.hourly_cost_usd,
+                    trust: p.trust,
+                    scale_up: p.scale_up.clone(),
+                    zones: p.zones.clone().unwrap_or_else(|| g.zones.clone()),
+                    drone_max_vcpu: p.drone_max_vcpu.unwrap_or(g.drone_max_vcpu),
+                    drone_max_mem_mib: p.drone_max_mem_mib.unwrap_or(g.drone_max_mem_mib),
+                    extra_labels: p.extra_labels.clone(),
+                })
+                .collect(),
+            None => self
+                .scale_up
+                .iter()
+                .map(|up| Pool {
+                    name: DEFAULT_POOL.to_owned(),
+                    drone_prefix: self
+                        .drone_prefix
+                        .clone()
+                        .unwrap_or_else(default_drone_prefix),
+                    vm_prefix: g.vm_prefix.clone().unwrap_or_else(default_vm_prefix),
+                    instance_template: g.instance_template.clone(),
+                    machine_type: g.machine_type.clone(),
+                    max_drones: self.max_drones,
+                    hourly_cost_usd: self.hourly_cost_usd.unwrap_or_else(default_hourly_cost),
+                    trust: Trust::Shared,
+                    scale_up: up.clone(),
+                    zones: g.zones.clone(),
+                    drone_max_vcpu: g.drone_max_vcpu,
+                    drone_max_mem_mib: g.drone_max_mem_mib,
+                    extra_labels: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The runner labels any pool's drones enroll with: a job asking for one
+    /// is pinned, even while no such drone runs (see `queen::pinned`).
+    pub(crate) fn pool_labels(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .pools()
+            .into_iter()
+            .flat_map(|p| p.extra_labels)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Enabled and not dry-run: the queen creates and deletes real VMs.
@@ -549,6 +981,23 @@ impl BurstSettings {
     /// (disabled burst still drains and deletes the drones it made).
     pub fn provisions(&self) -> bool {
         !self.dry_run
+    }
+
+    /// These settings with the budget, and `max_drones`, in force at `now`
+    /// (see [`BudgetSettings::at`]). The queen calls it every pass, so an expired
+    /// `budget.temporary` stops applying at the next pass.
+    pub(super) fn at(&self, now: i64) -> BurstSettings {
+        let budget = self.budget.at(now);
+        let max_drones = budget
+            .temporary
+            .as_ref()
+            .and_then(|t| t.max_drones)
+            .unwrap_or(self.max_drones);
+        BurstSettings {
+            budget,
+            max_drones,
+            ..self.clone()
+        }
     }
 
     /// The control API's limits: `ceilings`, or the configured values.
@@ -592,7 +1041,13 @@ pub struct ObservedDrone {
 pub(super) struct Observed<'a> {
     pub(super) now: i64,
     pub(super) unmet: &'a [Unmet],
+    /// Unmet jobs pinned to runner labels (see [`PinnedUnmet`]).
+    pub(super) pinned: &'a [PinnedUnmet],
     pub(super) idle: &'a [ClassIdle],
+    /// Idle slots per class and scope ([`ScopeIdle`]): a free slot absorbs
+    /// an unmet job only if a drone that holds it admits the job's scope. A
+    /// class and scope with no entry is limited by `idle` alone.
+    pub(super) scope_idle: &'a [ScopeIdle],
     pub(super) drones: &'a [ObservedDrone],
     pub(super) vms: &'a [BurstVm],
     /// The enrollment circuit breaker is tripped (see [`Breaker`]): create
@@ -607,14 +1062,16 @@ pub(super) struct Observed<'a> {
 /// Timers the rule remembers between passes, and what it decided.
 #[derive(Debug, Default)]
 pub struct BurstState {
-    demand_since: Option<i64>,
+    /// Per pool, since when its scale-up condition has held.
+    demand_since: BTreeMap<String, i64>,
     idle_since: BTreeMap<String, i64>,
     recent: VecDeque<Decision>,
     /// Passes by [`Plan::outcome`] since `counting_since`.
     outcomes: BTreeMap<&'static str, u64>,
     counting_since: Option<i64>,
-    /// Zones to avoid until the given time, after a failed create.
-    zone_cooldown: BTreeMap<String, i64>,
+    /// Per pool and zone, avoid the zone until the given time, after a
+    /// failed create there (a stockout is per machine type).
+    zone_cooldown: BTreeMap<(String, String), i64>,
 }
 
 impl BurstState {
@@ -631,9 +1088,10 @@ impl BurstState {
         *self.outcomes.entry(outcome).or_insert(0) += 1;
     }
 
-    /// Prefer other zones over `zone` until `until`.
-    pub(super) fn cool_zone(&mut self, zone: &str, until: i64) {
-        self.zone_cooldown.insert(zone.to_owned(), until);
+    /// Prefer other zones over `zone` for `pool` until `until`.
+    pub(super) fn cool_zone(&mut self, pool: &str, zone: &str, until: i64) {
+        self.zone_cooldown
+            .insert((pool.to_owned(), zone.to_owned()), until);
     }
 }
 
@@ -667,6 +1125,7 @@ impl Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Create {
+        pool: String,
         zone: String,
     },
     Drain {
@@ -728,8 +1187,11 @@ pub struct Plan {
     pub(super) actions: Vec<Action>,
     demand: DemandView,
     spend: Spend,
+    spend_usd: SpendUsd,
     over_budget: bool,
     drones: DroneCounts,
+    /// Each pool's part, in config order.
+    pools: Vec<PoolPlan>,
     /// Stable key for why a drone is or is not being created: `disabled`,
     /// `breaker_tripped`, `no_demand`,
     /// `over_budget`, `provisioning`, `at_max_drones`, `sustaining`,
@@ -783,9 +1245,31 @@ fn spend(vms: &[BurstVm], max_run: i64, now: i64) -> Spend {
     }
 }
 
-/// Weighted count of unmet jobs that justify a burst drone.
-fn weighted_unmet(cfg: &ScaleUpSettings, unmet: &[Unmet], idle: &[ClassIdle]) -> u32 {
-    cfg.classes
+/// A queued job pinned to runner labels (`queen::pinned`) that no drone
+/// took this pass. Only a pool whose `extra_labels` cover `labels` counts it:
+/// no other new drone would carry the labels GitHub needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedUnmet {
+    /// The labels the jobs ask for that drones may offer, lower case.
+    pub labels: std::collections::BTreeSet<String>,
+    pub unmet: Unmet,
+}
+
+/// Weighted count of unmet jobs that justify one of `pool`'s drones.
+fn weighted_unmet(
+    pool: &Pool,
+    unmet: &[Unmet],
+    (idle, scope_idle): (&[ClassIdle], &[ScopeIdle]),
+    pinned: &[PinnedUnmet],
+) -> u32 {
+    let cfg = &pool.scale_up;
+    let carried: std::collections::BTreeSet<String> = pool
+        .extra_labels
+        .iter()
+        .map(|l| l.to_ascii_lowercase())
+        .collect();
+    let class_jobs = cfg
+        .classes
         .iter()
         .map(|c| {
             let free = idle
@@ -798,21 +1282,43 @@ fn weighted_unmet(cfg: &ScaleUpSettings, unmet: &[Unmet], idle: &[ClassIdle]) ->
             // cannot take. Before 11/01 such a class counted nothing, so two
             // free medium slots hid 32 queued medium jobs from scale-up.
             let mut absorb = if free <= cfg.max_free_slots { 0 } else { free };
-            let mut jobs: Vec<(u32, u32)> = unmet
+            // A slot only some scopes may use absorbs only their jobs: a
+            // deploy-only drone's room takes no pull-request job.
+            let mut scope_free: BTreeMap<Scope, u32> = scope_idle
+                .iter()
+                .filter(|i| i.class == *c)
+                .map(|i| (i.scope, i.idle_slots))
+                .collect();
+            let mut jobs: Vec<(u32, Scope, u32)> = unmet
                 .iter()
                 .filter(|u| u.class == *c)
-                .map(|u| (cfg.weights.of(u.scope), u.count))
+                .map(|u| (cfg.weights.of(u.scope), u.scope, u.count))
                 .collect();
             jobs.sort_unstable();
             jobs.into_iter()
-                .map(|(weight, count)| {
-                    let taken = count.min(absorb);
+                .map(|(weight, scope, count)| {
+                    let usable = scope_free.get(&scope).copied().unwrap_or(u32::MAX);
+                    let taken = count.min(absorb).min(usable);
                     absorb -= taken;
+                    if let Some(left) = scope_free.get_mut(&scope) {
+                        *left -= taken;
+                    }
                     (count - taken).saturating_mul(weight)
                 })
                 .fold(0u32, u32::saturating_add)
         })
-        .fold(0u32, u32::saturating_add)
+        .fold(0u32, u32::saturating_add);
+    // Free slots elsewhere cannot take a pinned job: none is absorbed.
+    let pinned_jobs = pinned
+        .iter()
+        .filter(|p| {
+            !p.labels.is_empty()
+                && p.labels.is_subset(&carried)
+                && cfg.classes.contains(&p.unmet.class)
+        })
+        .map(|p| p.unmet.count.saturating_mul(cfg.weights.of(p.unmet.scope)))
+        .fold(0u32, u32::saturating_add);
+    class_jobs.saturating_add(pinned_jobs)
 }
 
 /// Drones one pass may create for `weighted`: `step`, or one per ten times
@@ -824,30 +1330,43 @@ fn drones_for(cfg: &ScaleUpSettings, weighted: u32) -> usize {
     usize::try_from(cfg.step.max(by_weight)).unwrap_or(usize::MAX)
 }
 
-/// The zone with the fewest live burst VMs; ties go to the first listed. A
-/// zone cooling down after a failed create is skipped while another is open.
+/// A zone for a pool's next VM. A zone cooling down after a failed create is
+/// skipped while another is open. `Spread`: the zone with the fewest of the
+/// pool's live VMs, ties to the first listed. `Ordered`: the first open zone.
 fn pick_zone(
+    policy: ZonePolicy,
     zones: &[String],
     live_vms: &[&BurstVm],
     planned: &[String],
-    cooldown: &BTreeMap<String, i64>,
-    now: i64,
+    cooling: impl Fn(&str) -> bool,
 ) -> String {
-    let cooling = |z: &String| cooldown.get(z).is_some_and(|until| now < *until);
     let open: Vec<&String> = zones.iter().filter(|z| !cooling(z)).collect();
     let candidates: Vec<&String> = if open.is_empty() {
         zones.iter().collect()
     } else {
         open
     };
-    candidates
-        .into_iter()
-        .min_by_key(|z| {
-            live_vms.iter().filter(|v| &v.zone == *z).count()
-                + planned.iter().filter(|p| *p == *z).count()
-        })
-        .cloned()
-        .unwrap_or_default()
+    match policy {
+        ZonePolicy::Ordered => candidates.first().map(|z| (*z).clone()),
+        ZonePolicy::Spread => candidates
+            .into_iter()
+            .min_by_key(|z| {
+                live_vms.iter().filter(|v| &v.zone == *z).count()
+                    + planned.iter().filter(|p| *p == *z).count()
+            })
+            .cloned(),
+    }
+    .unwrap_or_default()
+}
+
+/// One pool's part of a pass.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PoolPlan {
+    pub(super) name: String,
+    pub(super) demand: DemandView,
+    pub(super) drones: DroneCounts,
+    pub(super) outcome: &'static str,
+    reason: String,
 }
 
 /// Decide this pass. See the module documentation for the rules.
@@ -858,53 +1377,85 @@ fn pick_zone(
 pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>) -> Plan {
     let now = obs.now;
     let max_run = cfg.gce.max_run_secs;
-    let up = &cfg.scale_up;
     let down = &cfg.scale_down;
+    let pools = cfg.pools();
     // Turned off (in the config or through the control API), or with no
     // unexpired founder allowance: create nothing; drain the drones this
     // queen made and delete them once empty.
     let refusal = cfg.create_refusal(now);
     let disabled = !cfg.enabled || refusal.is_some();
 
-    let weighted = weighted_unmet(up, obs.unmet, obs.idle);
-    let holds = weighted >= up.min_weighted_unmet;
-    if holds {
-        st.demand_since.get_or_insert(now);
-    } else {
-        st.demand_since = None;
-    }
+    st.demand_since
+        .retain(|name, _| pools.iter().any(|p| &p.name == name));
+    let demand: Vec<DemandView> = pools
+        .iter()
+        .map(|p| {
+            let weighted = weighted_unmet(p, obs.unmet, (obs.idle, obs.scope_idle), obs.pinned);
+            let holds = weighted >= p.scale_up.min_weighted_unmet;
+            if holds {
+                st.demand_since.entry(p.name.clone()).or_insert(now);
+            } else {
+                st.demand_since.remove(&p.name);
+            }
+            DemandView {
+                weighted_unmet: weighted,
+                holds,
+                since: st.demand_since.get(&p.name).copied(),
+            }
+        })
+        .collect();
 
+    // The budget is one, across every pool: hours of every VM, dollars at
+    // each VM's own pool's rate.
     let spent = spend(obs.vms, max_run, now);
+    let cost = |drone: &str| cost_of(&pools, drone);
+    let spent_usd = spend_usd(obs.vms, max_run, now, cost);
     let over_budget = spent.day_hours >= cfg.budget.drone_hours_per_day
         || spent.month_hours >= cfg.budget.drone_hours_per_month
         || cfg
             .budget
             .max_estimated_usd_per_day
-            .is_some_and(|cap| spent.day_hours * cfg.hourly_cost_usd >= cap)
+            .is_some_and(|cap| spent_usd.day >= cap)
         || cfg
             .budget
             .max_estimated_usd_per_month
-            .is_some_and(|cap| spent.month_hours * cfg.hourly_cost_usd >= cap);
+            .is_some_and(|cap| spent_usd.month >= cap);
 
     let drone = |name: &str| obs.drones.iter().find(|d| d.name == name);
     let live_vms: Vec<&BurstVm> = obs.vms.iter().filter(|v| live(v, max_run, now)).collect();
     st.idle_since
         .retain(|name, _| live_vms.iter().any(|v| &v.drone == name));
 
+    let n_pools = pools.len();
     let mut actions = Vec::new();
     let mut provisioning = 0u32;
     let mut retiring_vms = 0usize;
+    let mut pool_live = vec![0usize; n_pools];
+    let mut pool_retiring = vec![0usize; n_pools];
+    let mut pool_provisioning = vec![0u32; n_pools];
     for vm in &live_vms {
+        let pool = pool_of(&pools, &vm.drone).map(|(i, _)| i);
+        // A VM of no configured pool (its pool was removed) has no demand.
+        let holds = pool.is_some_and(|i| demand[i].holds);
         let seen = drone(&vm.drone);
         let alive = seen.is_some_and(|d| d.alive);
         let leases = seen.map_or(0, |d| d.leases);
         let age = now - vm.created_at;
         let retiring = age >= max_run - down.retire_margin_secs;
+        if let Some(i) = pool {
+            pool_live[i] += 1;
+        }
         if retiring {
             retiring_vms += 1;
+            if let Some(i) = pool {
+                pool_retiring[i] += 1;
+            }
         }
         if !alive && age < down.provision_grace_secs && vm.draining_at.is_none() {
             provisioning += 1;
+            if let Some(i) = pool {
+                pool_provisioning[i] += 1;
+            }
         }
         if !cfg.dry_run && alive && vm.scrubbed_at.is_none() {
             actions.push(Action::Scrub {
@@ -959,122 +1510,184 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
         }
     }
 
-    let unmanaged = obs
-        .drones
+    let pool_unmanaged: Vec<usize> = pools
         .iter()
-        .filter(|d| {
-            d.alive
-                && d.name.starts_with(&cfg.drone_prefix)
-                && !obs.vms.iter().any(|v| v.drone == d.name)
+        .map(|p| {
+            obs.drones
+                .iter()
+                .filter(|d| {
+                    d.alive && p.owns(&d.name) && !obs.vms.iter().any(|v| v.drone == d.name)
+                })
+                .count()
         })
-        .count();
+        .collect();
+    let unmanaged: usize = pool_unmanaged.iter().sum();
     // A retiring drone takes no new lease and is never undrained, so it holds
     // no place under the cap: its replacement must not wait for its delete.
     let counted = live_vms.len().saturating_sub(retiring_vms) + unmanaged;
-    let room = usize::try_from(cfg.max_drones)
+    let mut global_room = usize::try_from(cfg.max_drones)
         .unwrap_or(usize::MAX)
         .saturating_sub(counted);
-
-    let (outcome, reason) = if !cfg.enabled {
-        ("disabled", "burst is disabled".to_owned())
-    } else if let Some(why) = refusal {
-        if holds {
-            tracing::warn!("burst: refused to create a Compute Engine drone: {why}");
-        }
-        ("no_allowance", why)
-    } else if obs.breaker_tripped || never_enrolled_deletes(&actions, &live_vms) >= obs.breaker_room
-    {
-        (
-            "breaker_tripped",
-            "enrollment circuit breaker tripped; reset with borg queen-ctl burst reset-breaker"
-                .to_owned(),
-        )
-    } else if !holds {
-        (
-            "no_demand",
-            format!("weighted unmet {weighted} below {}", up.min_weighted_unmet),
-        )
-    } else if over_budget {
-        ("over_budget", "budget spent".to_owned())
-    } else if provisioning > 0 {
-        (
-            "provisioning",
-            format!("{provisioning} drone(s) still provisioning"),
-        )
-    } else if room == 0 {
-        (
-            "at_max_drones",
-            format!(
-                "at max_drones ({}), {unmanaged} made by hand",
-                cfg.max_drones
-            ),
-        )
-    } else if let Some(since) = st
-        .demand_since
-        .filter(|since| now - since < up.sustained_secs)
-    {
-        (
-            "sustaining",
-            format!(
-                "demand sustained {}s of {}s",
-                now - since,
-                up.sustained_secs
-            ),
-        )
-    } else {
-        let mut zones: Vec<String> = Vec::new();
-        let mut n = room.min(drones_for(up, weighted));
-        // Reserve headroom for every drone that would then be live.
-        let (day, month) = (
-            cfg.budget.drone_hours_per_day,
-            cfg.budget.drone_hours_per_month,
-        );
-        while n > 0 {
-            #[allow(clippy::cast_precision_loss, reason = "a handful of drones")]
-            let reserved = (live_vms.len() + n) as f64 * cfg.budget.reserve_hours;
-            let estimated_day_usd = (spent.day_hours + reserved) * cfg.hourly_cost_usd;
-            let estimated_month_usd = (spent.month_hours + reserved) * cfg.hourly_cost_usd;
-            let within_usd = cfg
-                .budget
-                .max_estimated_usd_per_day
-                .is_none_or(|cap| estimated_day_usd <= cap)
-                && cfg
-                    .budget
-                    .max_estimated_usd_per_month
-                    .is_none_or(|cap| estimated_month_usd <= cap);
-            if spent.day_hours + reserved <= day
-                && spent.month_hours + reserved <= month
-                && within_usd
-            {
-                break;
-            }
-            n -= 1;
-        }
-        for _ in 0..n {
-            let zone = pick_zone(&cfg.gce.zones, &live_vms, &zones, &st.zone_cooldown, now);
-            zones.push(zone);
-        }
-        if zones.is_empty() {
-            (
-                "no_headroom",
-                "no budget headroom for another drone".to_owned(),
-            )
-        } else {
-            let made = zones.len();
-            actions.extend(zones.into_iter().map(|zone| Action::Create { zone }));
-            ("create", format!("creating {made}"))
-        }
-    };
+    let breaker =
+        obs.breaker_tripped || never_enrolled_deletes(&actions, &live_vms) >= obs.breaker_room;
+    // Every drone that will be live, and its hourly rate, for the headroom
+    // reserve; creates of earlier pools this pass are added as they are made.
+    let mut planned_drones = live_vms.len();
+    let mut planned_rate: f64 = live_vms.iter().map(|v| cost(&v.drone)).sum();
 
     let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let mut pool_plans = Vec::with_capacity(n_pools);
+    for (i, p) in pools.iter().enumerate() {
+        let up = &p.scale_up;
+        let d = &demand[i];
+        let pool_room = usize::try_from(p.max_drones)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(pool_live[i].saturating_sub(pool_retiring[i]) + pool_unmanaged[i]);
+        let room = pool_room.min(global_room);
+        let (outcome, reason) = if !cfg.enabled {
+            ("disabled", "burst is disabled".to_owned())
+        } else if let Some(why) = &refusal {
+            if d.holds {
+                tracing::warn!(
+                    "burst: refused to create a Compute Engine drone for pool {}: {why}",
+                    p.name
+                );
+            }
+            ("no_allowance", why.clone())
+        } else if breaker {
+            (
+                "breaker_tripped",
+                "enrollment circuit breaker tripped; reset with borg queen-ctl burst reset-breaker"
+                    .to_owned(),
+            )
+        } else if !d.holds {
+            (
+                "no_demand",
+                format!(
+                    "weighted unmet {} below {}",
+                    d.weighted_unmet, up.min_weighted_unmet
+                ),
+            )
+        } else if over_budget {
+            ("over_budget", "budget spent".to_owned())
+        } else if pool_provisioning[i] > 0 {
+            (
+                "provisioning",
+                format!("{} drone(s) still provisioning", pool_provisioning[i]),
+            )
+        } else if room == 0 {
+            let cap = if pool_room == 0 {
+                p.max_drones
+            } else {
+                cfg.max_drones
+            };
+            (
+                "at_max_drones",
+                format!(
+                    "at max_drones ({cap}), {} made by hand",
+                    if pool_room == 0 {
+                        pool_unmanaged[i]
+                    } else {
+                        unmanaged
+                    }
+                ),
+            )
+        } else if let Some(since) = d.since.filter(|since| now - since < up.sustained_secs) {
+            (
+                "sustaining",
+                format!(
+                    "demand sustained {}s of {}s",
+                    now - since,
+                    up.sustained_secs
+                ),
+            )
+        } else {
+            let mut n = room.min(drones_for(up, d.weighted_unmet));
+            // Reserve headroom for every drone that would then be live.
+            let (day, month) = (
+                cfg.budget.drone_hours_per_day,
+                cfg.budget.drone_hours_per_month,
+            );
+            let reserve = cfg.budget.reserve_hours;
+            while n > 0 {
+                let (reserved, reserved_usd) = (
+                    count_f64(planned_drones + n) * reserve,
+                    (planned_rate + count_f64(n) * p.hourly_cost_usd) * reserve,
+                );
+                let within_usd = cfg
+                    .budget
+                    .max_estimated_usd_per_day
+                    .is_none_or(|cap| spent_usd.day + reserved_usd <= cap)
+                    && cfg
+                        .budget
+                        .max_estimated_usd_per_month
+                        .is_none_or(|cap| spent_usd.month + reserved_usd <= cap);
+                if spent.day_hours + reserved <= day
+                    && spent.month_hours + reserved <= month
+                    && within_usd
+                {
+                    break;
+                }
+                n -= 1;
+            }
+            let pool_vms: Vec<&BurstVm> = live_vms
+                .iter()
+                .filter(|v| p.owns(&v.drone))
+                .copied()
+                .collect();
+            let cooling = |z: &str| {
+                st.zone_cooldown
+                    .get(&(p.name.clone(), z.to_owned()))
+                    .is_some_and(|until| now < *until)
+            };
+            let mut zones: Vec<String> = Vec::new();
+            for _ in 0..n {
+                let zone = pick_zone(cfg.gce.zone_policy, &p.zones, &pool_vms, &zones, cooling);
+                zones.push(zone);
+            }
+            if zones.is_empty() {
+                (
+                    "no_headroom",
+                    "no budget headroom for another drone".to_owned(),
+                )
+            } else {
+                let made = zones.len();
+                planned_drones += made;
+                planned_rate += count_f64(made) * p.hourly_cost_usd;
+                global_room = global_room.saturating_sub(made);
+                actions.extend(zones.into_iter().map(|zone| Action::Create {
+                    pool: p.name.clone(),
+                    zone,
+                }));
+                ("create", format!("creating {made}"))
+            }
+        };
+        pool_plans.push(PoolPlan {
+            name: p.name.clone(),
+            demand: d.clone(),
+            drones: DroneCounts {
+                managed: small(pool_live[i]),
+                provisioning: pool_provisioning[i],
+                unmanaged: small(pool_unmanaged[i]),
+            },
+            outcome,
+            reason,
+        });
+    }
+
+    let (outcome, reason) = overall(&pool_plans);
     Plan {
         actions,
         demand: DemandView {
-            weighted_unmet: weighted,
-            holds,
-            since: st.demand_since,
+            weighted_unmet: demand
+                .iter()
+                .map(|d| d.weighted_unmet)
+                .fold(0, u32::saturating_add),
+            holds: demand.iter().any(|d| d.holds),
+            since: demand.iter().filter_map(|d| d.since).min(),
         },
         spend: spent,
+        spend_usd: spent_usd,
         over_budget,
         drones: DroneCounts {
             managed: small(live_vms.len()),
@@ -1083,7 +1696,69 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
         },
         outcome,
         reason,
+        pools: pool_plans,
     }
+}
+
+/// A drone count as a float, exactly (counts are far below 2^32).
+fn count_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// The pass's outcome from its pools': the single pool's as it is; with
+/// several, `create` when any pool creates, else the first pool whose demand
+/// holds, else the first pool's. The reason names each pool.
+fn overall(pools: &[PoolPlan]) -> (&'static str, String) {
+    match pools {
+        [] => ("no_demand", "no burst pool is configured".to_owned()),
+        [one] => (one.outcome, one.reason.clone()),
+        many => {
+            let lead = many
+                .iter()
+                .find(|p| p.outcome == "create")
+                .or_else(|| many.iter().find(|p| p.demand.holds))
+                .unwrap_or(&many[0]);
+            let reason = many
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            (lead.outcome, reason)
+        }
+    }
+}
+
+/// The hourly rate of `drone`'s pool; a drone of no configured pool is
+/// charged the highest rate, so the budget never undercounts it.
+fn cost_of(pools: &[Pool], drone: &str) -> f64 {
+    pool_of(pools, drone).map_or_else(
+        || pools.iter().map(|p| p.hourly_cost_usd).fold(0.0, f64::max),
+        |(_, p)| p.hourly_cost_usd,
+    )
+}
+
+/// Estimated dollars this UTC day and month, each VM at `cost` of its drone.
+/// VMs of one rate are summed in hours first, so a single pool's dollars
+/// are its hours times its rate exactly.
+fn spend_usd(vms: &[BurstVm], max_run: i64, now: i64, cost: impl Fn(&str) -> f64) -> SpendUsd {
+    let mut by_rate: Vec<(f64, Vec<BurstVm>)> = Vec::new();
+    for v in vms {
+        let rate = cost(&v.drone);
+        match by_rate.iter_mut().find(|(r, _)| *r == rate) {
+            Some((_, group)) => group.push(v.clone()),
+            None => by_rate.push((rate, vec![v.clone()])),
+        }
+    }
+    let mut out = SpendUsd {
+        day: 0.0,
+        month: 0.0,
+    };
+    for (rate, group) in &by_rate {
+        let s = spend(group, max_run, now);
+        out.day += s.day_hours * rate;
+        out.month += s.month_hours * rate;
+    }
+    out
 }
 
 /// Forget VMs that ended (or hit their maximum run time) before the current
@@ -1123,6 +1798,87 @@ pub struct BurstView {
     /// own binary) and was deleted as "never enrolled" for three days with no
     /// alert; this list is what the alert reads.
     pub(super) never_enrolled: Vec<NeverEnrolled>,
+    /// Each pool after this pass, in config order: which one is active.
+    pub(super) pools: Vec<PoolView>,
+}
+
+/// One pool in [`BurstView`]. `drones` counts this pass's creates and
+/// excludes its deletes, like the totals.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PoolView {
+    pub(super) name: String,
+    trust: Trust,
+    machine_type: String,
+    pub(super) max_drones: u32,
+    hourly_cost_usd: f64,
+    zones: Vec<String>,
+    extra_labels: Vec<String>,
+    pub(super) demand: DemandView,
+    pub(super) drones: DroneCounts,
+    pub(super) outcome: &'static str,
+    reason: String,
+}
+
+/// One Prometheus gauge: name, help, and its labelled values.
+type Gauge = (&'static str, &'static str, Vec<(String, f64)>);
+
+/// The demand gauges, totals then per pool, for `/metrics`. Pool names are
+/// DNS labels (checked at load), so they need no escaping.
+pub(crate) fn demand_and_pool_gauges(b: &BurstView) -> Vec<Gauge> {
+    let pool = |p: &PoolView| format!("pool=\"{}\"", p.name);
+    let per_pool = |f: &dyn Fn(&PoolView) -> f64| -> Vec<(String, f64)> {
+        b.pools.iter().map(|p| (pool(p), f(p))).collect()
+    };
+    vec![
+        (
+            "borg_burst_weighted_unmet",
+            "Weighted unmet jobs the burst rule counted at the last pass.",
+            vec![(String::new(), f64::from(b.demand.weighted_unmet))],
+        ),
+        (
+            "borg_burst_demand_holds",
+            "1 while the burst scale-up condition holds.",
+            vec![(String::new(), f64::from(u8::from(b.demand.holds)))],
+        ),
+        (
+            "borg_burst_pool_drones",
+            "Burst drones per pool by kind: managed, provisioning, unmanaged (as borg_burst_drones).",
+            b.pools
+                .iter()
+                .flat_map(|p| {
+                    [
+                        ("managed", p.drones.managed),
+                        ("provisioning", p.drones.provisioning),
+                        ("unmanaged", p.drones.unmanaged),
+                    ]
+                    .map(|(k, n)| (format!("{},kind=\"{k}\"", pool(p)), f64::from(n)))
+                })
+                .collect(),
+        ),
+        (
+            "borg_burst_pool_max_drones",
+            "Most drones a burst pool may run at once.",
+            per_pool(&|p| f64::from(p.max_drones)),
+        ),
+        (
+            "borg_burst_pool_weighted_unmet",
+            "Weighted unmet jobs a burst pool counted at the last pass.",
+            per_pool(&|p| f64::from(p.demand.weighted_unmet)),
+        ),
+        (
+            "borg_burst_pool_demand_holds",
+            "1 while a burst pool's scale-up condition holds.",
+            per_pool(&|p| f64::from(u8::from(p.demand.holds))),
+        ),
+        (
+            "borg_burst_pool_outcome",
+            "1 for each burst pool's outcome at the last pass.",
+            b.pools
+                .iter()
+                .map(|p| (format!("{},outcome=\"{}\"", pool(p), p.outcome), 1.0))
+                .collect(),
+        ),
+    ]
 }
 
 /// How long a never-enrolled VM stays listed after it ended.
@@ -1254,7 +2010,9 @@ pub struct SpendUsd {
     month: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+/// The budget in force this pass (`burst.budget.temporary` applied while it
+/// lasts, then any control override).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BudgetView {
     pub(super) drone_hours_per_day: f64,
     pub(super) drone_hours_per_month: f64,
@@ -1262,6 +2020,10 @@ pub struct BudgetView {
     hourly_cost_usd: f64,
     pub(super) max_estimated_usd_per_day: Option<f64>,
     pub(super) max_estimated_usd_per_month: Option<f64>,
+    /// The unexpired `burst.budget.temporary` behind these values, with its
+    /// `expires_at`; absent when the base budget applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) temporary: Option<TemporaryBudget>,
 }
 
 /// The view after `p`'s actions were applied to `vms`: drone counts include
@@ -1280,12 +2042,43 @@ pub(super) fn view(
         .cloned()
         .collect();
     let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    let created = small(
-        p.actions
-            .iter()
-            .filter(|a| matches!(a, Action::Create { .. }))
-            .count(),
-    );
+    let created_in = |pool: Option<&str>| {
+        small(
+            p.actions
+                .iter()
+                .filter(|a| {
+                    matches!(a, Action::Create { pool: made_in, .. }
+                        if pool.is_none_or(|want| want == made_in.as_str()))
+                })
+                .count(),
+        )
+    };
+    let created = created_in(None);
+    let pools = cfg.pools();
+    let pool_views: Vec<PoolView> = pools
+        .iter()
+        .zip(&p.pools)
+        .map(|(pool, pp)| PoolView {
+            name: pool.name.clone(),
+            trust: pool.trust,
+            machine_type: pool.machine_type.clone(),
+            max_drones: pool.max_drones,
+            hourly_cost_usd: pool.hourly_cost_usd,
+            zones: pool.zones.clone(),
+            extra_labels: pool.extra_labels.clone(),
+            demand: pp.demand.clone(),
+            drones: DroneCounts {
+                managed: small(live_vms.iter().filter(|v| pool.owns(&v.drone)).count()),
+                provisioning: pp
+                    .drones
+                    .provisioning
+                    .saturating_add(created_in(Some(&pool.name))),
+                unmanaged: pp.drones.unmanaged,
+            },
+            outcome: pp.outcome,
+            reason: pp.reason.clone(),
+        })
+        .collect();
     BurstView {
         enabled: cfg.enabled,
         dry_run: cfg.dry_run,
@@ -1294,15 +2087,13 @@ pub(super) fn view(
             drone_hours_per_day: cfg.budget.drone_hours_per_day,
             drone_hours_per_month: cfg.budget.drone_hours_per_month,
             reserve_hours: cfg.budget.reserve_hours,
-            hourly_cost_usd: cfg.hourly_cost_usd,
+            hourly_cost_usd: pools.iter().map(|p| p.hourly_cost_usd).fold(0.0, f64::max),
             max_estimated_usd_per_day: cfg.budget.max_estimated_usd_per_day,
             max_estimated_usd_per_month: cfg.budget.max_estimated_usd_per_month,
+            temporary: cfg.budget.temporary.clone(),
         },
         spend: p.spend,
-        spend_usd: SpendUsd {
-            day: p.spend.day_hours * cfg.hourly_cost_usd,
-            month: p.spend.month_hours * cfg.hourly_cost_usd,
-        },
+        spend_usd: p.spend_usd,
         over_budget: p.over_budget,
         demand: p.demand.clone(),
         drones: DroneCounts {
@@ -1317,6 +2108,7 @@ pub(super) fn view(
         counting_since: st.counting_since,
         recent: st.recent.iter().cloned().collect(),
         never_enrolled: never_enrolled(vms, cfg.dry_run, now),
+        pools: pool_views,
     }
 }
 
@@ -1333,14 +2125,15 @@ fn new_name(prefix: &str, now: i64, taken: impl Fn(&str) -> bool) -> String {
     name
 }
 
-/// The drone and VM names for a new burst VM, avoiding names `taken` holds.
+/// The drone and VM names for a new VM of `pool`, avoiding names `taken`
+/// holds.
 pub(super) fn new_vm_names(
-    cfg: &BurstSettings,
+    pool: &Pool,
     now: i64,
     taken: impl Fn(&str) -> bool,
 ) -> (String, String) {
-    let drone = new_name(&cfg.drone_prefix, now, taken);
-    let vm = drone.replacen(&cfg.drone_prefix, &cfg.gce.vm_prefix, 1);
+    let drone = new_name(&pool.drone_prefix, now, taken);
+    let vm = drone.replacen(&pool.drone_prefix, &pool.vm_prefix, 1);
     (drone, vm)
 }
 
@@ -1366,12 +2159,21 @@ pub(super) fn apply_simulated(
     now: i64,
 ) -> Vec<Decision> {
     let mut out = Vec::new();
+    let pools = cfg.pools();
     for a in actions {
         let (drone, detail) = match a {
-            Action::Create { zone } => {
-                let (drone, vm) = new_vm_names(cfg, now, |n| vms.iter().any(|v| v.drone == n));
+            Action::Create { pool, zone } => {
+                let Some(pool) = pools.iter().find(|p| &p.name == pool) else {
+                    continue;
+                };
+                let (drone, vm) = new_vm_names(pool, now, |n| vms.iter().any(|v| v.drone == n));
                 vms.push(new_vm(drone.clone(), vm, zone.clone(), now));
-                (Some(drone), format!("zone {zone}"))
+                let detail = if pools.len() == 1 {
+                    format!("zone {zone}")
+                } else {
+                    format!("zone {zone}, pool {} ({})", pool.name, pool.machine_type)
+                };
+                (Some(drone), detail)
             }
             Action::Drain { drone, why } => {
                 set(vms, drone, |v| v.draining_at = Some(now));
@@ -1431,1183 +2233,4 @@ pub(super) fn set(vms: &mut [BurstVm], drone: &str, f: impl FnOnce(&mut BurstVm)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const BLOCK: &str = r#"{
-      "enabled": true, "max_drones": 3,
-      "allowance": {"approved_by": "founder", "approval": "test", "expires_at": "2030-01-01T00:00:00Z"},
-      "budget": {"drone_hours_per_day": 24, "drone_hours_per_month": 150},
-      "scale_up": {"classes": ["heavy", "medium"], "weights": {"main": 3, "pr": 1},
-                   "min_weighted_unmet": 6, "sustained_secs": 600},
-      "scale_down": {"idle_secs": 900},
-      "gce": {"project": "p", "network": "borg-burst", "subnet": "borg-burst-usc1",
-              "zones": ["us-central1-b", "us-central1-a"], "machine_type": "c2d-highcpu-56"}
-    }"#;
-
-    fn cfg() -> BurstSettings {
-        serde_json::from_str(BLOCK).unwrap()
-    }
-
-    fn unmet(class: Class, scope: Scope, count: u32) -> Unmet {
-        Unmet {
-            class,
-            scope,
-            count,
-        }
-    }
-
-    fn vm(drone: &str, zone: &str, created_at: i64) -> BurstVm {
-        BurstVm {
-            drone: drone.to_owned(),
-            vm: drone.replace("gcp", "borg"),
-            zone: zone.to_owned(),
-            created_at,
-            draining_at: None,
-            ended_at: None,
-            scrubbed_at: None,
-        }
-    }
-
-    const TEMPLATE: &str = "projects/p/global/instanceTemplates/borg-burst-v1";
-
-    /// A live configuration: dry-run off with every provisioning input.
-    fn live_cfg() -> BurstSettings {
-        let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
-        block["dry_run"] = serde_json::json!(false);
-        block["gce"]["credentials_path"] = serde_json::json!("/etc/borg/gce-sa.json");
-        block["gce"]["queen_url"] = serde_json::json!("https://queen.example.test");
-        block["gce"]["tailscale_oauth_path"] = serde_json::json!("/etc/borg/tailscale-oauth.json");
-        block["gce"]["toolchain_script_path"] = serde_json::json!("/etc/borg/toolchain.sh");
-        block["gce"]["instance_template"] = serde_json::json!(TEMPLATE);
-        serde_json::from_value(block).unwrap()
-    }
-
-    fn drone(name: &str, alive: bool, leases: u32) -> ObservedDrone {
-        ObservedDrone {
-            name: name.to_owned(),
-            alive,
-            leases,
-        }
-    }
-
-    fn run(
-        cfg: &BurstSettings,
-        st: &mut BurstState,
-        now: i64,
-        unmet: &[Unmet],
-        drones: &[ObservedDrone],
-        vms: &[BurstVm],
-    ) -> Plan {
-        plan(
-            cfg,
-            st,
-            &Observed {
-                now,
-                unmet,
-                idle: &[],
-                drones,
-                vms,
-                breaker_tripped: false,
-                breaker_room: u32::MAX,
-            },
-        )
-    }
-
-    const T0: i64 = 1_800_000_000; // 2027-01-15, mid-day not required
-
-    fn sustained_heavy_demand(c: &BurstSettings) -> Plan {
-        let mut st = BurstState::default();
-        let need = [unmet(Class::Heavy, Scope::Main, 9)];
-        run(c, &mut st, T0, &need, &[], &[]);
-        run(c, &mut st, T0 + 600, &need, &[], &[])
-    }
-
-    #[test]
-    fn nothing_is_created_without_an_unexpired_allowance() {
-        assert_eq!(sustained_heavy_demand(&live_cfg()).outcome, "create");
-
-        let mut none = live_cfg();
-        none.allowance = None;
-        let p = sustained_heavy_demand(&none);
-        assert_eq!(p.outcome, "no_allowance");
-        assert!(p.reason.contains("no founder-approved"), "{}", p.reason);
-        assert!(!p.actions.iter().any(|a| matches!(a, Action::Create { .. })));
-
-        let mut expired = live_cfg();
-        if let Some(a) = expired.allowance.as_mut() {
-            a.expires_at = "2027-01-15T00:00:00Z".to_owned();
-        }
-        let p = sustained_heavy_demand(&expired);
-        assert_eq!(p.outcome, "no_allowance");
-        assert!(p.reason.contains("expired"), "{}", p.reason);
-        assert!(!p.actions.iter().any(|a| matches!(a, Action::Create { .. })));
-    }
-
-    #[test]
-    fn an_expired_allowance_drains_the_drones_it_made() {
-        let mut c = live_cfg();
-        c.allowance = None;
-        let mut st = BurstState::default();
-        let vms = [vm("gcp-burst-a", "us-central1-a", T0 - 60)];
-        let p = run(&c, &mut st, T0, &[], &[drone("gcp-burst-a", true, 0)], &vms);
-        assert!(p.actions.iter().any(|a| matches!(a, Action::Drain { .. })));
-    }
-
-    #[test]
-    fn a_malformed_allowance_is_rejected() {
-        let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
-        block["allowance"]["expires_at"] = serde_json::json!("tomorrow");
-        let c: BurstSettings = serde_json::from_value(block.clone()).unwrap();
-        assert!(c.validate().is_err());
-        block["allowance"]["expires_at"] = serde_json::json!("2030-01-01T00:00:00Z");
-        block["allowance"]["approval"] = serde_json::json!(" ");
-        let c: BurstSettings = serde_json::from_value(block).unwrap();
-        assert!(c.validate().is_err());
-    }
-
-    #[test]
-    fn defaults_are_off_and_dry_run_and_validation_rejects_nonsense() {
-        let c = cfg();
-        assert!(c.dry_run && c.enabled);
-        let off: BurstSettings =
-            serde_json::from_str(&BLOCK.replace("\"enabled\": true,", "")).unwrap();
-        assert!(!off.enabled);
-        assert!(c.validate().is_ok());
-        for (from, to) in [
-            ("\"max_drones\": 3", "\"max_drones\": 0"),
-            (
-                "\"drone_hours_per_day\": 24",
-                "\"drone_hours_per_day\": 200",
-            ),
-            ("\"min_weighted_unmet\": 6", "\"min_weighted_unmet\": 0"),
-            ("\"idle_secs\": 900", "\"idle_secs\": 0"),
-            (
-                "\"zones\": [\"us-central1-b\", \"us-central1-a\"]",
-                "\"zones\": []",
-            ),
-            ("\"pr\": 1", "\"pr\": 0, \"extra\": 1"),
-            ("\"main\": 3", "\"deploy\": 3, \"main\": 3"),
-        ] {
-            let parsed = serde_json::from_str::<BurstSettings>(&BLOCK.replace(from, to));
-            assert!(
-                parsed.is_err() || parsed.unwrap().validate().is_err(),
-                "{to}"
-            );
-        }
-    }
-
-    #[test]
-    fn spot_is_rejected_and_false_is_still_accepted() {
-        let spot = |v: bool| {
-            let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
-            block["gce"]["spot"] = serde_json::json!(v);
-            serde_json::from_value::<BurstSettings>(block).unwrap()
-        };
-        let err = spot(true).validate().unwrap_err();
-        assert!(err.contains("gce.spot is not supported"), "{err}");
-        assert!(spot(false).validate().is_ok());
-        assert!(!cfg().gce.spot, "Spot is off when the key is absent");
-    }
-
-    #[test]
-    fn zones_must_be_in_the_data_region() {
-        let zones = |z: &str| {
-            serde_json::from_str::<BurstSettings>(&BLOCK.replace(
-                "\"zones\": [\"us-central1-b\", \"us-central1-a\"]",
-                &format!("\"zones\": {z}"),
-            ))
-            .unwrap()
-            .validate()
-        };
-        assert!(
-            zones(r#"["us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"]"#)
-                .is_ok()
-        );
-        for bad in [
-            r#"["us-west1-b", "us-west1-a"]"#,
-            r#"["us-central1-a", "us-west1-a"]"#,
-            r#"["us-central1"]"#,
-            r#"["us-central1-ab"]"#,
-            r#"["central1-a"]"#,
-        ] {
-            let err = zones(bad).unwrap_err();
-            assert!(err.contains("us-central1 zones"), "{bad}: {err}");
-        }
-        assert_eq!(zone_region("us-central1-f"), Some(DATA_REGION));
-    }
-
-    #[test]
-    fn live_burst_needs_the_instance_template() {
-        let with = |enabled: bool, dry_run: bool, template: Option<&str>| {
-            let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
-            block["enabled"] = serde_json::json!(enabled);
-            block["dry_run"] = serde_json::json!(dry_run);
-            for (k, v) in [
-                ("credentials_path", "/k.json"),
-                ("queen_url", "https://q"),
-                ("tailscale_oauth_path", "/ts.json"),
-                ("toolchain_script_path", "/t.sh"),
-            ] {
-                block["gce"][k] = serde_json::json!(v);
-            }
-            if let Some(t) = template {
-                block["gce"]["instance_template"] = serde_json::json!(t);
-            }
-            serde_json::from_value::<BurstSettings>(block)
-                .unwrap()
-                .validate()
-        };
-        let missing = with(true, false, None).unwrap_err();
-        assert!(
-            missing.contains("gce.instance_template is required"),
-            "{missing}"
-        );
-        assert!(with(true, false, Some(TEMPLATE)).is_ok());
-        // A queen with burst off, or simulating, still starts without one.
-        assert!(with(false, false, None).is_ok());
-        assert!(with(true, true, None).is_ok());
-        // A malformed name or a template in another region is refused wherever it appears.
-        for bad in [
-            "borg-burst-v1",
-            "projects/p/zones/us-central1-a/instances/vm",
-            "projects/p/regions/us-west1/instanceTemplates/borg-burst-v1",
-        ] {
-            let e = with(false, true, Some(bad)).unwrap_err();
-            assert!(e.contains("gce.instance_template"), "{bad}: {e}");
-        }
-        assert!(
-            with(
-                true,
-                false,
-                Some("projects/p/regions/us-central1/instanceTemplates/t")
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn a_reusable_key_file_is_ignored_and_never_enough() {
-        // An old config naming the shared key file still parses, but a live
-        // queen needs the OAuth client: no reusable key goes into metadata.
-        let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
-        block["dry_run"] = serde_json::json!(false);
-        for (k, v) in [
-            ("credentials_path", "/k.json"),
-            ("queen_url", "https://q"),
-            ("tailscale_authkey_path", "/ts.key"),
-            ("toolchain_script_path", "/t.sh"),
-        ] {
-            block["gce"][k] = serde_json::json!(v);
-        }
-        let parsed: BurstSettings = serde_json::from_value(block).unwrap();
-        let err = parsed.validate().unwrap_err();
-        assert!(err.contains("tailscale_oauth_path"), "{err}");
-    }
-
-    #[test]
-    fn a_disabled_burst_needs_no_tailnet_oauth_client() {
-        // The config a queen ran before the OAuth client existed: burst off,
-        // not dry-run, the old shared key file. A newer binary must accept it,
-        // or it can never install over that queen.
-        let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
-        block["enabled"] = serde_json::json!(false);
-        block["dry_run"] = serde_json::json!(false);
-        for (k, v) in [
-            ("credentials_path", "/k.json"),
-            ("queen_url", "https://q"),
-            ("tailscale_authkey_path", "/ts.key"),
-            ("toolchain_script_path", "/t.sh"),
-        ] {
-            block["gce"][k] = serde_json::json!(v);
-        }
-        let parsed: BurstSettings = serde_json::from_value(block.clone()).unwrap();
-        assert_eq!(parsed.validate(), Ok(()));
-        // Turned on in the file, the same config needs the OAuth client again.
-        block["enabled"] = serde_json::json!(true);
-        block["gce"]["instance_template"] = serde_json::json!(TEMPLATE);
-        let enabled: BurstSettings = serde_json::from_value(block).unwrap();
-        let err = enabled.validate().unwrap_err();
-        assert!(err.contains("tailscale_oauth_path"), "{err}");
-        // Turned on at runtime instead, a create is refused before any VM exists.
-        let refused = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(crate::tskey::mint_for_vm(parsed.gce(), "borg-burst-x"))
-            .unwrap_err();
-        assert!(
-            refused.contains("tailscale_oauth_path is not set"),
-            "{refused}"
-        );
-    }
-
-    #[test]
-    fn live_mode_needs_every_provisioning_input() {
-        let live = live_cfg();
-        assert!(live.validate().is_ok() && live.live());
-        assert!(!cfg().live(), "dry-run is never live");
-        for missing in [
-            "credentials_path",
-            "queen_url",
-            "tailscale_oauth_path",
-            "toolchain_script_path",
-        ] {
-            let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
-            block["dry_run"] = serde_json::json!(false);
-            for (k, v) in [
-                ("credentials_path", "/k.json"),
-                ("queen_url", "https://q"),
-                ("tailscale_oauth_path", "/ts.json"),
-                ("toolchain_script_path", "/t.sh"),
-            ] {
-                if k != missing {
-                    block["gce"][k] = serde_json::json!(v);
-                }
-            }
-            let parsed: BurstSettings = serde_json::from_value(block).unwrap();
-            let err = parsed.validate().unwrap_err();
-            assert!(err.contains(missing), "{missing}: {err}");
-        }
-        let mut bad_url = live_cfg();
-        bad_url.gce.queen_url = Some("queen.example.test".to_owned());
-        assert!(bad_url.validate().unwrap_err().contains("queen_url"));
-        let mut bad_tag = live_cfg();
-        bad_tag.gce.tailscale_tag = "borg-drone".to_owned();
-        assert!(bad_tag.validate().unwrap_err().contains("tailscale_tag"));
-    }
-
-    #[test]
-    fn provisioning_inputs_parse_with_defaults_and_reject_unknown_keys() {
-        let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
-        let gce = block["gce"].as_object_mut().unwrap();
-        gce.extend([
-            ("spot".to_owned(), serde_json::json!(false)),
-            ("boot_disk_gb".to_owned(), serde_json::json!(250)),
-            ("boot_disk_type".to_owned(), serde_json::json!("pd-ssd")),
-            (
-                "image_family".to_owned(),
-                serde_json::json!("custom-family"),
-            ),
-            (
-                "image_project".to_owned(),
-                serde_json::json!("custom-project"),
-            ),
-            (
-                "credentials_path".to_owned(),
-                serde_json::json!("/nonexistent/borg/credentials.json"),
-            ),
-        ]);
-        let parsed: BurstSettings = serde_json::from_value(block.clone()).unwrap();
-        parsed.validate().unwrap();
-        assert!(!parsed.gce.spot);
-        // The disk and image keys of older configs still load; the instance
-        // template decides both.
-        assert_eq!(
-            parsed.gce.credentials_path,
-            Some(PathBuf::from("/nonexistent/borg/credentials.json"))
-        );
-
-        let defaults = cfg();
-        assert!(!defaults.gce.spot);
-        assert_eq!(defaults.gce.credentials_path, None);
-        assert_eq!(defaults.gce.tailscale_tag, "tag:borg-drone");
-        assert_eq!(
-            (defaults.gce.drone_max_vcpu, defaults.gce.drone_max_mem_mib),
-            (52, 104_448)
-        );
-        assert!(
-            defaults
-                .gce
-                .api_base
-                .starts_with("https://compute.googleapis.com/")
-        );
-
-        block["gce"]["unknown_provisioning_input"] = serde_json::json!(true);
-        let error = serde_json::from_value::<BurstSettings>(block.clone()).unwrap_err();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn live_drones_are_scrubbed_once_after_they_enroll_and_never_in_dry_run() {
-        let live = live_cfg();
-        let vms = [vm("gcp-burst-qa", "us-central1-b", T0 - 600)];
-        let mut st = BurstState::default();
-        assert!(
-            run(
-                &live,
-                &mut st,
-                T0,
-                &[],
-                &[drone("gcp-burst-qa", false, 0)],
-                &vms
-            )
-            .actions
-            .is_empty(),
-            "not until it heartbeats"
-        );
-        let up = [drone("gcp-burst-qa", true, 0)];
-        let p = run(&live, &mut st, T0, &[], &up, &vms);
-        assert_eq!(
-            p.actions,
-            [Action::Scrub {
-                drone: "gcp-burst-qa".to_owned()
-            }]
-        );
-        let scrubbed = [BurstVm {
-            scrubbed_at: Some(T0),
-            ..vm("gcp-burst-qa", "us-central1-b", T0 - 600)
-        }];
-        assert!(
-            run(&live, &mut st, T0 + 60, &[], &up, &scrubbed)
-                .actions
-                .is_empty()
-        );
-        let mut st = BurstState::default();
-        assert!(
-            run(&cfg(), &mut st, T0, &[], &up, &vms).actions.is_empty(),
-            "simulated drones carry no secrets"
-        );
-    }
-
-    #[test]
-    fn a_zone_whose_create_failed_is_skipped_while_another_is_open() {
-        let c = cfg();
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let mut st = BurstState::default();
-        st.cool_zone("us-central1-b", T0 + ZONE_COOLDOWN_SECS);
-        run(&c, &mut st, T0, &heavy, &[], &[]);
-        let p = run(&c, &mut st, T0 + 600, &heavy, &[], &[]);
-        assert_eq!(
-            p.actions,
-            [Action::Create {
-                zone: "us-central1-a".to_owned()
-            }]
-        );
-        // Every zone cooling down: the least loaded one is still tried.
-        st.cool_zone("us-central1-a", T0 + ZONE_COOLDOWN_SECS);
-        run(&c, &mut st, T0 + 700, &heavy, &[], &[]);
-        let p = run(&c, &mut st, T0 + 1300, &heavy, &[], &[]);
-        assert_eq!(
-            p.actions,
-            [Action::Create {
-                zone: "us-central1-b".to_owned()
-            }]
-        );
-        // Cooled off: back to the first listed zone.
-        let mut st = BurstState::default();
-        st.cool_zone("us-central1-b", T0 - 1);
-        run(&c, &mut st, T0, &heavy, &[], &[]);
-        let p = run(&c, &mut st, T0 + 600, &heavy, &[], &[]);
-        assert_eq!(
-            p.actions,
-            [Action::Create {
-                zone: "us-central1-b".to_owned()
-            }]
-        );
-    }
-
-    #[test]
-    fn creates_only_after_demand_is_sustained_and_keeps_the_clock() {
-        let c = cfg();
-        let mut st = BurstState::default();
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)]; // weighted 6
-        let p = run(&c, &mut st, T0, &heavy, &[], &[]);
-        assert!(p.actions.is_empty() && p.demand.holds, "{}", p.reason);
-        let p = run(&c, &mut st, T0 + 599, &heavy, &[], &[]);
-        assert!(p.actions.is_empty(), "one second short");
-        let p = run(&c, &mut st, T0 + 600, &heavy, &[], &[]);
-        assert_eq!(
-            p.actions,
-            [Action::Create {
-                zone: "us-central1-b".to_owned()
-            }]
-        );
-        let vms = [vm("gcp-burst-qa", "us-central1-b", T0 + 600)];
-        let p = run(&c, &mut st, T0 + 601, &heavy, &[], &vms);
-        assert!(p.actions.is_empty(), "{}", p.reason);
-        assert_eq!(p.outcome, "provisioning");
-        // Enrolled, demand still holds: the next drone needs no new window.
-        let up = [drone("gcp-burst-qa", true, 1)];
-        let p = run(&c, &mut st, T0 + 900, &heavy, &up, &vms);
-        assert_eq!(p.outcome, "create", "{}", p.reason);
-        assert_eq!(p.actions.iter().filter(|a| a.kind() == "create").count(), 1);
-    }
-
-    #[test]
-    fn heavy_demand_creates_a_drone_per_ten_thresholds_up_to_max_drones() {
-        // 2026-11-27 06:13Z: weight 704 against a threshold of 6, two drones
-        // live and room for four, and the queen made one per 600s window.
-        let mut c = cfg();
-        c.max_drones = 6;
-        c.budget.drone_hours_per_day = 1000.0;
-        c.budget.drone_hours_per_month = 10_000.0;
-        let creates = |queued: u32| {
-            let mut st = BurstState::default();
-            let jobs = [unmet(Class::Heavy, Scope::Main, queued)];
-            run(&c, &mut st, T0, &jobs, &[], &[]);
-            run(&c, &mut st, T0 + 600, &jobs, &[], &[])
-                .actions
-                .iter()
-                .filter(|a| a.kind() == "create")
-                .count()
-        };
-        assert_eq!(creates(2), 1, "weight 6: step");
-        assert_eq!(creates(20), 1, "weight 60: ten thresholds, one drone");
-        assert_eq!(creates(21), 2, "weight 63: past ten thresholds");
-        assert_eq!(creates(60), 3, "weight 180");
-        assert_eq!(creates(235), 6, "weight 705: capped at max_drones");
-    }
-
-    #[test]
-    fn pull_request_jobs_weigh_less_than_main_and_deploy_jobs_never_count() {
-        let c = cfg();
-        let mut st = BurstState::default();
-        let five_pr = [unmet(Class::Heavy, Scope::Pr, 5)];
-        assert!(!run(&c, &mut st, T0, &five_pr, &[], &[]).demand.holds);
-        let six_pr = [unmet(Class::Medium, Scope::Pr, 6)];
-        assert!(run(&c, &mut st, T0, &six_pr, &[], &[]).demand.holds);
-        let main = [unmet(Class::Heavy, Scope::Main, 2)];
-        assert!(run(&c, &mut st, T0, &main, &[], &[]).demand.holds);
-        // Burst drones are shared trust: deploy work cannot run on them.
-        let deploy = [unmet(Class::Heavy, Scope::Deploy, 50)];
-        assert!(!run(&c, &mut st, T0, &deploy, &[], &[]).demand.holds);
-        let light = [unmet(Class::Light, Scope::Main, 50)];
-        assert!(
-            !run(&c, &mut st, T0, &light, &[], &[]).demand.holds,
-            "light is not counted"
-        );
-    }
-
-    #[test]
-    fn free_slots_absorb_queued_jobs_before_they_count() {
-        let c = cfg();
-        let plan_with = |unmet: &[Unmet], idle_slots: u32| {
-            let mut st = BurstState::default();
-            let idle = [ClassIdle {
-                class: Class::Heavy,
-                idle_slots,
-            }];
-            plan(
-                &c,
-                &mut st,
-                &Observed {
-                    now: T0,
-                    unmet,
-                    idle: &idle,
-                    drones: &[],
-                    vms: &[],
-                    breaker_tripped: false,
-                    breaker_room: u32::MAX,
-                },
-            )
-        };
-        // Free slots that can take every queued job: nothing to burst for.
-        let two = [unmet(Class::Heavy, Scope::Main, 2)];
-        assert!(!plan_with(&two, 2).demand.holds);
-        // Four main jobs and one free slot: three main jobs (weight 3) remain.
-        let four = [unmet(Class::Heavy, Scope::Main, 4)];
-        assert_eq!(plan_with(&four, 1).demand.weighted_unmet, 9);
-        assert!(plan_with(&four, 1).demand.holds);
-        assert!(plan_with(&four, 0).demand.holds);
-    }
-
-    #[test]
-    fn a_full_medium_lane_with_two_free_slots_still_bursts() {
-        // Production 11/01 09:20Z: 24 medium slots, 2 free, 19 main and 13 pr
-        // jobs queued. Weighted unmet was 0, so the queen never scaled up.
-        let c = cfg();
-        let mut st = BurstState::default();
-        let queued = [
-            unmet(Class::Medium, Scope::Main, 19),
-            unmet(Class::Medium, Scope::Pr, 13),
-        ];
-        let idle = [ClassIdle {
-            class: Class::Medium,
-            idle_slots: 2,
-        }];
-        let p = plan(
-            &c,
-            &mut st,
-            &Observed {
-                now: T0,
-                unmet: &queued,
-                idle: &idle,
-                drones: &[],
-                vms: &[],
-                breaker_tripped: false,
-                breaker_room: u32::MAX,
-            },
-        );
-        // The two free slots absorb two pr jobs: 19*3 + 11*1.
-        assert_eq!(p.demand.weighted_unmet, 68);
-        assert!(p.demand.holds);
-    }
-
-    #[test]
-    fn demand_that_flickers_restarts_the_sustained_window() {
-        let c = cfg();
-        let mut st = BurstState::default();
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        run(&c, &mut st, T0, &heavy, &[], &[]);
-        run(&c, &mut st, T0 + 300, &[], &[], &[]);
-        run(&c, &mut st, T0 + 400, &heavy, &[], &[]);
-        let p = run(&c, &mut st, T0 + 700, &heavy, &[], &[]);
-        assert!(p.actions.is_empty(), "only 300s since demand returned");
-    }
-
-    #[test]
-    fn max_drones_counts_hand_made_drones_and_provisioning_blocks_more() {
-        let c = cfg();
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let by_hand = [
-            drone("gcp-burst-3", true, 2),
-            drone("gcp-burst-4", true, 2),
-            drone("gcp-burst-5", true, 2),
-        ];
-        let mut st = BurstState::default();
-        run(&c, &mut st, T0, &heavy, &by_hand, &[]);
-        let p = run(&c, &mut st, T0 + 1000, &heavy, &by_hand, &[]);
-        assert!(
-            p.actions.is_empty() && p.reason.contains("max_drones"),
-            "{}",
-            p.reason
-        );
-
-        let mut st = BurstState::default();
-        let vms = [vm("gcp-burst-qa", "us-central1-b", T0 - 60)];
-        run(&c, &mut st, T0, &heavy, &[], &vms);
-        let p = run(&c, &mut st, T0 + 1000, &heavy, &[], &vms);
-        assert!(
-            p.actions.iter().all(|a| a.kind() != "create"),
-            "{}",
-            p.reason
-        );
-    }
-
-    #[test]
-    fn zones_are_spread_and_step_limits_creates_per_pass() {
-        let mut c = cfg();
-        c.scale_up.step = 2;
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let mut st = BurstState::default();
-        run(&c, &mut st, T0, &heavy, &[], &[]);
-        let p = run(&c, &mut st, T0 + 600, &heavy, &[], &[]);
-        assert_eq!(
-            p.actions,
-            [
-                Action::Create {
-                    zone: "us-central1-b".to_owned()
-                },
-                Action::Create {
-                    zone: "us-central1-a".to_owned()
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn estimated_usd_budget_is_additional_to_vm_hour_limits() {
-        let mut c = cfg();
-        c.hourly_cost_usd = 2.0;
-        c.budget.max_estimated_usd_per_day = Some(3.0);
-        c.budget.max_estimated_usd_per_month = Some(8.0);
-        assert!(c.validate().is_ok());
-
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let mut st = BurstState::default();
-        run(&c, &mut st, T0, &heavy, &[], &[]);
-        let p = run(&c, &mut st, T0 + 600, &heavy, &[], &[]);
-        assert_eq!(p.outcome, "no_headroom");
-        assert!(
-            p.actions.is_empty(),
-            "two reserved hours cost $4, exceeding $3/day"
-        );
-
-        // Even when the hour budget permits work, a reached dollar cap
-        // drains an already-running drone without deleting its live lease.
-        let running = [vm("gcp-burst-qc", "us-central1-b", T0)];
-        let busy = [drone("gcp-burst-qc", true, 1)];
-        let mut st = BurstState::default();
-        let p = run(&c, &mut st, T0 + 5400, &heavy, &busy, &running);
-        assert!(p.over_budget);
-        assert_eq!(
-            p.actions,
-            [Action::Drain {
-                drone: "gcp-burst-qc".to_owned(),
-                why: "budget spent"
-            }]
-        );
-        let v = view(&c, &st, &running, &p, T0 + 5400);
-        assert_eq!(v.budget.max_estimated_usd_per_day, Some(3.0));
-        assert_eq!(v.budget.max_estimated_usd_per_month, Some(8.0));
-    }
-
-    #[test]
-    fn estimated_usd_budget_rejects_partial_nonfinite_or_reversed_limits() {
-        let mut c = cfg();
-        c.budget.max_estimated_usd_per_day = Some(5.0);
-        assert!(c.validate().is_err(), "one limit is not sufficient");
-        c.budget.max_estimated_usd_per_month = Some(4.0);
-        assert!(c.validate().is_err(), "day cannot exceed month");
-        c.budget.max_estimated_usd_per_month = Some(20.0);
-        assert!(c.validate().is_ok());
-        c.budget.max_estimated_usd_per_day = Some(f64::NAN);
-        assert!(c.validate().is_err(), "NaN cannot bypass a limit");
-    }
-
-    #[test]
-    fn budget_headroom_blocks_creation_and_a_spent_budget_drains_everything() {
-        let mut c = cfg();
-        c.budget.drone_hours_per_day = 3.0;
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let day = T0 - T0.rem_euclid(86_400);
-        // A drone ran 1.5h today and ended: 1.5 spent + 2.0 reserve > 3.
-        let past = [BurstVm {
-            ended_at: Some(day + 5400),
-            ..vm("gcp-burst-qa", "us-central1-b", day)
-        }];
-        let mut st = BurstState::default();
-        run(&c, &mut st, day + 7200, &heavy, &[], &past);
-        let p = run(&c, &mut st, day + 7200 + 600, &heavy, &[], &past);
-        assert!(
-            p.actions.is_empty() && p.outcome == "no_headroom",
-            "{}",
-            p.reason
-        );
-        // Nothing spent: 2.0 reserve <= 3, one drone.
-        let mut st = BurstState::default();
-        run(&c, &mut st, day + 7200, &heavy, &[], &[]);
-        let p = run(&c, &mut st, day + 7200 + 600, &heavy, &[], &[]);
-        assert_eq!(p.actions.len(), 1);
-        // A live drone needs its reserve too: 0.5 spent + 2 * 2.0 > 4.
-        c.budget.drone_hours_per_day = 4.0;
-        let live_vm = [vm("gcp-burst-qc", "us-central1-b", day + 7200)];
-        let up = [drone("gcp-burst-qc", true, 2)];
-        let mut st = BurstState::default();
-        run(&c, &mut st, day + 7200 + 1200, &heavy, &up, &live_vm);
-        let p = run(&c, &mut st, day + 7200 + 1800, &heavy, &up, &live_vm);
-        assert!(
-            p.actions.is_empty() && p.outcome == "no_headroom",
-            "{}",
-            p.reason
-        );
-
-        // Spent: a busy drone is drained but not deleted.
-        let running = [vm("gcp-burst-qb", "us-central1-b", day)];
-        let busy = [drone("gcp-burst-qb", true, 1)];
-        let mut st = BurstState::default();
-        let p = run(&c, &mut st, day + 5 * 3600, &heavy, &busy, &running);
-        assert!(p.over_budget);
-        assert_eq!(
-            p.actions,
-            [Action::Drain {
-                drone: "gcp-burst-qb".to_owned(),
-                why: "budget spent"
-            }]
-        );
-    }
-
-    #[test]
-    fn spend_is_split_by_utc_day_and_month_and_capped_at_the_maximum_run() {
-        use time::macros::datetime;
-        let feb1 = datetime!(2027-02-01 00:00 UTC).unix_timestamp();
-        let jan31_22 = feb1 - 2 * 3600;
-        let max_run = 12 * 3600;
-        // Ran 2027-01-31 22:00Z to 2027-02-01 02:00Z: 2h in February's first day.
-        let v = [BurstVm {
-            ended_at: Some(feb1 + 2 * 3600),
-            ..vm("gcp-burst-qa", "z", jan31_22)
-        }];
-        assert_eq!(windows(feb1 + 3 * 3600), (feb1, feb1));
-        let s = spend(&v, max_run, feb1 + 3 * 3600);
-        assert!((s.day_hours - 2.0).abs() < 1e-9, "{s:?}");
-        assert!(
-            (s.month_hours - 2.0).abs() < 1e-9,
-            "January is not billed to February: {s:?}"
-        );
-        // Seen from January 31st, all 4h fall in that day and month.
-        let s = spend(&v, max_run, feb1 - 60);
-        assert!(
-            (s.day_hours - (2.0 - 1.0 / 60.0)).abs() < 1e-9,
-            "billed to now: {s:?}"
-        );
-        let jan15 = datetime!(2027-01-15 00:00 UTC).unix_timestamp();
-        let s = spend(&v, max_run, jan15);
-        assert!(
-            s.day_hours.abs() < 1e-9 && s.month_hours.abs() < 1e-9,
-            "not started yet: {s:?}"
-        );
-        // A VM with no end is billed to now, never past created + max_run.
-        let open = [vm("gcp-burst-qb", "z", feb1)];
-        let s = spend(&open, max_run, feb1 + 20 * 3600);
-        assert!((s.day_hours - 12.0).abs() < 1e-9, "{s:?}");
-        assert!((s.month_hours - 12.0).abs() < 1e-9, "{s:?}");
-    }
-
-    #[test]
-    fn prune_keeps_only_vms_that_count_toward_this_month() {
-        use time::macros::datetime;
-        let feb1 = datetime!(2027-02-01 00:00 UTC).unix_timestamp();
-        let max_run = 12 * 3600;
-        let mut vms = vec![
-            BurstVm {
-                ended_at: Some(feb1 - 3600),
-                ..vm("gcp-burst-old", "z", feb1 - 7200)
-            },
-            vm("gcp-burst-expired", "z", feb1 - max_run - 1),
-            vm("gcp-burst-straddles", "z", feb1 - 3600),
-            BurstVm {
-                ended_at: Some(feb1 + 60),
-                ..vm("gcp-burst-ended", "z", feb1)
-            },
-        ];
-        prune(&mut vms, max_run, feb1 + 3600);
-        let names: Vec<&str> = vms.iter().map(|v| v.drone.as_str()).collect();
-        assert_eq!(names, ["gcp-burst-straddles", "gcp-burst-ended"]);
-    }
-
-    #[test]
-    fn never_enrolled_lists_only_vms_that_ended_without_a_heartbeat() {
-        let now = 1_793_374_945;
-        let vms = vec![
-            // Booted, never heartbeated, deleted at the grace period: listed.
-            BurstVm {
-                ended_at: Some(now - 600),
-                ..vm("gcp-burst-a", "us-central1-b", now - 600 - 1500)
-            },
-            // Enrolled (scrubbed), later went silent: not listed.
-            BurstVm {
-                ended_at: Some(now - 300),
-                scrubbed_at: Some(now - 3000),
-                ..vm("gcp-burst-b", "us-central1-a", now - 4000)
-            },
-            // Drained and deleted normally: not listed.
-            BurstVm {
-                ended_at: Some(now - 200),
-                draining_at: Some(now - 900),
-                scrubbed_at: Some(now - 9000),
-                ..vm("gcp-burst-c", "us-central1-a", now - 10_000)
-            },
-            // The create failed outright in its own pass: no VM booted.
-            BurstVm {
-                ended_at: Some(now - 100),
-                ..vm("gcp-burst-d", "us-central1-c", now - 100)
-            },
-            // Still provisioning: not ended.
-            vm("gcp-burst-e", "us-central1-b", now - 60),
-            // Ended more than a day ago: aged out.
-            BurstVm {
-                ended_at: Some(now - NEVER_ENROLLED_WINDOW_SECS - 1),
-                ..vm(
-                    "gcp-burst-f",
-                    "us-central1-b",
-                    now - NEVER_ENROLLED_WINDOW_SECS - 2000,
-                )
-            },
-        ];
-        let listed = never_enrolled(&vms, false, now);
-        assert_eq!(
-            listed,
-            vec![NeverEnrolled {
-                drone: "gcp-burst-a".to_owned(),
-                vm: "borg-burst-a".to_owned(),
-                zone: "us-central1-b".to_owned(),
-                created_at: now - 2100,
-                ended_at: now - 600,
-            }]
-        );
-        assert!(never_enrolled(&vms, true, now).is_empty());
-    }
-
-    #[test]
-    fn new_names_never_repeat_one_already_taken() {
-        let taken = ["gcp-burst-q1", "gcp-burst-q1-1"];
-        assert_eq!(
-            new_name("gcp-burst-", 60, |n| taken.contains(&n)),
-            "gcp-burst-q1-2"
-        );
-        assert_eq!(
-            new_name("gcp-burst-", 120, |n| taken.contains(&n)),
-            "gcp-burst-q2"
-        );
-    }
-
-    #[test]
-    fn an_idle_drone_is_drained_then_deleted_on_a_later_pass_and_never_while_busy() {
-        let c = cfg();
-        let mut vms = vec![vm("gcp-burst-qa", "us-central1-b", T0 - 7200)];
-        let idle = [drone("gcp-burst-qa", true, 0)];
-        let mut st = BurstState::default();
-        assert!(run(&c, &mut st, T0, &[], &idle, &vms).actions.is_empty());
-        assert!(
-            run(&c, &mut st, T0 + 899, &[], &idle, &vms)
-                .actions
-                .is_empty()
-        );
-        let p = run(&c, &mut st, T0 + 900, &[], &idle, &vms);
-        assert_eq!(
-            p.actions,
-            [Action::Drain {
-                drone: "gcp-burst-qa".to_owned(),
-                why: "idle"
-            }]
-        );
-        apply_simulated(&c, &mut vms, &p.actions, T0 + 900);
-        // Same pass time: not deleted yet.
-        let p = run(&c, &mut st, T0 + 900, &[], &idle, &vms);
-        assert!(p.actions.is_empty());
-        // A lease slipped in: it stays.
-        let busy = [drone("gcp-burst-qa", true, 1)];
-        let p = run(&c, &mut st, T0 + 910, &[], &busy, &vms);
-        assert!(p.actions.is_empty(), "never delete a drone with a lease");
-        let p = run(&c, &mut st, T0 + 920, &[], &idle, &vms);
-        assert_eq!(
-            p.actions,
-            [Action::Delete {
-                drone: "gcp-burst-qa".to_owned(),
-                why: "drained and empty"
-            }]
-        );
-    }
-
-    #[test]
-    fn a_busy_drone_never_goes_idle_and_demand_resets_the_idle_clock() {
-        let c = cfg();
-        let vms = [vm("gcp-burst-qa", "us-central1-b", T0 - 7200)];
-        let mut st = BurstState::default();
-        let busy = [drone("gcp-burst-qa", true, 1)];
-        for t in [0, 500, 1000, 5000] {
-            assert!(
-                run(&c, &mut st, T0 + t, &[], &busy, &vms)
-                    .actions
-                    .is_empty()
-            );
-        }
-        let idle = [drone("gcp-burst-qa", true, 0)];
-        run(&c, &mut st, T0 + 6000, &[], &idle, &vms);
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        run(&c, &mut st, T0 + 6800, &heavy, &idle, &vms);
-        let p = run(&c, &mut st, T0 + 7000, &[], &idle, &vms);
-        assert!(
-            p.actions.is_empty(),
-            "idle clock restarted by demand: {:?}",
-            p.actions
-        );
-    }
-
-    #[test]
-    fn a_drain_interrupted_before_its_marker_is_adopted_and_undrained_on_demand() {
-        let c = cfg();
-        // The queen quarantined the drone, then stopped before saving the
-        // VM records: the drone is quarantined and its VM has no marker.
-        let mut vms = [
-            vm("gcp-burst-qa", "us-central1-b", T0 - 7200),
-            vm("gcp-burst-qb", "us-central1-b", T0 - 7200),
-        ];
-        adopt_interrupted_drains(
-            &mut vms,
-            [
-                ("gcp-burst-qa", "burst: idle"),
-                ("gcp-burst-qb", "operator: disk check"),
-            ],
-            T0,
-        );
-        assert_eq!(vms[0].draining_at, Some(T0));
-        assert_eq!(
-            vms[1].draining_at, None,
-            "an operator quarantine is not a drain"
-        );
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let fleet = [
-            drone("gcp-burst-qa", true, 0),
-            drone("gcp-burst-qb", true, 1),
-        ];
-        let p = run(&c, &mut BurstState::default(), T0 + 1, &heavy, &fleet, &vms);
-        assert_eq!(
-            p.actions,
-            [Action::Undrain {
-                drone: "gcp-burst-qa".to_owned()
-            }]
-        );
-    }
-
-    #[test]
-    fn a_drained_drone_returns_to_service_if_demand_comes_back() {
-        let c = cfg();
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let draining = [BurstVm {
-            draining_at: Some(T0 - 30),
-            ..vm("gcp-burst-qa", "us-central1-b", T0 - 7200)
-        }];
-        let idle = [drone("gcp-burst-qa", true, 0)];
-        let mut st = BurstState::default();
-        let p = run(&c, &mut st, T0, &heavy, &idle, &draining);
-        assert_eq!(
-            p.actions,
-            [Action::Undrain {
-                drone: "gcp-burst-qa".to_owned()
-            }]
-        );
-    }
-
-    #[test]
-    fn a_drone_near_its_maximum_run_time_is_retired_not_replaced_without_demand() {
-        let c = cfg();
-        let old = [vm("gcp-burst-qa", "us-central1-b", T0 - (12 * 3600 - 1700))];
-        let busy = [drone("gcp-burst-qa", true, 3)];
-        let mut st = BurstState::default();
-        let p = run(&c, &mut st, T0, &[], &busy, &old);
-        assert_eq!(
-            p.actions,
-            [Action::Drain {
-                drone: "gcp-burst-qa".to_owned(),
-                why: "near its maximum run time"
-            }]
-        );
-        assert!(p.actions.iter().all(|a| a.kind() != "create"));
-    }
-
-    #[test]
-    fn a_retiring_drone_is_replaced_while_it_drains_when_demand_holds() {
-        let mut c = cfg();
-        c.max_drones = 1;
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let mut vms = vec![vm("gcp-burst-qa", "us-central1-b", T0 - (12 * 3600 - 1700))];
-        let busy = [drone("gcp-burst-qa", true, 3)];
-        let mut st = BurstState {
-            demand_since: Some(T0 - 600),
-            ..BurstState::default()
-        };
-        // The pass that retires the only allowed drone also creates its
-        // replacement: the retiring drone holds no place under the cap.
-        let p = run(&c, &mut st, T0, &heavy, &busy, &vms);
-        assert_eq!(
-            p.actions.iter().map(Action::kind).collect::<Vec<_>>(),
-            ["drain", "create"],
-            "{:?}",
-            p.actions
-        );
-        assert_eq!(p.outcome, "create");
-        apply_simulated(&c, &mut vms, &p.actions, T0);
-        assert_eq!(vms.len(), 2);
-        let replacement = vms[1].drone.clone();
-
-        // While the replacement provisions and the old drone still runs
-        // its leases, nothing more is created.
-        let p = run(&c, &mut st, T0 + 60, &heavy, &busy, &vms);
-        assert_eq!(p.outcome, "provisioning");
-        assert!(p.actions.is_empty(), "{:?}", p.actions);
-
-        // Once the replacement serves, it is the one drone the cap allows,
-        // however long demand has held.
-        let both = [drone("gcp-burst-qa", true, 1), drone(&replacement, true, 4)];
-        let p = run(&c, &mut st, T0 + 1200, &heavy, &both, &vms);
-        assert_eq!(p.outcome, "at_max_drones");
-        assert!(p.actions.iter().all(|a| a.kind() != "create"));
-
-        // The old drone is deleted when it holds no lease, as before.
-        let emptied = [drone("gcp-burst-qa", true, 0), drone(&replacement, true, 4)];
-        let p = run(&c, &mut st, T0 + 1260, &heavy, &emptied, &vms);
-        assert_eq!(
-            p.actions,
-            [Action::Delete {
-                drone: "gcp-burst-qa".to_owned(),
-                why: "drained and empty"
-            }]
-        );
-    }
-
-    #[test]
-    fn a_drone_drained_for_idleness_still_holds_its_place_under_the_cap() {
-        let mut c = cfg();
-        c.max_drones = 1;
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        // Drained for idleness and not near its maximum run time: demand
-        // returns it to service, so it is not replaced.
-        let draining = [BurstVm {
-            draining_at: Some(T0 - 30),
-            ..vm("gcp-burst-qa", "us-central1-b", T0 - 7200)
-        }];
-        let idle = [drone("gcp-burst-qa", true, 0)];
-        let mut st = BurstState {
-            demand_since: Some(T0 - 600),
-            ..BurstState::default()
-        };
-        let p = run(&c, &mut st, T0, &heavy, &idle, &draining);
-        assert_eq!(
-            p.actions,
-            [Action::Undrain {
-                drone: "gcp-burst-qa".to_owned()
-            }]
-        );
-        assert_eq!(p.outcome, "at_max_drones");
-    }
-
-    #[test]
-    fn a_retiring_drone_is_not_replaced_once_the_budget_lacks_headroom() {
-        let mut c = cfg();
-        c.max_drones = 1;
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let vms = [vm("gcp-burst-qa", "us-central1-b", T0 - (12 * 3600 - 1700))];
-        let busy = [drone("gcp-burst-qa", true, 3)];
-        // The retiring drone still counts toward the budget: a day budget
-        // with room for its own reserve and not for a second drone's refuses
-        // the replacement.
-        let (day_start, _) = windows(T0);
-        #[allow(clippy::cast_precision_loss, reason = "seconds within one day")]
-        let spent_today = (T0 - day_start.max(vms[0].created_at)) as f64 / 3600.0;
-        c.budget.drone_hours_per_day = spent_today + 1.5 * c.budget.reserve_hours;
-        let mut st = BurstState {
-            demand_since: Some(T0 - 600),
-            ..BurstState::default()
-        };
-        let p = run(&c, &mut st, T0, &heavy, &busy, &vms);
-        assert_eq!(p.outcome, "no_headroom", "{}", p.reason);
-        assert!(p.actions.iter().all(|a| a.kind() != "create"));
-    }
-
-    #[test]
-    fn a_vm_that_never_enrolled_is_deleted_after_the_grace_period() {
-        let c = cfg();
-        let vms = [vm("gcp-burst-qa", "us-central1-b", T0 - 1600)];
-        let mut st = BurstState::default();
-        let p = run(&c, &mut st, T0, &[], &[], &vms);
-        assert_eq!(
-            p.actions,
-            [Action::Delete {
-                drone: "gcp-burst-qa".to_owned(),
-                why: "never enrolled or gone silent"
-            }]
-        );
-        // The same VM with a lease on record is left for the queen to reap.
-        let held = [drone("gcp-burst-qa", false, 1)];
-        assert!(run(&c, &mut st, T0, &[], &held, &vms).actions.is_empty());
-    }
-
-    #[test]
-    fn dry_run_simulates_the_fleet_and_stops_at_the_cap() {
-        let c = cfg();
-        let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
-        let mut st = BurstState::default();
-        let mut vms: Vec<BurstVm> = Vec::new();
-        let mut creates = 0;
-        for step in 0..400 {
-            let now = T0 + step * 60;
-            let drones: Vec<ObservedDrone> = vms
-                .iter()
-                .map(|v| ObservedDrone {
-                    name: v.drone.clone(),
-                    alive: now - v.created_at >= SIMULATED_PROVISION_SECS,
-                    leases: 0,
-                })
-                .collect();
-            let p = run(&c, &mut st, now, &heavy, &drones, &vms);
-            creates += p.actions.iter().filter(|a| a.kind() == "create").count();
-            apply_simulated(&c, &mut vms, &p.actions, now);
-        }
-        assert_eq!(creates, 3, "the cap holds while demand persists");
-        assert_eq!(vms.len(), 3);
-        let names: std::collections::BTreeSet<_> = vms.iter().map(|v| &v.drone).collect();
-        assert_eq!(names.len(), 3, "names are unique");
-    }
-}
+mod tests;

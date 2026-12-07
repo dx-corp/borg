@@ -263,10 +263,14 @@ async fn a_queued_job_nothing_is_known_about_keeps_the_class_size() {
         vec![queued(1, "lint"), queued(2, "lint"), queued(3, "brand-new")],
     );
     h.tick().await;
-    // Any of the runners may take `brand-new`: two fit, at the class size.
+    // Any of the runners may take `brand-new`, which counts at the class
+    // size: two fit, each sized for a `lint` job but never further under
+    // the class size than a drone holds back for its system.
     assert_eq!(h.state().mints.len(), 2);
+    let floor = medium_mib() - borg::jobmem::MISPAIR_SLACK_MIB;
     for lease in h.leases(&token, &[]).await {
-        assert!(lease.get("reserve_mem_mib").is_none(), "{lease}");
+        let reserve = lease["reserve_mem_mib"].as_u64().unwrap_or(medium_mib());
+        assert!(reserve >= floor, "{lease}");
     }
 }
 

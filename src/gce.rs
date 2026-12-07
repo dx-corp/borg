@@ -288,11 +288,10 @@ impl GceClient {
     pub(crate) async fn burst_template(
         &self,
         gce: &GceSettings,
+        template: Option<&str>,
     ) -> Result<(String, Value), String> {
-        let name = gce
-            .instance_template
-            .as_deref()
-            .ok_or("gce.instance_template is not set; burst VMs are created only from it")?;
+        let name = template
+            .ok_or("the pool has no instance_template; burst VMs are created only from one")?;
         let path = instance_template_path(name)
             .ok_or("gce.instance_template is not an instance template name")?;
         let template = async {
@@ -425,6 +424,8 @@ const BURST_LABEL: &str = "borg-burst";
 const BURST_LABEL_VALUE: &str = "queen";
 /// The label naming the drone a burst VM was made for.
 const DRONE_LABEL: &str = "borg-drone";
+/// The label naming the burst pool a VM belongs to.
+const POOL_LABEL: &str = "borg-burst-pool";
 
 /// A burst VM as `instances.aggregatedList` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,6 +486,8 @@ fn operation_error(op: &Value) -> Option<String> {
 pub(crate) struct VmSpec<'a> {
     pub(crate) vm: &'a str,
     pub(crate) drone: &'a str,
+    /// Its pool: the trust, owner caps and runner labels it enrolls with.
+    pub(crate) pool: &'a crate::burst::Pool,
     pub(crate) tailscale_authkey: &'a str,
     pub(crate) enroll_token: &'a str,
 }
@@ -584,9 +587,10 @@ pub(crate) fn instance_body(gce: &GceSettings, spec: &VmSpec<'_>, template: &Val
         .unwrap_or_default();
     labels.insert(BURST_LABEL.to_owned(), json!(BURST_LABEL_VALUE));
     labels.insert(DRONE_LABEL.to_owned(), json!(spec.drone));
+    labels.insert(POOL_LABEL.to_owned(), json!(spec.pool.name));
 
     let ours = [
-        (STARTUP_SCRIPT_KEY, render_bootstrap(gce, spec.drone)),
+        (STARTUP_SCRIPT_KEY, render_bootstrap(gce, spec)),
         (SECRET_METADATA_KEYS[0], spec.tailscale_authkey.to_owned()),
         (SECRET_METADATA_KEYS[1], spec.enroll_token.to_owned()),
     ];
@@ -613,19 +617,30 @@ pub(crate) fn instance_body(gce: &GceSettings, spec: &VmSpec<'_>, template: &Val
     })
 }
 
-/// The startup script for drone `drone`: it joins the tailnet, fetches the
+/// The startup script for `spec`'s drone: it joins the tailnet, fetches the
 /// queen's own binary and the toolchain script from the queen, and installs
-/// the drone. Secrets are read from metadata at run time, never inlined.
-fn render_bootstrap(gce: &GceSettings, drone: &str) -> String {
+/// the drone with its pool's trust, owner caps and runner labels. Secrets
+/// are read from metadata at run time, never inlined. Labels are validated
+/// runner labels (alphanumerics, `.`, `_`, `-`), so quoting them is enough.
+fn render_bootstrap(gce: &GceSettings, spec: &VmSpec<'_>) -> String {
+    let pool = spec.pool;
+    let extra: String = pool
+        .extra_labels
+        .iter()
+        .filter(|l| crate::classes::valid_extra_label(l))
+        .map(|l| format!(" --extra-label '{l}'"))
+        .collect();
     BOOTSTRAP
         .replace(
             "__QUEEN_URL__",
             gce.queen_url.as_deref().unwrap_or_default(),
         )
-        .replace("__DRONE__", drone)
+        .replace("__DRONE__", spec.drone)
         .replace("__TAG__", &gce.tailscale_tag)
-        .replace("__MAX_VCPU__", &gce.drone_max_vcpu.to_string())
-        .replace("__MAX_MEM_MIB__", &gce.drone_max_mem_mib.to_string())
+        .replace("__TRUST__", pool.trust.as_str())
+        .replace("__MAX_VCPU__", &pool.drone_max_vcpu.to_string())
+        .replace("__MAX_MEM_MIB__", &pool.drone_max_mem_mib.to_string())
+        .replace(" __EXTRA_LABEL_ARGS__", &extra)
 }
 
 /// A POST with no body still states its length: Google's front end answers a
@@ -680,13 +695,90 @@ mod tests {
         })
     }
 
+    /// The pools of a burst block whose `gce` is [`gce`]'s, with `extra`
+    /// merged into the block.
+    fn pools(extra: Value) -> Vec<crate::burst::Pool> {
+        let mut block = json!({
+            "max_drones": 3,
+            "budget": {"drone_hours_per_day": 24, "drone_hours_per_month": 150},
+            "scale_up": {"classes": ["heavy"], "weights": {"main": 3, "pr": 1},
+                         "min_weighted_unmet": 6, "sustained_secs": 600},
+            "scale_down": {"idle_secs": 900},
+            "gce": {"project": "p", "network": "borg-burst", "subnet": "borg-burst-usc1",
+                    "zones": ["us-central1-b"], "machine_type": "c2d-highcpu-56",
+                    "queen_url": "https://queen.example.test", "drone_max_vcpu": 52,
+                    "drone_max_mem_mib": 104448},
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            if v.is_null() {
+                block.as_object_mut().unwrap().remove(k);
+            } else {
+                block[k] = v.clone();
+            }
+        }
+        let b: crate::burst::BurstSettings = serde_json::from_value(block).unwrap();
+        b.validate().unwrap();
+        b.pools()
+    }
+
     fn spec() -> VmSpec<'static> {
+        let pool: &'static crate::burst::Pool = Box::leak(Box::new(pools(json!({})).remove(0)));
         VmSpec {
             vm: "borg-burst-q1",
             drone: "gcp-burst-q1",
+            pool,
             tailscale_authkey: "tskey-x",
             enroll_token: "tok-y",
         }
+    }
+
+    #[test]
+    fn a_pool_vm_enrolls_with_its_pools_trust_caps_and_labels() {
+        let mut g = gce();
+        g.machine_type = String::new();
+        let deploy = pools(json!({
+            "scale_up": null,
+            "gce": {"project": "p", "network": "borg-burst", "subnet": "borg-burst-usc1",
+                    "zones": ["us-central1-a"], "queen_url": "https://queen.example.test"},
+            "pools": [{
+                "name": "deploy", "vm_prefix": "borg-gcp-deploy-", "drone_prefix": "gcp-deploy-",
+                "instance_template": "projects/p/global/instanceTemplates/borg-deploy-v1",
+                "machine_type": "n2d-standard-16", "max_drones": 2, "hourly_cost_usd": 0.7,
+                "trust": "deploy-only", "drone_max_vcpu": 14, "drone_max_mem_mib": 57344,
+                "extra_labels": ["gcp-usc1"],
+                "scale_up": {"classes": ["heavy"], "weights": {"deploy": 3, "main": 0, "pr": 0},
+                             "min_weighted_unmet": 3, "sustained_secs": 60}
+            }]
+        }))
+        .remove(0);
+        let body = instance_body(
+            &g,
+            &VmSpec {
+                vm: "borg-gcp-deploy-q1",
+                drone: "gcp-deploy-q1",
+                pool: &deploy,
+                tailscale_authkey: "tskey-x",
+                enroll_token: "tok-y",
+            },
+            &template(),
+        );
+        assert_eq!(body["labels"]["borg-burst-pool"], "deploy");
+        assert_eq!(body["labels"]["borg-burst"], "queen");
+        let script = body["metadata"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == "startup-script")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(script.contains("TRUST='deploy-only'"), "{script}");
+        assert!(script.contains("--trust \"$TRUST\""));
+        assert!(!script.contains("--trust shared"));
+        assert!(script.contains("MAX_VCPU='14'") && script.contains("MAX_MEM_MIB='57344'"));
+        assert!(script.contains("--extra-label 'gcp-usc1'"), "{script}");
+        assert!(!script.contains("__"), "every placeholder is rendered");
     }
 
     #[test]
@@ -713,7 +805,8 @@ mod tests {
         assert_eq!(
             body["labels"],
             json!({"owner": "platform", "purpose": "borg-burst-drone", "lane": "burst",
-                   "borg-burst": "queen", "borg-drone": "gcp-burst-q1"})
+                   "borg-burst": "queen", "borg-drone": "gcp-burst-q1",
+                   "borg-burst-pool": "default"})
         );
         let items = body["metadata"]["items"].as_array().unwrap();
         let item = |k: &str| {
@@ -736,6 +829,11 @@ mod tests {
         assert!(script.contains("--max-vcpu \"$MAX_VCPU\""));
         assert!(script.contains("MAX_MEM_MIB='104448'"));
         assert!(
+            script.contains("TRUST='shared'"),
+            "the single pool stays shared"
+        );
+        assert!(!script.contains("--extra-label"));
+        assert!(
             !script.contains("tskey-x") && !script.contains("tok-y"),
             "secrets are read from metadata, never inlined"
         );
@@ -747,7 +845,8 @@ mod tests {
         let body = instance_body(&gce(), &spec(), &json!({"properties": {}}));
         assert_eq!(
             body["labels"],
-            json!({"borg-burst": "queen", "borg-drone": "gcp-burst-q1"})
+            json!({"borg-burst": "queen", "borg-drone": "gcp-burst-q1",
+                   "borg-burst-pool": "default"})
         );
         assert_eq!(body["metadata"]["items"].as_array().unwrap().len(), 3);
     }

@@ -30,13 +30,20 @@ pub(crate) fn build_version(package: &str, binary: &[u8]) -> String {
 }
 
 /// [`build_version`] of the running binary (`/proc/self/exe` opens the
-/// running image even after the file was replaced on disk). Blocking: reads
-/// the whole binary.
+/// running image even after the file was replaced on disk). The first
+/// successful call reads and hashes the executable for the whole process.
 pub(crate) fn running_build_version() -> Option<String> {
-    let bytes = fs::read("/proc/self/exe")
-        .or_else(|_| std::env::current_exe().and_then(fs::read))
-        .ok()?;
-    Some(build_version(env!("CARGO_PKG_VERSION"), &bytes))
+    static VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut cached = VERSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cached.is_none() {
+        let bytes = fs::read("/proc/self/exe")
+            .or_else(|_| std::env::current_exe().and_then(fs::read))
+            .ok()?;
+        *cached = Some(build_version(env!("CARGO_PKG_VERSION"), &bytes));
+    }
+    cached.clone()
 }
 
 /// What to do about the queen's `desired_version` right now.
@@ -151,12 +158,24 @@ impl SelfUpdate {
 
     /// Record a successful heartbeat for the updater's health check.
     pub fn record_health(&self, version: &str, now: i64) -> io::Result<()> {
+        self.write_health(version, now, false)
+    }
+
+    /// Record that this build is up and starting (sweeping, probing the
+    /// host) before its first heartbeat, so the updater waits for it instead
+    /// of rolling back a slow start.
+    pub fn record_starting(&self, version: &str, now: i64) -> io::Result<()> {
+        self.write_health(version, now, true)
+    }
+
+    fn write_health(&self, version: &str, now: i64, starting: bool) -> io::Result<()> {
         health::write(
             &self.health_path(),
             &HealthRecord {
                 version: version.to_owned(),
                 at: now,
                 pid: std::process::id(),
+                starting,
             },
         )
     }

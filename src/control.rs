@@ -620,6 +620,15 @@ pub fn render_status(v: &Value) -> Vec<String> {
                 ""
             },
         ));
+        let temporary = &b["budget"]["temporary"];
+        if !temporary.is_null() {
+            out.push(format!(
+                "budget: temporary until {} (approved by {}: {})",
+                plain(&temporary["expires_at"]),
+                plain(&temporary["approved_by"]),
+                plain(&temporary["reason"]),
+            ));
+        }
     }
     if let Some(cap) = v["capacity"].as_object() {
         out.push("capacity per class:".to_owned());

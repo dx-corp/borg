@@ -607,6 +607,11 @@ pub struct QueenConfig {
     /// Hard ceiling on a lease's lifetime.
     #[serde(default = "default_lease_max")]
     pub lease_max_secs: i64,
+    /// A pending lease whose runner has been online and idle this long, with
+    /// no queued job of its class and scope left for it (beyond the warm
+    /// floor), is released so its slot and its drone free up.
+    #[serde(default = "default_idle_pending_release")]
+    pub idle_pending_release_secs: i64,
     /// A drone silent for longer than this gets no new leases.
     #[serde(default = "default_drone_stale")]
     pub drone_stale_secs: i64,
@@ -794,6 +799,9 @@ fn default_lease_ttl() -> i64 {
 fn default_lease_max() -> i64 {
     6 * 3600
 }
+fn default_idle_pending_release() -> i64 {
+    180
+}
 fn default_drone_stale() -> i64 {
     60
 }
@@ -875,8 +883,14 @@ impl QueenConfig {
         if !prefix_ok {
             return bad("runner_prefix must be non-empty alphanumerics and dashes");
         }
-        if self.poll_interval_secs == 0 || self.lease_ttl_secs <= 0 || self.lease_max_secs <= 0 {
-            return bad("poll_interval_secs, lease_ttl_secs and lease_max_secs must be positive");
+        if self.poll_interval_secs == 0
+            || self.lease_ttl_secs <= 0
+            || self.lease_max_secs <= 0
+            || self.idle_pending_release_secs <= 0
+        {
+            return bad(
+                "poll_interval_secs, lease_ttl_secs, lease_max_secs and idle_pending_release_secs must be positive",
+            );
         }
         if self.telemetry_retention_days == 0 {
             return bad("telemetry_retention_days must be at least 1");
@@ -938,13 +952,26 @@ impl QueenConfig {
         }
         if let Some(b) = &self.burst {
             b.validate().map_err(ConfigError::Invalid)?;
-            if !self
-                .drone_expiry
-                .burst_prefixes
-                .iter()
-                .any(|p| b.drone_prefix.starts_with(p.as_str()))
-            {
-                return bad("burst.drone_prefix must be covered by drone_expiry.burst_prefixes");
+            for pool in b.pools() {
+                if !self
+                    .drone_expiry
+                    .burst_prefixes
+                    .iter()
+                    .any(|p| pool.drone_prefix.starts_with(p.as_str()))
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "burst.drone_prefix {:?} (pool {}) must be covered by drone_expiry.burst_prefixes",
+                        pool.drone_prefix, pool.name
+                    )));
+                }
+                // A class or disk label would be dropped from the drone's
+                // runners, so a job asking for it would never be pinned.
+                if self.classes.sanitize_extra_labels(&pool.extra_labels) != pool.extra_labels {
+                    return Err(ConfigError::Invalid(format!(
+                        "burst pool {} extra_labels must be distinct runner labels that are not class or disk labels",
+                        pool.name
+                    )));
+                }
             }
         }
         Ok(())
@@ -1418,6 +1445,18 @@ dedupe_same_sha = true
         assert_eq!(t.admission.unwrap().psi_hard_pm, 600);
         let j = t.supersede_janitor.unwrap();
         assert!(!j.dry_run && j.cancel_running && j.dedupe_same_sha);
+    }
+
+    /// The queen fetches `config/borg/queen.json` from main and keeps its
+    /// old config when the new one fails validation, without a visible
+    /// error. Validate the committed file here so CI refuses it instead.
+    #[cfg(borg_mono)]
+    #[test]
+    fn the_committed_queen_config_validates() {
+        let text = include_str!("../../../../config/borg/queen.json");
+        if let Err(e) = QueenConfig::from_json(text) {
+            panic!("config/borg/queen.json: {e}");
+        }
     }
 
     #[test]

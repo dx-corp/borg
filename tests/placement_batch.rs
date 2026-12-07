@@ -34,6 +34,7 @@ fn decision() -> PlacementDecision {
         pr_turn: PrTurn::default(),
         larger_hold: LargerHold::default(),
         mint_mem_mib: Default::default(),
+        mint_fit: Default::default(),
     })
     .decisions
     .remove(0)

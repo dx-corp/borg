@@ -1340,14 +1340,12 @@ fn main() -> Result<std::process::ExitCode> {
 
 async fn borg_main() -> Result<std::process::ExitCode> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    // Installed as `cargo`, the binary is the cargo shim: every argument is
-    // cargo's, so none of them is parsed as a borg option.
+    // Installed as `cargo` (or `bargo`), the binary is the cargo shim: every
+    // argument is cargo's, so none of them is parsed as a borg option.
     let mut argv = std::env::args_os();
-    let called_as_cargo = argv.next().is_some_and(|name| {
-        Path::new(&name)
-            .file_stem()
-            .is_some_and(|stem| stem == "cargo")
-    });
+    let called_as_cargo = argv
+        .next()
+        .is_some_and(|name| borg::cargo_shim::answers_as_cargo(Path::new(&name)));
     if called_as_cargo {
         let args: Vec<String> = argv.map(|a| a.to_string_lossy().into_owned()).collect();
         return Ok(std::process::ExitCode::from(exit_byte(

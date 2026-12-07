@@ -185,7 +185,14 @@ pub async fn run(
     swap::install(opts.bin, &new_bin)?;
     let started = service.start();
     let healthy = started.is_ok()
-        && wait_healthy(health, &manifest.version, opts.health_timeout, opts.poll).await;
+        && wait_healthy(
+            health,
+            &manifest.version,
+            opts.health_timeout,
+            STARTUP_GRACE,
+            opts.poll,
+        )
+        .await;
     if healthy {
         return Ok(Outcome::Updated {
             from: opts.current_version.to_owned(),
@@ -230,21 +237,93 @@ fn config_check(exec: &dyn Exec, bin: &Path, config: &Path, drone: bool) -> Resu
 }
 
 /// Wait until the daemon reports `version` as healthy, or the timeout passes.
+/// How long a new build that reports it is starting may take to its first
+/// heartbeat. On a loaded host the startup sweep and the docker probes took
+/// longer than the health timeout, and dev-desktop rolled back a working
+/// build, which halted the fleet's rollout.
+pub const STARTUP_GRACE: Duration = Duration::from_secs(600);
+
+/// Whether `version` reports health within `timeout`, or within `grace` once
+/// it has reported that it is starting. A starting record is never health.
 async fn wait_healthy(
     health: &dyn HealthProbe,
     version: &str,
     timeout: Duration,
+    grace: Duration,
     poll: Duration,
 ) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let start = tokio::time::Instant::now();
+    let mut deadline = start + timeout;
     loop {
-        if health.current().is_some_and(|r| r.version == version) {
-            return true;
+        match health.current() {
+            Some(r) if r.version == version && !r.starting => return true,
+            Some(r) if r.version == version => deadline = deadline.max(start + grace),
+            _ => {}
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
         tokio::time::sleep(poll).await;
+    }
+}
+
+#[cfg(test)]
+mod health_wait_tests {
+    use super::*;
+    use crate::update::health::HealthRecord;
+    use std::sync::Mutex;
+
+    /// Health records in order, one per poll; the last repeats.
+    struct Seq(Mutex<Vec<Option<HealthRecord>>>);
+
+    impl HealthProbe for Seq {
+        fn current(&self) -> Option<HealthRecord> {
+            let mut v = self.0.lock().unwrap();
+            if v.len() > 1 {
+                v.remove(0)
+            } else {
+                v[0].clone()
+            }
+        }
+    }
+
+    fn rec(version: &str, starting: bool) -> Option<HealthRecord> {
+        Some(HealthRecord {
+            version: version.into(),
+            at: 1,
+            pid: 1,
+            starting,
+        })
+    }
+
+    const POLL: Duration = Duration::from_millis(5);
+
+    /// dev-desktop on 2026-12-03: the new build was up but its first
+    /// heartbeat came after the health timeout. Reporting that it is starting
+    /// keeps the updater waiting, within the grace.
+    #[tokio::test]
+    async fn a_starting_build_gets_the_grace_before_its_first_heartbeat() {
+        let mut seq: Vec<_> = (0..40).map(|_| rec("new", true)).collect();
+        seq.push(rec("new", false));
+        let h = Seq(Mutex::new(seq));
+        let timeout = Duration::from_millis(50);
+        assert!(wait_healthy(&h, "new", timeout, Duration::from_secs(5), POLL).await);
+    }
+
+    #[tokio::test]
+    async fn starting_is_not_health_and_the_grace_still_ends() {
+        let h = Seq(Mutex::new(vec![rec("new", true)]));
+        let t = Duration::from_millis(30);
+        assert!(!wait_healthy(&h, "new", t, Duration::from_millis(120), POLL).await);
+    }
+
+    #[tokio::test]
+    async fn without_a_starting_record_the_timeout_holds() {
+        let h = Seq(Mutex::new(vec![rec("old", false)]));
+        let begun = tokio::time::Instant::now();
+        let t = Duration::from_millis(30);
+        assert!(!wait_healthy(&h, "new", t, Duration::from_secs(60), POLL).await);
+        assert!(begun.elapsed() < Duration::from_secs(5));
     }
 }
 

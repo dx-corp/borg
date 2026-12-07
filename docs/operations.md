@@ -590,15 +590,17 @@ pressure (see [Admission by CPU pressure](#admission-by-cpu-pressure)).
 ### Builds on a shared workstation
 
 A workstation where people and agents run `cargo` by hand needs every build
-admitted, not only the ones the queen places. `borg cargo` is `cargo` with
-that admission in front, and the drone on the same host is what admits.
+admitted, not only the ones the queen places. `bargo` (`borg cargo`) is
+`cargo` with that admission in front, and the drone on the same host is what
+admits. The borg binary answers as `bargo` when started under that name, and
+as `cargo` when installed as `cargo`, so agents can keep typing `cargo`.
 
 ```sh
-borg cargo clippy -p example --all-targets   # or install it as `cargo`, below
-borg status --units                          # queued, running, waits, and why not admitted
+bargo clippy -p example --all-targets   # = borg cargo ...; or install it as `cargo`, below
+borg status --units                     # queued, running, waits, and why not admitted
 ```
 
-**What `borg cargo` does with an invocation:**
+**What `bargo` does with an invocation:**
 
 | Invocation | What happens |
 | --- | --- |
@@ -608,17 +610,23 @@ borg status --units                          # queued, running, waits, and why n
 | `run` | The build runs here under a token; the program then runs without one, so a long-lived program holds no build capacity. The program's arguments are told from cargo's options by `cargo run`'s own grammar, with or without `--`. An invocation with an option `borg cargo` does not know is run whole, under a token for as long as it runs. |
 | A fleet invocation with an untracked file that is not ignored in the checkout | Runs here under a local token: the tree would not hold the file, and nothing git was not given is uploaded. `git add` the file to share the check. |
 | A fleet invocation that would rewrite `Cargo.lock` (no `--locked` or `--frozen`, and `cargo metadata --locked` fails) | Runs here under a local token, so the lockfile it writes is the caller's. |
-| A fleet invocation when no drone can take new work now (this host's drone is not taking fleet work, or the queen's status gives this host no slot for the class) | The fleet is still asked for a running unit to join or a receipt to reuse (`POST /v1/units/reuse`, which creates nothing; `404` when there is neither, and from a queen that predates it). Otherwise it runs here under a local token. |
+| A fleet invocation when this host's drone takes no fleet work (a shared Linux workstation whose drone only admits local builds, such as dev-desktop) | Submitted as a work unit when the queen's status lists another Linux drone (`wsl`, `lxc` or `vm`) that runs units and has a slot for the class. The status names no platform, so a Mac never sends its work away. |
+| A fleet invocation when no drone can take new work now (this host's drone is not taking fleet work and no other drone qualifies, or the queen's status gives this host no slot for the class) | The fleet is still asked for a running unit to join or a receipt to reuse (`POST /v1/units/reuse`, which creates nothing; `404` when there is neither, and from a queen that predates it). Otherwise it runs here under a local token. |
 | A fleet invocation the fleet cannot or did not finish (no queen, the queen's placement record shows no host that can take it as things stand, no drone took it within `BORG_CARGO_PICKUP_SECS`, the unit failed for an infrastructure reason) | Runs here under a local token. |
 
 A work unit runs in a fresh checkout on the drone with the drone's
 environment and its retained per-slot target, and its two output streams
-arrive as one. That is why only compiles whose whole result is their verdict
+arrive as one. Its command names `cargo`, which the drone's `PATH` resolves,
+never this host's path to it, so the same check submitted from two hosts is
+one unit; a unit that exits 127 (the drone has no cargo) is built here
+instead. That is why only compiles whose whole result is their verdict
 go to the fleet by default. `BORG_CARGO_LOCAL=1` keeps one invocation here.
 
 There is no path around admission. When no drone answers on the admission
 socket, the build is refused with exit 125 and the command that starts the
-drone. `BORG_CARGO_BYPASS=1` runs the real cargo without admission and says so
+drone (`systemctl` on Linux, `launchctl` on macOS), or, when the socket
+refuses this user, the group to join and a reminder that a login session
+keeps the groups it started with. `BORG_CARGO_BYPASS=1` runs the real cargo without admission and says so
 on standard error; it exists for the build that repairs the drone.
 
 Other settings: `BORG_RUN_SCOPE=main` submits ahead of pull-request work, on
@@ -737,12 +745,32 @@ sudo borg drone install --run-as "$USER" --queen <url> --token-file <host>.token
 rust/tools/borg/scripts/install-cargo-shim.sh --zshenv
 ```
 
+**Install on a shared Linux host (dev-desktop).** Its drone runs as `borg`
+and takes no leases (`accept_leases: false`); its `local_admission` block
+sizes the budget for 16 CPUs and 48 GiB (heavy 18 GiB, medium 8 GiB, light
+3 GiB), with the socket at
+`/var/lib/borg/admission.sock` (mode 0660, group `borg`). Put that block in
+`/etc/borg/drone.json`, restart the drone, add the building user to the `borg`
+group, and enroll a client for the queen (`borg queen enroll-client <name>
+--max-scope main` on the queen; the token goes to `~/.config/borg/client-token`,
+`BORG_QUEEN` to `~/.config/borg/env`). Then, from the Mac:
+
+```sh
+scripts/dev/install-borg-cargo.sh            # cargo and bargo in ~/.local/bin are borg cargo
+scripts/dev/install-borg-cargo.sh --revert   # cargo is cargo-slot again
+```
+
+Local builds still run through `cargo-slot` (`BORG_CARGO_REAL`) for its
+per-worktree target; a build borg admitted takes none of its slots.
+`scripts/dev/dd-build.sh` runs `borg cargo` the same way, at main scope for a
+head `origin/main` contains.
+
 `--run-as` must be the user whose checkouts are built, so tokens and units
 see the same toolchains. A unit's `HOME` is private to its slot, so name
 `RUSTUP_HOME` (and a compiler cache wrapper, with `--runner-env RUSTC_WRAPPER=...`)
 for it. The shim is a symlink named `cargo` to the borg binary in a directory
-of its own, put first on `PATH`; the script refuses to install it while no
-drone answers.
+of its own, put first on `PATH`, with `bargo` beside it; the script refuses
+to install it while no drone answers.
 
 ### Build-box reclaim
 
@@ -932,6 +960,11 @@ heartbeat health agree, and halts and tells every drone the previous version
 otherwise. State is persisted; see `rollout` in `/status` and
 `borg queen rollout halt|reset`. Drones update between jobs when
 `desired_version` differs from what they run, and may downgrade.
+A wave never tells a busy drone that is the last one in service for some
+class and scope (by its trust): it waits, saying so in `waiting`, until
+another drone can take that work or the drone goes idle. Before this, a wave
+drained the only deploy-trusted drone behind one long lease, and every deploy
+job waited.
 
 
 With `"rollout": {"follow_queen": true}` and no `rollout_target_version`, the
@@ -1055,14 +1088,28 @@ is sized in two steps:
 
 | When | What the lease reserves |
 | --- | --- |
-| Minted | The most any queued job it could take is known to need: under the class size when they are all small, over it when one outgrows the class (on a drone, at most the drone's whole budget). A runner takes the jobs whose labels it carries: a deploy runner deploy jobs, a main runner main jobs, a pull-request runner pull-request and main jobs. A queued job nothing is known about counts at the class size, and a warm runner with no such job queued reserves it. |
+| Minted | What the queued job it is sized for is known to need. Each grant is sized for the oldest queued job of its class and scope that some drone has room for; a larger job ahead of it with no room anywhere is passed over. A queued job nothing is known about counts at the class size, and a warm runner with nothing of its key queued reserves the most any queued job it could take needs (a deploy runner deploy jobs, a main runner main jobs, a pull-request runner pull-request and main jobs), else the class size. |
 | Its job is known (GitHub reports the job in progress on its runner, one pass later) | What that job needs: less than the class for most jobs, more for the few that outgrow it, up to the drone's budget and the lease's memory limit. A drone without a delegated cgroup enforces no limit, so a job seen to peak above the limit reserves up to that peak. An unknown job goes back to the class size. |
 
-While a job that outgrows its class waits, every runner that could take it is
-minted at its size: any of them may be the one GitHub hands it, and at the
-class size other work could be placed beside it before the queen learns which
-runner took it. Small jobs of that class and scope pack less tightly
-meanwhile.
+GitHub, not the queen, chooses which queued job a runner takes, so a runner
+sized for a small job may be handed a larger one. No runner is sized more than
+2048 MiB (`MISPAIR_SLACK_MIB`, what a drone keeps back for its system by
+default) under what the largest job it could take can use under its lease's
+memory limit; it then overshoots by at most that until its lease is resized a
+pass later. A light runner sized for a 1.4 GiB job beside a queued 3.6 GiB job
+is minted at 1.4 GiB; a heavy runner beside a 34 GiB publish is still minted
+near the publish's size. A pending runner keeps the size it was minted at,
+raised to that floor.
+
+A job passed over is not starved: once it has waited 600 s
+(`SKIP_BOUND_SECS`), a pass that still cannot place it holds the drone with
+the most room among those it could run on (`reserved_for` in `/status`), and
+smaller work of its key stays off that drone until it drains enough to take
+the job. `/explain` names each grant's job (`sized for receipt: 1408 MiB`),
+each job passed over (`skipped propose-lower-ceilings: needs 3648 MiB, drone
+has 3482 MiB (build-medium-1)`) and each drone held (`reserved build-medium-1
+for propose-lower-ceilings`). Slot counts in `/status` and preemption still
+count a class at the most any queued job needs.
 
 The class still sets the vCPU share, the labels and the memory limit
 (`lease_memory`: the class size plus headroom, or the mint size plus headroom
@@ -1615,6 +1662,48 @@ behavior is preserved. The status `burst.budget` object and
 `borg_burst_budget_estimated_usd{window="day|month"}` metric expose
 these configured dollar estimates without credentials.
 
+#### Temporary budget (`budget.temporary`)
+
+A founder-approved raise (or cut) for a fixed time goes in
+`burst.budget.temporary`, never in the base values:
+
+```json
+"budget": {
+  "drone_hours_per_day": 192, "drone_hours_per_month": 5000, "reserve_hours": 2,
+  "max_estimated_usd_per_day": 140, "max_estimated_usd_per_month": 3500,
+  "temporary": {
+    "max_estimated_usd_per_day": 165, "drone_hours_per_day": 312, "max_drones": 13,
+    "expires_at": "2026-12-08T07:30:00Z",
+    "approved_by": "haasonsaas",
+    "reason": "founder 2026-12-07: \"extend gcp cap to 200\", \"i just meant for one day\""
+  }
+}
+```
+
+It sets any of `drone_hours_per_day`, `drone_hours_per_month`,
+`max_estimated_usd_per_day`, `max_estimated_usd_per_month`,
+`reserve_hours` and `max_drones` (which replaces `burst.max_drones`, the cap
+across every pool; each pool's own cap still binds), and needs `expires_at` (RFC 3339, like
+`burst.allowance.expires_at`), `approved_by` and `reason`. Before
+`expires_at` the queen runs on the base budget with those values replaced;
+from the first pass at or after it, on the base budget alone. Nothing needs
+restarting or editing when it ends. Control-API overrides of the drone-hour
+budgets still apply on top.
+
+Config validation rejects a `temporary` block that sets no value, lacks
+`approved_by`, `reason` or a parseable `expires_at`, or makes a budget that
+would fail the base rules (day above month, one dollar limit without the
+other, a nonpositive value, `max_drones` outside 1 to 20). `burst.ceilings` bounds the base budget and the
+control API, not `temporary`, so a raise above the ceilings is valid. A
+unit test validates the committed `config/borg/queen.json`, because a queen
+that fetches an invalid config keeps its old one without a visible error. An expired block is still valid; delete it at
+the next config edit.
+
+While it applies, `/status` `burst.budget` shows the values in force and a
+`temporary` object with its `expires_at`, `approved_by` and `reason`, and
+`borg queen-ctl status` prints `budget: temporary until <expires_at>`. Once
+it ends, `temporary` disappears and the values are the base ones again.
+
 #### Burst rule (`burst`)
 
 The `burst` block decides when the queen adds or removes burst drones. With
@@ -1640,7 +1729,8 @@ allowance. Model: `docs/formal/burst_allowance`.
 Each pass it:
 
 - weighs the unmet jobs borg must place in `scale_up.classes` (`main` and `pr`
-  weights; deploy jobs never count, because burst drones have shared trust),
+  weights; deploy jobs never count for the single pool, because its drones
+  have shared trust; see **Pools** below),
   ignoring a class with more than `max_free_slots` free slots;
 - would create `step` drones, or one per ten times `min_weighted_unmet` of
   weight when that is more, once that weight stays at or above
@@ -1668,6 +1758,70 @@ VMs. Metrics: `borg_burst_dry_run`, `borg_burst_drones{kind}`,
 `borg_burst_drone_hours{window}`, `borg_burst_budget_drone_hours{window}`,
 `borg_burst_weighted_unmet`, `borg_burst_demand_holds`,
 `borg_burst_passes{outcome}`.
+
+**Pools.** `burst.pools` declares several kinds of burst drone. Without it,
+the top-level `drone_prefix`, `hourly_cost_usd`, `scale_up`, `gce.vm_prefix`,
+`gce.instance_template` and `gce.machine_type` make one pool, `default`, with
+shared trust, exactly as before. With it, those keys move into each pool
+(setting them at the top is rejected):
+
+```json
+"pools": [
+  {"name": "shared", "vm_prefix": "borg-burst-", "drone_prefix": "gcp-burst-",
+   "instance_template": "projects/<project>/global/instanceTemplates/borg-shared-v1",
+   "machine_type": "n2d-standard-16", "max_drones": 4, "hourly_cost_usd": 0.9,
+   "trust": "shared", "drone_max_vcpu": 14, "drone_max_mem_mib": 57344,
+   "scale_up": {"classes": ["heavy", "medium"], "weights": {"main": 3, "pr": 1},
+                "min_weighted_unmet": 6, "sustained_secs": 600}},
+  {"name": "deploy", "vm_prefix": "borg-deploy-", "drone_prefix": "gcp-deploy-",
+   "instance_template": "projects/<project>/global/instanceTemplates/borg-deploy-v1",
+   "machine_type": "n2d-standard-16", "max_drones": 2, "hourly_cost_usd": 0.9,
+   "trust": "deploy-only", "extra_labels": ["gcp-usc1"],
+   "scale_up": {"classes": ["light", "medium", "heavy"],
+                "weights": {"deploy": 3, "main": 0, "pr": 0},
+                "min_weighted_unmet": 3, "sustained_secs": 300}}
+]
+```
+
+- `trust` is what the VM's drone enrolls with (`borg drone install --trust`):
+  `shared`, `deploy`, `deploy-only` or `pr-only`. A scope the trust cannot take
+  must weigh 0, so a shared or pr-only pool never counts deploy jobs.
+- Each class and scope with a nonzero weight belongs to one pool at most, so
+  two pools never create drones for the same jobs. Names, `drone_prefix` and
+  `vm_prefix` are unique and never nest (`gcp-burst-` beside
+  `gcp-burst-light-` is rejected), and every `drone_prefix` must be covered by
+  `drone_expiry.burst_prefixes`.
+- `zones` (default `gce.zones`), `drone_max_vcpu` and `drone_max_mem_mib`
+  (default the `gce` values) are optional; zones and regional templates must be
+  us-central1, and Spot stays rejected.
+- `extra_labels` are runner labels the pool's drones enroll with
+  (`--extra-label`). A queued job asking for one is pinned (`queen/pinned.rs`)
+  even before such a drone runs, so no runner is minted for it on a drone
+  without the label, and its unmet demand counts for the pool whose labels
+  cover it, within that pool's classes and weights, and for no other pool. A
+  job asks for it with `runs-on: [<class label or alias>, gcp-usc1]`.
+- Each pool plans on its own: its demand, its live VMs (by prefix), its own
+  `max_drones`, idle drain and retirement, and its own zone cooldowns. The
+  top-level `max_drones`, budgets, ceilings, allowance and breaker are shared:
+  the top-level `max_drones` caps all pools together, and dollars are each VM's
+  hours at its own pool's `hourly_cost_usd`. Pools create in config order, so
+  an earlier pool takes budget headroom first.
+- Every VM carries the label `borg-burst-pool=<name>` beside `borg-burst` and
+  `borg-drone`.
+
+`gce.zone_policy` chooses the zone of a new VM: `spread` (the default) takes
+the zone with the fewest of the pool's live VMs; `ordered` takes the first
+listed zone that is not cooling down after a failed create, so with
+`["us-central1-a", "us-central1-b"]` every VM goes to -a and -b is used only
+after a stockout in -a.
+
+`/status` `burst.pools` lists each pool's trust, machine type, caps, demand,
+drone counts and outcome; the top-level `burst.outcome` is the single pool's,
+or with several `create` when any pool creates. Metrics per pool:
+`borg_burst_pool_drones{pool,kind}`, `borg_burst_pool_max_drones{pool}`,
+`borg_burst_pool_weighted_unmet{pool}`, `borg_burst_pool_demand_holds{pool}`
+and `borg_burst_pool_outcome{pool,outcome}`; the existing `borg_burst_*`
+metrics are totals across pools.
 
 Simulated drones enroll 12 minutes after creation and never take a job, so
 while demand lasts, dry-run spend is the most the rule would allow, not what

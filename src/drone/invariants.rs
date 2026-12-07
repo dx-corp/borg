@@ -97,6 +97,30 @@ impl InvariantSettings {
     }
 }
 
+/// Consecutive `docker info` misses before `docker_daemon` fails. Each probe
+/// is bounded at ten seconds, and a daemon starved of CPU on a loaded host can
+/// miss one; a daemon that is down misses every one.
+pub(crate) const DOCKER_MISSES_TO_FAIL: u32 = 3;
+
+/// Counts consecutive heartbeats whose `docker info` probe did not answer.
+#[derive(Debug, Default)]
+pub(crate) struct DockerMisses(std::sync::atomic::AtomicU32);
+
+impl DockerMisses {
+    /// Record this heartbeat's probe and say whether the daemon counts as
+    /// answering: it does until [`DOCKER_MISSES_TO_FAIL`] probes in a row
+    /// have missed, and again from the next probe that answers.
+    pub(crate) fn answers(&self, answered: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        if answered {
+            self.0.store(0, Ordering::Relaxed);
+            return true;
+        }
+        let misses = self.0.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        misses < DOCKER_MISSES_TO_FAIL
+    }
+}
+
 fn failure(check: &str, detail: impl Into<String>) -> InvariantFailure {
     InvariantFailure {
         check: check.to_owned(),
@@ -354,6 +378,17 @@ pub(crate) fn log_change(previous: &[InvariantFailure], now: &[InvariantFailure]
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn one_slow_docker_probe_does_not_fail_the_daemon_but_a_run_of_misses_does() {
+        let m = DockerMisses::default();
+        assert!(m.answers(false), "first miss under load is tolerated");
+        assert!(m.answers(false), "second miss is tolerated");
+        assert!(!m.answers(false), "third miss in a row fails docker_daemon");
+        assert!(!m.answers(false), "it stays failed while misses continue");
+        assert!(m.answers(true), "one answer clears it");
+        assert!(m.answers(false), "and the count starts over");
+    }
     use super::*;
     use crate::drone::cleanup::testing::FakeExec;
     use crate::drone::exec::Output;

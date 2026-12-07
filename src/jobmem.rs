@@ -36,6 +36,11 @@
 //!    small, over it when one of them outgrows the class. A queued job
 //!    nothing is known about counts at the class size, and a warm runner
 //!    minted with nothing queued that it could take reserves it.
+//!    That is the size counted for slots and capacity. Each grant itself
+//!    is sized for one queued job a drone has room for, oldest first
+//!    ([`mint_fits`], [`crate::allocator::MintFit`]), never more than
+//!    [`MISPAIR_SLACK_MIB`] under what the largest job its runner could be
+//!    handed can use, and a job passed over long enough holds a drone.
 //! 2. **Once its job is known** (GitHub reports the job in progress on the
 //!    lease's runner) the lease reserves what that job needs
 //!    ([`JobMemoryProfiles::reserve_for`]): less than the class for most
@@ -560,6 +565,83 @@ pub fn bound_reserve(
     (mib != class_mem_mib).then_some(mib)
 }
 
+/// How far under the largest job its runner could be handed a runner may be
+/// sized, MiB: what a drone keeps back for its own system by default
+/// ([`crate::allocator::HostCaps::reserve_mem_mib`]). GitHub chooses which
+/// queued job a runner takes, so a runner sized for a small job can be handed
+/// a large one; it then overshoots its reservation by at most this until the
+/// queen resizes its lease, and that comes out of the room every drone holds
+/// back rather than another lease's.
+pub const MISPAIR_SLACK_MIB: u64 = 2048;
+
+/// One queued job as [`mint_fits`] reads it.
+pub struct QueuedFit<'a> {
+    pub scope: Scope,
+    pub job: JobRef<'a>,
+    pub age_secs: u64,
+}
+
+/// The queued jobs each `(class, scope)`'s grants are sized for, oldest
+/// first, with the least a runner of it is minted at; see
+/// [`crate::allocator::MintFit`]. `limit_mib` is a lease's memory limit for
+/// its class, when limits are on.
+///
+/// A job's need is what [`mint_mem`] counts it at: its learned reservation,
+/// else its class size. The floor is the most any job a runner of the key
+/// could take (the scopes [`mint_mem`] reads) can use under its lease's
+/// limit ([`bound_reserve`]), less [`MISPAIR_SLACK_MIB`]: a light runner
+/// sized for a 1.4 GiB job beside a queued job known to need 3.6 GiB under a
+/// 3 GiB limit overshoots by at most 1.6 GiB if handed it, while a heavy
+/// runner sized for a 10 GiB job beside a 34 GiB publish is held near the
+/// publish's size, as before.
+pub fn mint_fits<'a>(
+    profiles: &JobMemoryProfiles,
+    classes: &Classes,
+    limit_mib: impl Fn(Class) -> Option<u64>,
+    queued: impl IntoIterator<Item = QueuedFit<'a>>,
+) -> crate::allocator::MintFits {
+    use crate::allocator::{FitStep, MintFit};
+    let mut steps: BTreeMap<(Class, Scope), Vec<FitStep>> = BTreeMap::new();
+    let mut worst: BTreeMap<(Class, Scope), u64> = BTreeMap::new();
+    for q in queued {
+        let class = q.job.class;
+        let class_mem = classes.spec(class).mem_mib;
+        let need = profiles.reserve_for(q.job).unwrap_or(class_mem);
+        let usable = bound_reserve(profiles, class_mem, (limit_mib(class), None), q.job)
+            .unwrap_or(class_mem);
+        let w = worst.entry((class, q.scope)).or_insert(0);
+        *w = (*w).max(usable);
+        steps.entry((class, q.scope)).or_default().push(FitStep {
+            family: crate::profile::family_of(q.job.job_name),
+            need_mib: need,
+            age_secs: q.age_secs,
+        });
+    }
+    steps
+        .into_iter()
+        .map(|((class, scope), mut steps)| {
+            // Oldest first; a stable sort keeps the queue's order on a tie.
+            steps.sort_by_key(|s| std::cmp::Reverse(s.age_secs));
+            let takes: &[Scope] = match scope {
+                Scope::Deploy => &[Scope::Deploy],
+                Scope::Main => &[Scope::Main],
+                Scope::Pr => &[Scope::Pr, Scope::Main],
+            };
+            let most = takes
+                .iter()
+                .filter_map(|s| worst.get(&(class, *s)))
+                .max()
+                .copied()
+                .unwrap_or(0);
+            let fit = MintFit {
+                floor_mib: most.saturating_sub(MISPAIR_SLACK_MIB),
+                steps,
+            };
+            ((class, scope), fit)
+        })
+        .collect()
+}
+
 /// What the active leases of one class reserve now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ClassReserved {
@@ -1078,6 +1160,63 @@ mod tests {
         )
         .unwrap();
         assert!(got > 2 * limit, "{got}");
+    }
+
+    /// 2026-12-04: a light job known to need 3.6 GiB queued among jobs
+    /// that need about 1 GiB. Each queued job is a step, oldest first, and
+    /// the floor keeps a runner sized for a small one within the slack of
+    /// what the large one can use under its limit.
+    #[test]
+    fn each_queued_job_is_a_step_and_the_floor_follows_the_largest() {
+        let classes = Classes::default();
+        let light = classes.light.mem_mib;
+        let mut samples: Vec<JobSample> = (0..10)
+            .map(|_| sample("receipt", Class::Light, 1000))
+            .collect();
+        samples.extend((0..10).map(|_| sample("ceilings", Class::Light, 2900)));
+        let p = learn(&samples);
+        let small = p.reserve_for(job("receipt", Class::Light)).unwrap();
+        let big = p.reserve_for(job("ceilings", Class::Light)).unwrap();
+        assert!(small < light && big > light, "{small} {big}");
+        let queued = |scope, name, age_secs| QueuedFit {
+            scope,
+            job: job(name, Class::Light),
+            age_secs,
+        };
+        let fits = |limit: Option<u64>| {
+            mint_fits(
+                &p,
+                &classes,
+                |_| limit,
+                [
+                    queued(Scope::Main, "receipt", 10),
+                    queued(Scope::Main, "ceilings", 900),
+                    queued(Scope::Pr, "receipt", 5),
+                ],
+            )
+        };
+        let all = fits(None);
+        let main = &all[&(Class::Light, Scope::Main)];
+        let steps: Vec<(&str, u64, u64)> = main
+            .steps
+            .iter()
+            .map(|s| (s.family.as_str(), s.need_mib, s.age_secs))
+            .collect();
+        assert_eq!(steps, vec![("ceilings", big, 900), ("receipt", small, 10)]);
+        assert_eq!(main.floor_mib, big - MISPAIR_SLACK_MIB);
+        // A pull-request runner may be handed the main job too.
+        let pr = &all[&(Class::Light, Scope::Pr)];
+        assert_eq!(pr.floor_mib, main.floor_mib);
+        assert_eq!(pr.steps.len(), 1);
+        // Under a limit below its need, the large job can use only the
+        // limit (it never peaked over it), and the floor follows.
+        let limited = fits(Some(3000));
+        assert_eq!(
+            limited[&(Class::Light, Scope::Main)].floor_mib,
+            3000 - MISPAIR_SLACK_MIB
+        );
+        // Nothing queued: no steps.
+        assert!(mint_fits(&p, &classes, |_| None, []).is_empty());
     }
 
     #[test]

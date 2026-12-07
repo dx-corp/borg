@@ -65,6 +65,7 @@ async fn record(store: &Store, kind: PlacementKind, key: &str, client: Option<&s
         pr_turn: PrTurn::default(),
         larger_hold: LargerHold::default(),
         mint_mem_mib: Default::default(),
+        mint_fit: Default::default(),
     };
     store
         .record_placement(PlacementRecord {

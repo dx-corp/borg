@@ -1546,7 +1546,10 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         );
     }
     let burst_control = match &cfg.burst {
-        Some(b) => Some(crate::control::view(b, &queen.control_overrides().await?)),
+        Some(b) => Some(crate::control::view(
+            &b.at(now),
+            &queen.control_overrides().await?,
+        )),
         None => None,
     };
     let burst_breaker = match cfg.burst.as_ref().filter(|b| b.provisions()) {
@@ -2057,16 +2060,9 @@ pub fn render_metrics(status: &Status) -> String {
                 usd_budgets,
             );
         }
-        gauge(
-            "borg_burst_weighted_unmet",
-            "Weighted unmet jobs the burst rule counted at the last pass.",
-            vec![(String::new(), f64::from(b.demand.weighted_unmet))],
-        );
-        gauge(
-            "borg_burst_demand_holds",
-            "1 while the burst scale-up condition holds.",
-            vec![(String::new(), f64::from(u8::from(b.demand.holds)))],
-        );
+        for (name, help, rows) in crate::burst::demand_and_pool_gauges(b) {
+            gauge(name, help, rows);
+        }
         gauge(
             "borg_burst_passes",
             "Burst passes by outcome since the queen started.",

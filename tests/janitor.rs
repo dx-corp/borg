@@ -250,6 +250,7 @@ async fn a_delivery_run_whose_job_starts_before_the_cancel_is_kept() {
     assert!(h.state().cancelled.is_empty());
 }
 
+#[cfg(borg_mono)]
 #[test]
 fn the_deployed_queen_config_supersedes_unstarted_publish_runs() {
     // config/borg/queen.json must list Publish Images, and every light job it
@@ -580,6 +581,82 @@ async fn the_per_pass_cap_defers_the_rest_to_later_passes() {
 }
 
 #[tokio::test]
+async fn an_unstarted_main_holder_runs_to_a_verdict_while_the_tip_waits() {
+    // Run 47269718659: the main platform-ci holder waited for a runner with
+    // no job started, and every pass cancelled it for the pending tip, so
+    // main had no verdict for 34 hours.
+    let push = |id: u64, status: &str, sha: &str| {
+        json!({"id": id, "workflow_id": 1, "status": status, "event": "push",
+            "head_sha": sha, "head_branch": "main", "pull_requests": [],
+            "path": ".github/workflows/platform-ci.yml", "name": "platform-ci"})
+    };
+    let h = Harness::start(with(json!({
+        "cancel_running": true,
+        "superseded_push_branches": ["main"],
+        "superseded_push_workflows": [".github/workflows/platform-ci.yml"]
+    })))
+    .await;
+    {
+        let mut st = h.state();
+        st.pr_runs.push(push(1, "queued", "a"));
+        st.pr_runs.push(push(2, "pending", "b"));
+        st.jobs
+            .push(json!({"id": 10, "run_id": 1, "name": "affected-scope",
+            "status": "queued"}));
+    }
+    for _ in 0..3 {
+        let r = h.janitor_pass().await;
+        assert_eq!((r.superseded_push, r.cancelled), (1, 0), "{r:?}");
+    }
+    assert!(
+        h.state().cancelled.is_empty(),
+        "the holder is never cancelled"
+    );
+}
+
+#[tokio::test]
+async fn a_publishing_delivery_holder_reading_pending_keeps_its_publish_jobs() {
+    // Run 47284768717: Publish Images held the publish-main group, `changes`
+    // had selected the images and every publish job waited on its own
+    // job-level group, so GitHub read the run `pending`. The janitor
+    // cancelled it for the newer pending tip, publish jobs and all.
+    let push = |id: u64, status: &str, sha: &str| {
+        json!({"id": id, "workflow_id": 7, "status": status, "event": "push",
+            "head_sha": sha, "head_branch": "main", "pull_requests": [],
+            "path": ".github/workflows/publish.yml", "name": "Publish Images"})
+    };
+    let h = Harness::start(with(json!({
+        "cancel_running": true,
+        "superseded_push_branches": ["main"],
+        "superseded_push_workflows": [".github/workflows/platform-ci.yml"],
+        "superseded_unstarted_workflows": [".github/workflows/publish.yml"],
+        "superseded_unstarted_light_jobs": {
+            ".github/workflows/publish.yml": ["changes", "ui-api-readiness"]
+        }
+    })))
+    .await;
+    {
+        let mut st = h.state();
+        st.pr_runs.push(push(1, "pending", "a"));
+        st.pr_runs.push(push(2, "pending", "b"));
+        st.jobs
+            .push(json!({"id": 10, "run_id": 1, "name": "changes",
+            "status": "completed", "conclusion": "success"}));
+        st.jobs.push(json!({"id": 11, "run_id": 1,
+            "name": "publish (tool-executor, rust/services/tool-executor, tool-executor, tool-execution)",
+            "status": "queued"}));
+    }
+    for _ in 0..3 {
+        let r = h.janitor_pass().await;
+        assert_eq!((r.superseded_push, r.cancelled), (1, 0), "{r:?}");
+    }
+    assert!(
+        h.state().cancelled.is_empty(),
+        "the publishing holder is never cancelled"
+    );
+}
+
+#[tokio::test]
 async fn a_red_main_holder_takes_the_cap_before_closed_pull_request_runs() {
     // 2026-12-03: a red main platform-ci run held the main concurrency group
     // for six hours because every pass spent its 50 cancels on closed pull
@@ -641,9 +718,10 @@ async fn a_red_main_holder_takes_the_cap_before_closed_pull_request_runs() {
     let h = Harness::start(rule(1)).await;
     {
         let mut st = h.state();
+        // Queued tips: a run pending on the group would keep its holder.
         st.pr_runs.push(push(10, "queued", "a"));
         st.pr_runs.push(push(11, "queued", "b"));
-        st.pr_runs.push(push(12, "pending", "c"));
+        st.pr_runs.push(push(12, "queued", "c"));
     }
     let r = h.janitor_pass().await;
     assert_eq!(
@@ -1493,4 +1571,69 @@ async fn dead_merge_queue_runs_are_opt_in_and_unreadable_refs_keep_runs() {
         "{r:?}"
     );
     assert!(h.state().cancelled.is_empty());
+}
+
+#[cfg(borg_mono)]
+#[test]
+fn the_deployed_queen_config_places_promotion_gates_on_the_deploy_lane() {
+    // dx-corp/k8s runs its promotion gate jobs on this label: they must be
+    // deploy demand, so they never queue behind main or pull-request CI, and
+    // only drones that already take main work (deploy trust) may run them.
+    use borg::classes::{Class, Scope, Trust};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let text = std::fs::read_to_string(root.join("config/borg/queen.json")).unwrap();
+    let config = borg::config::QueenConfig::from_json(&text).expect("queen.json parses");
+    // Promotion gates (light), promotion verification gates (medium) and a
+    // promotion's own native smoke (light): the deploy-scope aliases named
+    // `*-deploy`. The names are the deployment's, so they come from its file.
+    let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let gates: Vec<(String, Class)> = raw["classes"]["aliases"]
+        .as_object()
+        .expect("queen.json declares class aliases")
+        .iter()
+        .filter(|(label, alias)| label.ends_with("-deploy") && alias["scope"] == "deploy")
+        .map(|(label, alias)| {
+            let class = match alias["class"].as_str() {
+                Some("light") => Class::Light,
+                Some("medium") => Class::Medium,
+                other => panic!("{label} is a {other:?} promotion gate"),
+            };
+            (label.clone(), class)
+        })
+        .collect();
+    let count = |class: Class| gates.iter().filter(|(_, c)| *c == class).count();
+    assert_eq!(
+        (count(Class::Light), count(Class::Medium)),
+        (2, 1),
+        "{gates:?}"
+    );
+    for (label, class) in gates.iter().map(|(label, class)| (label.as_str(), *class)) {
+        assert_eq!(
+            config.classes.parse_label(label),
+            Some((class, Scope::Deploy))
+        );
+        assert!(
+            config
+                .classes
+                .runner_labels_for(class, Scope::Deploy, Trust::Deploy)
+                .iter()
+                .any(|l| l == label),
+            "a deploy drone's {class:?} deploy runner answers {label}"
+        );
+        for scope in [Scope::Main, Scope::Pr] {
+            assert!(
+                !config
+                    .classes
+                    .runner_labels_for(class, scope, Trust::Shared)
+                    .iter()
+                    .any(|l| l == label),
+                "a shared {scope:?} runner never takes {label}"
+            );
+        }
+    }
+    // No wider placement than the main label it replaces: every drone that
+    // admits deploy demand already admits main demand, except deploy-only.
+    assert!(!Trust::Shared.admits(Scope::Deploy));
+    assert!(!Trust::PrOnly.admits(Scope::Deploy));
+    assert!(Trust::Deploy.admits(Scope::Main));
 }
