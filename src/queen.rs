@@ -2495,7 +2495,9 @@ impl Queen {
                 return None;
             }
         };
-        let effective = crate::control::effective(base, &overrides);
+        // The dated `budget.temporary` first, so it ends on its own at the
+        // first pass after `expires_at`; control overrides apply on top.
+        let effective = crate::control::effective(&base.at(now), &overrides);
         let cfg = &effective;
         let max_run = cfg.gce.max_run_secs;
         let live = cfg.provisions();

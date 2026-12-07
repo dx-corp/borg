@@ -1546,7 +1546,10 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         );
     }
     let burst_control = match &cfg.burst {
-        Some(b) => Some(crate::control::view(b, &queen.control_overrides().await?)),
+        Some(b) => Some(crate::control::view(
+            &b.at(now),
+            &queen.control_overrides().await?,
+        )),
         None => None,
     };
     let burst_breaker = match cfg.burst.as_ref().filter(|b| b.provisions()) {

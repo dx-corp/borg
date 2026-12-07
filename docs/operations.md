@@ -1662,6 +1662,48 @@ behavior is preserved. The status `burst.budget` object and
 `borg_burst_budget_estimated_usd{window="day|month"}` metric expose
 these configured dollar estimates without credentials.
 
+#### Temporary budget (`budget.temporary`)
+
+A founder-approved raise (or cut) for a fixed time goes in
+`burst.budget.temporary`, never in the base values:
+
+```json
+"budget": {
+  "drone_hours_per_day": 192, "drone_hours_per_month": 5000, "reserve_hours": 2,
+  "max_estimated_usd_per_day": 140, "max_estimated_usd_per_month": 3500,
+  "temporary": {
+    "max_estimated_usd_per_day": 165, "drone_hours_per_day": 312, "max_drones": 13,
+    "expires_at": "2026-12-08T07:30:00Z",
+    "approved_by": "haasonsaas",
+    "reason": "founder 2026-12-07: \"extend gcp cap to 200\", \"i just meant for one day\""
+  }
+}
+```
+
+It sets any of `drone_hours_per_day`, `drone_hours_per_month`,
+`max_estimated_usd_per_day`, `max_estimated_usd_per_month`,
+`reserve_hours` and `max_drones` (which replaces `burst.max_drones`, the cap
+across every pool; each pool's own cap still binds), and needs `expires_at` (RFC 3339, like
+`burst.allowance.expires_at`), `approved_by` and `reason`. Before
+`expires_at` the queen runs on the base budget with those values replaced;
+from the first pass at or after it, on the base budget alone. Nothing needs
+restarting or editing when it ends. Control-API overrides of the drone-hour
+budgets still apply on top.
+
+Config validation rejects a `temporary` block that sets no value, lacks
+`approved_by`, `reason` or a parseable `expires_at`, or makes a budget that
+would fail the base rules (day above month, one dollar limit without the
+other, a nonpositive value, `max_drones` outside 1 to 20). `burst.ceilings` bounds the base budget and the
+control API, not `temporary`, so a raise above the ceilings is valid. A
+unit test validates the committed `config/borg/queen.json`, because a queen
+that fetches an invalid config keeps its old one without a visible error. An expired block is still valid; delete it at
+the next config edit.
+
+While it applies, `/status` `burst.budget` shows the values in force and a
+`temporary` object with its `expires_at`, `approved_by` and `reason`, and
+`borg queen-ctl status` prints `budget: temporary until <expires_at>`. Once
+it ends, `temporary` disappears and the values are the base ones again.
+
 #### Burst rule (`burst`)
 
 The `burst` block decides when the queen adds or removes burst drones. With

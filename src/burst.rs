@@ -198,18 +198,21 @@ pub struct Allowance {
     pub(super) expires_at: String,
 }
 
-impl Allowance {
-    fn expires_unix(&self) -> Option<i64> {
-        OffsetDateTime::parse(
-            &self.expires_at,
-            &time::format_description::well_known::Rfc3339,
-        )
+/// Seconds since the epoch of an RFC 3339 time such as
+/// `2026-11-22T03:00:00Z`, or `None` if it does not parse.
+fn rfc3339_unix(at: &str) -> Option<i64> {
+    OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(OffsetDateTime::unix_timestamp)
+}
+
+impl Allowance {
+    fn expires_unix(&self) -> Option<i64> {
+        rfc3339_unix(&self.expires_at)
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetSettings {
     pub drone_hours_per_day: f64,
@@ -223,6 +226,115 @@ pub struct BudgetSettings {
     /// Headroom required per drone, old and new, before creating one.
     #[serde(default = "default_reserve")]
     reserve_hours: f64,
+    /// A founder-approved raise (or cut) that ends on its own: before its
+    /// `expires_at` the values it sets replace these, after it the queen
+    /// runs on these again with no restart and no config edit. See
+    /// [`BudgetSettings::at`].
+    #[serde(default)]
+    pub(super) temporary: Option<TemporaryBudget>,
+}
+
+/// `burst.budget.temporary`: any subset of the budget's values, in force
+/// until `expires_at` (founder, 2026-12-07: "extend gcp cap to 200 to get
+/// things published", "i just meant for one day").
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemporaryBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drone_hours_per_day: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drone_hours_per_month: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_estimated_usd_per_day: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_estimated_usd_per_month: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserve_hours: Option<f64>,
+    /// Replaces `burst.max_drones` (the cap across every pool) while it
+    /// lasts; each pool's own `max_drones` still binds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_drones: Option<u32>,
+    /// RFC 3339 UTC end, such as `2026-12-08T07:30:00Z`.
+    pub(super) expires_at: String,
+    /// Who approved it: the founder's handle.
+    pub(super) approved_by: String,
+    /// Why, in the founder's words or a link to them.
+    pub(super) reason: String,
+}
+
+impl TemporaryBudget {
+    fn expires_unix(&self) -> Option<i64> {
+        rfc3339_unix(&self.expires_at)
+    }
+
+    fn sets_nothing(&self) -> bool {
+        self.drone_hours_per_day.is_none()
+            && self.drone_hours_per_month.is_none()
+            && self.max_estimated_usd_per_day.is_none()
+            && self.max_estimated_usd_per_month.is_none()
+            && self.reserve_hours.is_none()
+            && self.max_drones.is_none()
+    }
+
+    /// `base` with the values this sets in place of its own.
+    fn applied_to(&self, base: &BudgetSettings) -> BudgetSettings {
+        BudgetSettings {
+            drone_hours_per_day: self.drone_hours_per_day.unwrap_or(base.drone_hours_per_day),
+            drone_hours_per_month: self
+                .drone_hours_per_month
+                .unwrap_or(base.drone_hours_per_month),
+            max_estimated_usd_per_day: self
+                .max_estimated_usd_per_day
+                .or(base.max_estimated_usd_per_day),
+            max_estimated_usd_per_month: self
+                .max_estimated_usd_per_month
+                .or(base.max_estimated_usd_per_month),
+            reserve_hours: self.reserve_hours.unwrap_or(base.reserve_hours),
+            temporary: None,
+        }
+    }
+}
+
+impl BudgetSettings {
+    /// The budget in force at `now`. Before `temporary.expires_at` it is
+    /// this budget with the temporary values applied, and keeps `temporary`
+    /// so `/status` shows the override and its end; from `expires_at` on it
+    /// is this budget alone, with `temporary` cleared.
+    pub(super) fn at(&self, now: i64) -> BudgetSettings {
+        match &self.temporary {
+            Some(t) if t.expires_unix().is_some_and(|end| now < end) => BudgetSettings {
+                temporary: Some(t.clone()),
+                ..t.applied_to(self)
+            },
+            _ => BudgetSettings {
+                temporary: None,
+                ..self.clone()
+            },
+        }
+    }
+
+    /// Why this budget's values are invalid, if they are.
+    fn problem(&self) -> Option<&'static str> {
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        let hours_ok = positive(self.drone_hours_per_day)
+            && positive(self.drone_hours_per_month)
+            && self.drone_hours_per_day <= self.drone_hours_per_month
+            && self.reserve_hours.is_finite()
+            && self.reserve_hours >= 0.0;
+        if !hours_ok {
+            return Some(
+                "needs 0 < drone_hours_per_day <= drone_hours_per_month and reserve_hours >= 0",
+            );
+        }
+        match (
+            self.max_estimated_usd_per_day,
+            self.max_estimated_usd_per_month,
+        ) {
+            (None, None) => None,
+            (Some(day), Some(month)) if positive(day) && positive(month) && day <= month => None,
+            _ => Some("needs both positive estimated USD limits, day <= month, or neither"),
+        }
+    }
 }
 
 /// Weight of one unmet job by scope. A scope the pool's drones cannot take
@@ -577,25 +689,34 @@ impl BurstSettings {
                 }
             }
         }
-        let positive = |v: f64| v.is_finite() && v > 0.0;
-        let budget_ok = positive(b.drone_hours_per_day)
-            && positive(b.drone_hours_per_month)
-            && b.drone_hours_per_day <= b.drone_hours_per_month
-            && b.reserve_hours.is_finite()
-            && b.reserve_hours >= 0.0
-            && self.hourly_cost_usd.is_none_or(positive);
-        if !budget_ok {
-            return bad(
-                "budget needs 0 < drone_hours_per_day <= drone_hours_per_month and reserve_hours >= 0",
-            );
+        if self
+            .hourly_cost_usd
+            .is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return bad("hourly_cost_usd must be positive");
         }
-        match (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month) {
-            (None, None) => {}
-            (Some(day), Some(month)) if positive(day) && positive(month) && day <= month => {}
-            _ => {
-                return bad(
-                    "budget needs both positive estimated USD limits, day <= month, or neither",
-                );
+        if let Some(why) = b.problem() {
+            return bad(&format!("budget {why}"));
+        }
+        // The temporary values are checked as the budget they make; the
+        // ceilings bound the control API, not this founder-approved block.
+        if let Some(t) = &b.temporary {
+            if t.approved_by.trim().is_empty() || t.reason.trim().is_empty() {
+                return bad("budget.temporary needs approved_by and reason");
+            }
+            if t.expires_unix().is_none() {
+                return bad("budget.temporary.expires_at must be an RFC 3339 time");
+            }
+            if t.max_drones
+                .is_some_and(|m| !(1..=MAX_TOTAL_DRONES).contains(&m))
+            {
+                return bad("budget.temporary.max_drones must be between 1 and 20");
+            }
+            if t.sets_nothing() {
+                return bad("budget.temporary must set at least one budget value");
+            }
+            if let Some(why) = t.applied_to(b).problem() {
+                return bad(&format!("budget with budget.temporary applied {why}"));
             }
         }
         if let Some(c) = &self.ceilings {
@@ -860,6 +981,23 @@ impl BurstSettings {
     /// (disabled burst still drains and deletes the drones it made).
     pub fn provisions(&self) -> bool {
         !self.dry_run
+    }
+
+    /// These settings with the budget, and `max_drones`, in force at `now`
+    /// (see [`BudgetSettings::at`]). The queen calls it every pass, so an expired
+    /// `budget.temporary` stops applying at the next pass.
+    pub(super) fn at(&self, now: i64) -> BurstSettings {
+        let budget = self.budget.at(now);
+        let max_drones = budget
+            .temporary
+            .as_ref()
+            .and_then(|t| t.max_drones)
+            .unwrap_or(self.max_drones);
+        BurstSettings {
+            budget,
+            max_drones,
+            ..self.clone()
+        }
     }
 
     /// The control API's limits: `ceilings`, or the configured values.
@@ -1872,7 +2010,9 @@ pub struct SpendUsd {
     month: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+/// The budget in force this pass (`burst.budget.temporary` applied while it
+/// lasts, then any control override).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BudgetView {
     pub(super) drone_hours_per_day: f64,
     pub(super) drone_hours_per_month: f64,
@@ -1880,6 +2020,10 @@ pub struct BudgetView {
     hourly_cost_usd: f64,
     pub(super) max_estimated_usd_per_day: Option<f64>,
     pub(super) max_estimated_usd_per_month: Option<f64>,
+    /// The unexpired `burst.budget.temporary` behind these values, with its
+    /// `expires_at`; absent when the base budget applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) temporary: Option<TemporaryBudget>,
 }
 
 /// The view after `p`'s actions were applied to `vms`: drone counts include
@@ -1946,6 +2090,7 @@ pub(super) fn view(
             hourly_cost_usd: pools.iter().map(|p| p.hourly_cost_usd).fold(0.0, f64::max),
             max_estimated_usd_per_day: cfg.budget.max_estimated_usd_per_day,
             max_estimated_usd_per_month: cfg.budget.max_estimated_usd_per_month,
+            temporary: cfg.budget.temporary.clone(),
         },
         spend: p.spend,
         spend_usd: p.spend_usd,

@@ -1447,6 +1447,17 @@ dedupe_same_sha = true
         assert!(!j.dry_run && j.cancel_running && j.dedupe_same_sha);
     }
 
+    /// The queen fetches `config/borg/queen.json` from main and keeps its
+    /// old config when the new one fails validation, without a visible
+    /// error. Validate the committed file here so CI refuses it instead.
+    #[test]
+    fn the_committed_queen_config_validates() {
+        let text = include_str!("../../../../config/borg/queen.json");
+        if let Err(e) = QueenConfig::from_json(text) {
+            panic!("config/borg/queen.json: {e}");
+        }
+    }
+
     #[test]
     fn load_picks_the_format_and_validates() {
         let dir = tempfile::tempdir().unwrap();

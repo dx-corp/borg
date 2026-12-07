@@ -1676,3 +1676,227 @@ fn the_total_admits_every_pool_at_its_cap_up_to_twenty() {
         "a ceiling below max_drones is refused"
     );
 }
+
+/// RFC 3339 for `unix`, as a config writes `expires_at`.
+fn rfc3339(unix: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(unix)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+/// `cfg()` at $2/drone-hour with a $3/day, $100/month dollar budget (too
+/// little for one drone's two reserved hours) and a temporary $10/day,
+/// 48 drone-hour/day raise that ends at `expires`.
+fn temporary_cfg(expires: i64) -> BurstSettings {
+    let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+    block["hourly_cost_usd"] = serde_json::json!(2.0);
+    block["budget"]["max_estimated_usd_per_day"] = serde_json::json!(3.0);
+    block["budget"]["max_estimated_usd_per_month"] = serde_json::json!(100.0);
+    block["budget"]["temporary"] = serde_json::json!({
+        "max_estimated_usd_per_day": 10.0,
+        "drone_hours_per_day": 48.0,
+        "expires_at": rfc3339(expires),
+        "approved_by": "founder",
+        "reason": "test: one day",
+    });
+    let c: BurstSettings = serde_json::from_value(block).unwrap();
+    c.validate().unwrap();
+    c
+}
+
+/// Two passes 600 s apart under `c` as it stands at each pass's time.
+fn heavy_passes(c: &BurstSettings, start: i64) -> Plan {
+    let heavy = [unmet(Class::Heavy, Scope::Main, 2)];
+    let mut st = BurstState::default();
+    run(&c.at(start), &mut st, start, &heavy, &[], &[]);
+    run(&c.at(start + 600), &mut st, start + 600, &heavy, &[], &[])
+}
+
+#[test]
+fn a_temporary_budget_applies_before_it_expires() {
+    let expires = T0 + 3600;
+    let c = temporary_cfg(expires);
+    let now = T0 + 600;
+    let b = c.at(now).budget;
+    assert_eq!(
+        (b.max_estimated_usd_per_day, b.drone_hours_per_day),
+        (Some(10.0), 48.0)
+    );
+    assert_eq!(
+        (b.drone_hours_per_month, b.max_estimated_usd_per_month),
+        (150.0, Some(100.0)),
+        "values the override leaves out come from the base"
+    );
+    let p = heavy_passes(&c, T0);
+    assert_eq!(p.outcome, "create", "{}", p.reason);
+    assert!(matches!(p.actions.as_slice(), [Action::Create { .. }]));
+    let v = view(&c.at(now), &BurstState::default(), &[], &p, now);
+    assert_eq!(v.budget.max_estimated_usd_per_day, Some(10.0));
+    let shown = v
+        .budget
+        .temporary
+        .as_ref()
+        .expect("status shows the override");
+    assert_eq!(shown.expires_at, rfc3339(expires));
+    let json = serde_json::to_value(&v.budget).unwrap();
+    assert_eq!(json["temporary"]["expires_at"], rfc3339(expires));
+    assert_eq!(json["temporary"]["approved_by"], "founder");
+}
+
+#[test]
+fn the_base_budget_applies_once_the_temporary_one_expires() {
+    let expires = T0 + 3600;
+    let c = temporary_cfg(expires);
+    for now in [expires, expires + 1, expires + 30 * 86_400] {
+        let b = c.at(now).budget;
+        assert_eq!(
+            (b.max_estimated_usd_per_day, b.drone_hours_per_day),
+            (Some(3.0), 24.0),
+            "at {now}"
+        );
+        assert!(b.temporary.is_none(), "at {now}");
+    }
+    // The same config, unchanged, stops creating once the raise ends.
+    let p = heavy_passes(&c, expires);
+    assert_eq!(p.outcome, "no_headroom", "{}", p.reason);
+    assert!(p.actions.is_empty());
+    let v = view(
+        &c.at(expires + 600),
+        &BurstState::default(),
+        &[],
+        &p,
+        expires + 600,
+    );
+    assert_eq!(v.budget.max_estimated_usd_per_day, Some(3.0));
+    assert!(v.budget.temporary.is_none());
+    let json = serde_json::to_value(&v.budget).unwrap();
+    assert!(json.get("temporary").is_none(), "{json}");
+}
+
+#[test]
+fn without_a_temporary_budget_the_base_budget_applies_as_before() {
+    let c = cfg();
+    assert!(c.budget.temporary.is_none());
+    for now in [0, T0, T0 + 86_400, i64::MAX] {
+        assert_eq!(c.at(now).budget, c.budget, "at {now}");
+    }
+    let before = sustained_heavy_demand(&c);
+    let at = {
+        let mut st = BurstState::default();
+        let need = [unmet(Class::Heavy, Scope::Main, 9)];
+        run(&c.at(T0), &mut st, T0, &need, &[], &[]);
+        run(&c.at(T0 + 600), &mut st, T0 + 600, &need, &[], &[])
+    };
+    assert_eq!((before.outcome, &before.actions), (at.outcome, &at.actions));
+}
+
+#[test]
+fn an_invalid_temporary_budget_fails_validation() {
+    type Edit = fn(&mut serde_json::Value);
+    let with = |edit: Edit| -> Result<(), String> {
+        let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+        block["budget"]["temporary"] = serde_json::json!({
+            "drone_hours_per_day": 48.0,
+            "expires_at": "2027-01-16T00:00:00Z",
+            "approved_by": "founder",
+            "reason": "test",
+        });
+        edit(&mut block);
+        let c: BurstSettings = serde_json::from_value(block).map_err(|e| e.to_string())?;
+        c.validate()
+    };
+    assert_eq!(with(|_| {}), Ok(()));
+    let rejected: [(&str, Edit); 11] = [
+        ("no drones", |b| {
+            b["budget"]["temporary"]["max_drones"] = serde_json::json!(0);
+        }),
+        ("too many drones", |b| {
+            b["budget"]["temporary"]["max_drones"] = serde_json::json!(21);
+        }),
+        ("no approver", |b| {
+            b["budget"]["temporary"]["approved_by"] = serde_json::json!(" ");
+        }),
+        ("no reason", |b| {
+            b["budget"]["temporary"]["reason"] = serde_json::json!("");
+        }),
+        ("bad end", |b| {
+            b["budget"]["temporary"]["expires_at"] = serde_json::json!("tomorrow");
+        }),
+        ("no end", |b| {
+            b["budget"]["temporary"]
+                .as_object_mut()
+                .unwrap()
+                .remove("expires_at");
+        }),
+        ("sets nothing", |b| {
+            b["budget"]["temporary"]
+                .as_object_mut()
+                .unwrap()
+                .remove("drone_hours_per_day");
+        }),
+        ("day above month", |b| {
+            b["budget"]["temporary"]["drone_hours_per_day"] = serde_json::json!(151.0);
+        }),
+        ("one dollar limit", |b| {
+            b["budget"]["temporary"]["max_estimated_usd_per_day"] = serde_json::json!(10.0);
+        }),
+        ("negative", |b| {
+            b["budget"]["temporary"]["drone_hours_per_day"] = serde_json::json!(-1.0);
+        }),
+        ("unknown key", |b| {
+            b["budget"]["temporary"]["pools"] = serde_json::json!(9);
+        }),
+    ];
+    for (why, edit) in rejected {
+        assert!(with(edit).is_err(), "{why} must be rejected");
+    }
+}
+
+#[test]
+fn a_temporary_max_drones_applies_until_it_expires() {
+    let expires = T0 + 3600;
+    let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+    block["budget"]["temporary"] = serde_json::json!({
+        "max_drones": 5,
+        "expires_at": rfc3339(expires),
+        "approved_by": "founder",
+        "reason": "test",
+    });
+    let c: BurstSettings = serde_json::from_value(block).unwrap();
+    c.validate().unwrap();
+    assert_eq!(c.at(expires - 1).max_drones, 5);
+    assert_eq!(c.at(expires).max_drones, 3, "back to the base cap");
+    assert_eq!(
+        c.at(expires).budget,
+        BudgetSettings {
+            temporary: None,
+            ..c.budget.clone()
+        }
+    );
+}
+
+#[test]
+fn a_temporary_budget_above_the_ceilings_keeps_the_config_valid() {
+    // The ceilings bound the base budget and the control API; a dated,
+    // founder-approved raise above them must not make the config invalid
+    // (a rejected config is silent: the queen keeps its old one).
+    let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+    block["ceilings"] = serde_json::json!({
+        "max_drones": 3, "drone_hours_per_day": 24, "drone_hours_per_month": 150,
+    });
+    block["budget"]["temporary"] = serde_json::json!({
+        "drone_hours_per_day": 100.0,
+        "max_drones": 6,
+        "expires_at": "2027-01-16T00:00:00Z",
+        "approved_by": "founder",
+        "reason": "test",
+    });
+    let c: BurstSettings = serde_json::from_value(block.clone()).unwrap();
+    assert_eq!(c.validate(), Ok(()));
+    assert_eq!(c.at(T0).max_drones, 6);
+    // The base budget above the ceilings is still refused.
+    block["budget"]["drone_hours_per_day"] = serde_json::json!(25.0);
+    let c: BurstSettings = serde_json::from_value(block).unwrap();
+    assert!(c.validate().unwrap_err().contains("ceilings"));
+}
