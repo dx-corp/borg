@@ -1507,7 +1507,11 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
     let slot = ctx.slot.index();
     // The build-cache slot this lease holds is in use from now until the
     // lease ends: reclaim never evicts it meanwhile and orders it last after.
+    // Before the job starts, a cargo target the slot's earlier jobs grew past
+    // its cap is rotated, since no cycle sees a slot a busy drone keeps
+    // handing out idle.
     if let Some(r) = &ctx.reclaimer {
+        r.rotate_oversized_slot_targets(slot).await;
         r.note_slot_use(slot).await;
     }
     let lease_dir = slot_dir(&ctx.cfg.work_root, slot);
