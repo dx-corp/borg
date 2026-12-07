@@ -347,6 +347,7 @@ fn spend_bids(drones: &mut [DroneState], granted: &[ActiveLease]) {
 
 pub struct Queen {
     pub(crate) cfg: QueenConfig,
+    local_leader: Option<crate::local_lead::LocalLeader>,
     build: Option<QueenBuild>,
     pub(crate) store: Store,
     github: GithubClient,
@@ -486,6 +487,7 @@ impl Queen {
     pub fn new(cfg: QueenConfig, store: Store, github: GithubClient) -> Self {
         Self {
             cfg,
+            local_leader: None,
             build: None,
             store,
             github,
@@ -513,6 +515,20 @@ impl Queen {
             gce: None,
             control_token_hash: None,
             control_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_local_leader(mut self, leader: crate::local_lead::LocalLeader) -> Self {
+        self.local_leader = Some(leader);
+        self
+    }
+
+    fn mint_runner_name(&self, prefix: &str, drone: &str, lease: &str) -> String {
+        if let Some(leader) = &self.local_leader {
+            crate::lead::runner_name(prefix, drone, leader.epoch, lease)
+        } else {
+            format!("{prefix}{drone}-{lease}")
         }
     }
 
@@ -1084,7 +1100,7 @@ impl Queen {
                 continue;
             };
             let lease_id = new_lease_id();
-            let runner_name = format!("{prefix}{}-{lease_id}", grant.drone_id);
+            let runner_name = self.mint_runner_name(&prefix, &grant.drone_id, &lease_id);
             let extra = extra_labels
                 .get(&grant.drone_id)
                 .map_or(&[][..], Vec::as_slice);
@@ -1123,7 +1139,8 @@ impl Queen {
                 reserve_mib: (grant.mem_mib != self.cfg.classes.spec(grant.class).mem_mib)
                     .then_some(grant.mem_mib),
             };
-            if let Err(e) = self.store.insert_lease(&row).await {
+            let minted_at = OffsetDateTime::now_utc().unix_timestamp();
+            if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
                 // Do not leave an unowned registration behind.
                 let _ = self.github.delete_runner(minted.runner_id).await;
                 lease_error = Some(e);
@@ -1383,7 +1400,7 @@ impl Queen {
         // this pass so unavailable job history cannot stall subsequent ticks.
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            self.collect_job_telemetry(&observed, now_ts),
+            self.collect_job_telemetry(&observed, &jobs, now_ts),
         )
         .await
         {
@@ -1431,7 +1448,7 @@ impl Queen {
                         break;
                     }
                     let lease_id = new_lease_id();
-                    let runner_name = format!("{prefix}{}-{lease_id}", drone.id);
+                    let runner_name = self.mint_runner_name(prefix, &drone.id, &lease_id);
                     let extra = view
                         .extra_labels
                         .get(&drone.id)
@@ -1469,7 +1486,8 @@ impl Queen {
                         expires_at: i64::MAX,
                         reserve_mib: None,
                     };
-                    if let Err(e) = self.store.insert_lease(&row).await {
+                    let minted_at = OffsetDateTime::now_utc().unix_timestamp();
+                    if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
                         let _ = self.github.delete_runner(minted.runner_id).await;
                         return Err(e.into());
                     }
@@ -1480,6 +1498,7 @@ impl Queen {
                         state: LeaseState::Standby,
                         disk_mib: None,
                         mem_mib: None,
+                        mem_floor_mib: None,
                     });
                 }
             }
@@ -1534,6 +1553,7 @@ impl Queen {
                         },
                         disk_mib: None,
                         mem_mib: None,
+                        mem_floor_mib: None,
                     })
                 })
                 .collect(),
@@ -1958,6 +1978,7 @@ impl Queen {
                     state: LeaseState::Held,
                     disk_mib: None,
                     mem_mib: None,
+                    mem_floor_mib: None,
                 };
                 base.push(lease.clone());
                 placed.leases.push(lease);
@@ -2019,9 +2040,17 @@ impl Queen {
     async fn collect_job_telemetry(
         &self,
         observed: &[(&str, WorkflowJob)],
+        queued: &[QueuedJob],
         now: i64,
     ) -> Result<(), QueenError> {
         let prefix = self.runner_prefix();
+        if let Err(e) = self
+            .store
+            .observe_job_queue(queued, &self.cfg.classes)
+            .await
+        {
+            tracing::warn!("could not store queued job timestamps: {e}");
+        }
         let by_job: HashMap<_, _> = observed
             .iter()
             .map(|(repo, job)| ((*repo, job.id), job))
@@ -2038,6 +2067,7 @@ impl Queen {
             if let (Some(id), Some(name)) = (job.runner_id, job.runner_name.as_deref())
                 && let Some(lease) = self.store.lease_for_runner(id, name).await?
             {
+                self.note_job_queue(&lease, repo, job).await;
                 self.store.remember_job(&lease, repo, job.id, now).await?;
                 self.store
                     .bind_lease_host_job(&lease, repo, job.run_id, job.id, &job.name)
@@ -2092,6 +2122,7 @@ impl Queen {
             {
                 continue;
             }
+            self.note_job_queue(&lease, &repo, &job).await;
             self.store
                 .bind_lease_host_job(&lease, &repo, job.run_id, job.id, &job.name)
                 .await?;
@@ -2111,6 +2142,23 @@ impl Queen {
         }
         self.resolve_killed_jobs(now).await;
         Ok(())
+    }
+
+    async fn note_job_queue(&self, lease: &LeaseRow, repo: &str, job: &WorkflowJob) {
+        let Some((class, scope)) = job
+            .labels
+            .as_deref()
+            .and_then(|labels| self.cfg.classes.labels_scope(labels))
+        else {
+            return;
+        };
+        if let Err(e) = self
+            .store
+            .bind_job_queue(lease, repo, job, (class, scope))
+            .await
+        {
+            tracing::warn!("could not store queue timings for {repo}/{}: {e}", job.id);
+        }
     }
 
     /// Learned drone profiles, recomputed from telemetry at most every
@@ -2887,7 +2935,11 @@ impl Queen {
         };
         // The calls above took time and the insert may refresh its token: it
         // asks a fresh clock once authenticated, right before it is sent.
-        let admit = || cfg.create_refusal_on_wall_clock(now);
+        let mut requested_at = now;
+        let admit = || {
+            requested_at = OffsetDateTime::now_utc().unix_timestamp().max(now);
+            cfg.create_refusal_on_wall_clock(now)
+        };
         let op = match gce.insert_instance(zone, &template_ref, &body, admit).await {
             Ok(op) => op,
             Err(e) => {
@@ -2900,7 +2952,7 @@ impl Queen {
             drone.to_owned(),
             vm.to_owned(),
             zone.to_owned(),
-            now,
+            requested_at,
         ));
         if let Err(e) = self.store.save_burst_vms(vms).await {
             tracing::warn!("burst: persist VM record of {vm}: {e}");
@@ -2911,7 +2963,7 @@ impl Queen {
         match gce.wait_operation(zone, &op).await {
             Ok(()) => Ok(None),
             Err(e @ GceError::Operation(_)) => {
-                crate::burst::set(vms, drone, |v| v.ended_at = Some(now));
+                crate::burst::set(vms, drone, |v| v.ended_at = Some(requested_at));
                 undo().await;
                 Err(short(&e))
             }

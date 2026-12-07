@@ -22,6 +22,8 @@ use crate::telemetry::{Conclusion, FailureClass, JobTelemetry, StepTiming};
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowJob {
     pub id: u64,
+    #[serde(skip)]
+    listed_at: Option<i64>,
     #[serde(default)]
     pub run_id: u64,
     #[serde(default)]
@@ -104,6 +106,12 @@ fn recent_active_missing(listed: &BTreeSet<u64>, recent: &[RunRef]) -> Vec<u64> 
 }
 
 impl WorkflowJob {
+    pub(crate) fn queue_timestamps(&self) -> Option<(i64, i64)> {
+        let created = timestamp(&self.created_at)?;
+        let started = timestamp(self.started_at.as_deref()?)?;
+        (created <= started).then_some((created, started))
+    }
+
     pub fn queued(&self, repo: &str) -> Result<Option<QueuedJob>, GithubError> {
         if self.status != "queued" {
             return Ok(None);
@@ -119,6 +127,7 @@ impl WorkflowJob {
                 GithubError::Decode(format!("job {} missing queued labels", self.id))
             })?,
             created_at,
+            listed_at: self.listed_at,
         }))
     }
 
@@ -199,6 +208,7 @@ impl GithubError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedJob {
+    pub(crate) listed_at: Option<i64>,
     pub id: u64,
     pub repo: String,
     /// The job's display name; its family steers placement (see
@@ -680,10 +690,12 @@ impl GithubClient {
                 ))
                 .await?;
             let n = jobs.jobs.len();
+            let listed_at = unix_now();
             out.extend(jobs.jobs.into_iter().map(|mut job| {
                 // The enclosing run is authoritative even if an older API omits run_id.
                 job.run_id = run;
                 job.workflow_id = workflow_id.or(job.workflow_id);
+                job.listed_at = Some(listed_at);
                 job
             }));
             if n < 100 {

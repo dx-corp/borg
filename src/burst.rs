@@ -149,6 +149,10 @@ pub struct BurstSettings {
     /// Most burst drones at once, counting ones created by hand. With
     /// `pools`, the cap across every pool; each pool also has its own.
     pub max_drones: u32,
+    /// Keep room for one deploy-only drone under the global cap and the
+    /// launch headroom budgets until a deploy-only drone counts toward the cap.
+    #[serde(default)]
+    reserve_deploy_slot: bool,
     /// Name prefix of burst drones in the queen. Must be in
     /// `drone_expiry.burst_prefixes` so a dead drone's record goes away.
     /// Default `gcp-burst-`; absent when `pools` is set.
@@ -767,6 +771,9 @@ impl BurstSettings {
             self.validate_pool(p)?;
         }
         check_pools_apart(&pools)?;
+        if self.reserve_deploy_slot && !pools.iter().any(|p| p.trust == Trust::DeployOnly) {
+            return bad("reserve_deploy_slot needs a deploy-only pool");
+        }
         if !self.dry_run {
             // The tailnet OAuth client is only used to mint a join key when a
             // VM is created; draining and deleting never need it, and a create
@@ -1528,6 +1535,19 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
     let mut global_room = usize::try_from(cfg.max_drones)
         .unwrap_or(usize::MAX)
         .saturating_sub(counted);
+    let mut deploy_reserve_rate = if cfg.reserve_deploy_slot {
+        pools
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.trust == Trust::DeployOnly)
+            .try_fold(0.0_f64, |rate, (i, p)| {
+                let counted = pool_live[i].saturating_sub(pool_retiring[i]) + pool_unmanaged[i];
+                (counted == 0).then_some(rate.max(p.hourly_cost_usd))
+            })
+            .filter(|rate| *rate > 0.0)
+    } else {
+        None
+    };
     let breaker =
         obs.breaker_tripped || never_enrolled_deletes(&actions, &live_vms) >= obs.breaker_room;
     // Every drone that will be live, and its hourly rate, for the headroom
@@ -1543,7 +1563,9 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
         let pool_room = usize::try_from(p.max_drones)
             .unwrap_or(usize::MAX)
             .saturating_sub(pool_live[i].saturating_sub(pool_retiring[i]) + pool_unmanaged[i]);
-        let room = pool_room.min(global_room);
+        let reserve_rate = deploy_reserve_rate.filter(|_| p.trust != Trust::DeployOnly);
+        let reserved_slots = usize::from(reserve_rate.is_some());
+        let room = pool_room.min(global_room.saturating_sub(reserved_slots));
         let (outcome, reason) = if !cfg.enabled {
             ("disabled", "burst is disabled".to_owned())
         } else if let Some(why) = &refusal {
@@ -1574,6 +1596,11 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             (
                 "provisioning",
                 format!("{} drone(s) still provisioning", pool_provisioning[i]),
+            )
+        } else if room == 0 && pool_room > 0 && global_room > 0 {
+            (
+                "reserved_for_deploy",
+                "holding the last slot for deploy".to_owned(),
             )
         } else if room == 0 {
             let cap = if pool_room == 0 {
@@ -1611,8 +1638,9 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             let reserve = cfg.budget.reserve_hours;
             while n > 0 {
                 let (reserved, reserved_usd) = (
-                    count_f64(planned_drones + n) * reserve,
-                    (planned_rate + count_f64(n) * p.hourly_cost_usd) * reserve,
+                    count_f64(planned_drones + n + reserved_slots) * reserve,
+                    (planned_rate + count_f64(n) * p.hourly_cost_usd + reserve_rate.unwrap_or(0.0))
+                        * reserve,
                 );
                 let within_usd = cfg
                     .budget
@@ -1655,6 +1683,9 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 planned_drones += made;
                 planned_rate += count_f64(made) * p.hourly_cost_usd;
                 global_room = global_room.saturating_sub(made);
+                if p.trust == Trust::DeployOnly {
+                    deploy_reserve_rate = None;
+                }
                 actions.extend(zones.into_iter().map(|zone| Action::Create {
                     pool: p.name.clone(),
                     zone,

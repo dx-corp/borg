@@ -595,6 +595,9 @@ pub struct QueenConfig {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
     pub db_path: PathBuf,
+    /// Let two processes on this host take turns serving the same SQLite file.
+    #[serde(default)]
+    pub local_leader: Option<crate::lead::LeadSettings>,
     #[serde(default = "default_runner_prefix")]
     pub runner_prefix: String,
     #[serde(default = "default_work_folder")]
@@ -859,6 +862,10 @@ impl QueenConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         self.classes.validate()?;
         let bad = |msg: &str| Err(ConfigError::Invalid(msg.to_owned()));
+        if let Some(lead) = &self.local_leader {
+            lead.validate()
+                .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        }
         if let Some(m) = &self.mirror_auth {
             m.validate()?;
         }

@@ -278,6 +278,9 @@ struct ReportArgs {
 struct ExplainArgs {
     /// Work-unit id or configured runner label.
     key: String,
+    /// Read queue timings for a GitHub job ID, with KEY set to owner/repo.
+    #[arg(long, requires = "config", conflicts_with = "queen")]
+    job: Option<u64>,
     /// Fetch from a running queen.
     #[arg(long, conflicts_with = "config", required_unless_present = "config")]
     queen: Option<String>,
@@ -832,10 +835,6 @@ async fn run_queen(path: &Path) -> Result<()> {
         &private_key(&cfg)?,
     )?;
     let store = open_store(&cfg).await?;
-    let listener = tokio::net::TcpListener::bind(cfg.listen)
-        .await
-        .with_context(|| format!("bind {}", cfg.listen))?;
-    tracing::info!("queen listening on {}", cfg.listen);
     let mut gce = None;
     if let Some(b) = cfg.burst.as_ref() {
         if b.provisions() {
@@ -1009,8 +1008,36 @@ async fn run_queen(path: &Path) -> Result<()> {
         );
         queen = queen.with_mirror_auth(mirror);
     }
-    let queen = Arc::new(queen);
-    api::serve(queen, listener, wait_for_shutdown()).await?;
+    let mut shutdown = Box::pin(wait_for_shutdown());
+    let leadership = if let Some(settings) = &queen.config().local_leader {
+        let db_path = &queen.config().db_path;
+        let (guard, leader) = tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            result = borg::local_lead::LocalLeader::acquire(db_path, queen.store(), settings) =>
+                result.context("acquire local Queen leadership")?,
+        };
+        let epoch = guard.epoch;
+        let store = queen.store().clone();
+        queen = queen.with_local_leader(guard);
+        Some((store, leader, epoch))
+    } else {
+        None
+    };
+    let listener = tokio::net::TcpListener::bind(queen.config().listen)
+        .await
+        .with_context(|| format!("bind {}", queen.config().listen))?;
+    tracing::info!("queen listening on {}", queen.config().listen);
+    api::serve(Arc::new(queen), listener, async move {
+        if let Some((store, leader, epoch)) = leadership {
+            tokio::select! {
+                () = shutdown => {}
+                () = borg::local_lead::leadership_lost(store, leader, epoch) => {}
+            }
+        } else {
+            shutdown.await;
+        }
+    })
+    .await?;
     Ok(())
 }
 
@@ -1066,6 +1093,25 @@ async fn report(a: ReportArgs) -> Result<()> {
 
 async fn explain(a: ExplainArgs) -> Result<()> {
     use borg::explain::{Explanation, PlacementKind};
+    if let (Some(path), Some(job_id)) = (&a.config, a.job) {
+        let cfg = QueenConfig::load(path)?;
+        let store = open_store(&cfg).await?;
+        let timing = store.github_job_queue(&a.key, job_id).await?;
+        if a.json {
+            println!("{}", serde_json::to_string_pretty(&timing)?);
+        } else if let Some(timing) = timing {
+            println!("{} job {job_id}", a.key);
+            for (stage, seconds) in timing.intervals() {
+                match seconds {
+                    Some(seconds) => println!("  {stage}: {seconds}s"),
+                    None => println!("  {stage}: unavailable"),
+                }
+            }
+        } else {
+            println!("{} job {job_id}: no retained queue timings", a.key);
+        }
+        return Ok(());
+    }
     let report = match (&a.queen, &a.config) {
         (Some(url), _) => {
             let token = client_token(a.token_file.as_deref()).map(borg::secret::Secret::new);

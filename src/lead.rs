@@ -32,8 +32,8 @@
 //! `Unavailable` it keeps the previous role only while our own lease is
 //! unexpired by the local clock (`now < expires_at`), and otherwise steps down.
 //!
-//! The epoch is the fencing token ([`fence_ok`], [`runner_name`]). Slice 2
-//! wires this into the queen; nothing calls it yet.
+//! The epoch identifies the leader that minted a runner (see [`runner_name`]).
+//! The same-host runtime also uses an OS lock to fence external side effects.
 
 use serde::{Deserialize, Serialize};
 
@@ -80,7 +80,8 @@ pub trait LeaseStore: Send + Sync {
     ) -> BoxFuture<'a, Result<Generation, LeaseStoreError>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeadSettings {
     pub ttl_secs: u64,
     pub renew_secs: u64,

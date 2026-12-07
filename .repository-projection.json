@@ -3,11 +3,11 @@
   "projection": "borg",
   "projectionSchemaVersion": 1,
   "sourceRepository": "dx-corp/mono",
-  "sourceSha": "9ec7abf42bde413a815865a52396919d355abcca",
+  "sourceSha": "9247aa45dc90472e79708fc6d0319aebc1b4490b",
   "destinationRepository": "dx-corp/borg",
-  "priorProjectedBase": "8c79c391cfbf2ffe9b3d9ad0d8df7993eb305cb5",
+  "priorProjectedBase": "32687e00da8e251f870bb6c0f199cc124e52f2c2",
   "definitionDigest": "381b41703e8f00b7b5bb382a111d469a0fe36fd4c3f3d618d7e15fea3157d6a8",
   "toolDigest": "5c2332c1ee711bcf77923e0765200baf1cc5eb3f",
-  "contentDigest": "686b6dc7bccba79fbe314eab9df092343c5bedc119452c75894863f340c364a8",
+  "contentDigest": "a51161faf28bdb09af48e9e3a9843da420738afbb1cd73864af7866e461bb260",
   "publicationEligible": true
 }

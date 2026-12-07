@@ -1581,6 +1581,61 @@ fn the_budget_is_shared_across_pools_at_each_pools_rate() {
 }
 
 #[test]
+fn deploy_can_launch_when_shared_pools_compete_for_the_final_slot() {
+    use serde_json::json;
+
+    let cfg = pools_with(|v| {
+        v["max_drones"] = json!(2);
+        v["reserve_deploy_slot"] = json!(true);
+    })
+    .unwrap();
+    let shared = [
+        unmet(Class::Heavy, Scope::Main, 9),
+        unmet(Class::Light, Scope::Main, 6),
+    ];
+    let p = sustained(&cfg, &shared, &[], &[]);
+    assert_eq!(created(&p), [("shared", "us-central1-a")]);
+    assert_eq!(p.pools[1].outcome, "reserved_for_deploy");
+
+    let deploy = [
+        shared[0].clone(),
+        shared[1].clone(),
+        unmet(Class::Heavy, Scope::Deploy, 1),
+    ];
+    let p = sustained(&cfg, &deploy, &[], &[]);
+    assert_eq!(
+        created(&p),
+        [("shared", "us-central1-a"), ("deploy", "us-central1-a")]
+    );
+
+    let provisioning = [vm("gcp-deploy-a", "us-central1-a", T0 - 60)];
+    let p = sustained(&cfg, &shared, &[], &provisioning);
+    assert_eq!(created(&p), [("shared", "us-central1-a")]);
+}
+
+#[test]
+fn deploy_has_launch_headroom_when_the_shared_dollar_budget_is_tight() {
+    use serde_json::json;
+
+    let cfg = pools_with(|v| {
+        v["budget"]["max_estimated_usd_per_day"] = json!(2.9);
+        v["reserve_deploy_slot"] = json!(true);
+    })
+    .unwrap();
+    let demand = [
+        unmet(Class::Heavy, Scope::Main, 9),
+        unmet(Class::Light, Scope::Main, 6),
+        unmet(Class::Heavy, Scope::Deploy, 1),
+    ];
+    let p = sustained(&cfg, &demand, &[], &[]);
+    assert_eq!(
+        created(&p),
+        [("shared", "us-central1-a"), ("deploy", "us-central1-a")]
+    );
+    assert_eq!(p.pools[1].outcome, "no_headroom");
+}
+
+#[test]
 fn ordered_zones_take_the_first_zone_until_it_fails() {
     let c = pools_cfg();
     let heavy = [unmet(Class::Heavy, Scope::Main, 9)];

@@ -179,9 +179,19 @@ with a release; the queen host's self-update unit fetches it, runs
 
 ### Leader lease
 
-The fenced leader lease for running several queens (`src/lead.rs`) exists as a
-tested module and is not wired into the queen yet. There is no config key, no
-store setting and no flag for it; run a single queen until the wiring ships.
+For same-host process failover, set `"local_leader": {"ttl_secs": 15, "renew_secs": 5}`
+and supervise two `borg queen run` processes with the same config, local SQLite
+file and listen address. Only the lease holder binds the socket and starts the
+reconcile, janitor and rerun loops. The successor waits for the old process's
+lock and lease to clear, then uses the existing SQLite records to reconcile
+both running and pending leases. New runners carry the new epoch in their names.
+
+Enable the setting on both processes before starting the standby. Keep the
+SQLite file and its sibling `.leader-lock` file on a local filesystem and
+leave the lock file in place while either process runs. The supervisor must
+terminate a wedged process to release its kernel lock. This setup covers
+process failure on a single host. Host failover needs shared authoritative
+lease and enrollment state.
 
 ### Job telemetry
 
@@ -1705,6 +1715,12 @@ While it applies, `/status` `burst.budget` shows the values in force and a
 it ends, `temporary` disappears and the values are the base ones again.
 
 #### Burst rule (`burst`)
+
+With `reserve_deploy_slot: true`, other burst pools leave one global drone
+slot and one drone's launch headroom in hours and estimated dollars for a
+deploy-only pool. A deploy-only drone that already counts toward the global
+cap occupies that reservation. Demand still controls when deploy starts.
+Enabling the reservation on a full fleet does not interrupt running leases.
 
 The `burst` block decides when the queen adds or removes burst drones. With
 `dry_run` (the default) it only logs and simulates; with `dry_run: false` it

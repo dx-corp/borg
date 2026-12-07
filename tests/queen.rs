@@ -4,6 +4,78 @@ use serde_json::{Value, json};
 use support::Harness;
 use time::OffsetDateTime;
 
+#[tokio::test]
+async fn queue_stages_use_github_identity_and_preserve_drone_telemetry() {
+    use time::format_description::well_known::Rfc3339;
+
+    let h = Harness::start(json!({})).await;
+    let token = h.enroll("d1").await;
+    h.heartbeat(&token, &[]).await;
+    let id = lease_for(&h, &token, "borg-ci-light-pr", 81).await;
+    let lease = h.queen.store().lease(&id).await.unwrap().unwrap();
+    let repo = &h.queen.config().repos[0];
+    let queued = h
+        .queen
+        .store()
+        .github_job_queue(repo, 81)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(queued.first_seen_at.is_some());
+    assert!(queued.started_at.is_none());
+
+    let mut job = running_feedback_job(&lease, 81);
+    let created = OffsetDateTime::from_unix_timestamp(queued.queued_at).unwrap();
+    let start = OffsetDateTime::now_utc() + time::Duration::seconds(1);
+    job["created_at"] = json!(created.format(&Rfc3339).unwrap());
+    job["started_at"] = json!(start.format(&Rfc3339).unwrap());
+    job["labels"] = json!(["borg-ci-light-pr"]);
+    job["status"] = json!("completed");
+    job["conclusion"] = json!("success");
+    job["completed_at"] = json!(
+        (start + time::Duration::seconds(1))
+            .format(&Rfc3339)
+            .unwrap()
+    );
+    h.state().jobs = vec![job];
+    h.tick().await;
+
+    let status = post_result(
+        &h,
+        &token,
+        &id,
+        json!({
+            "exit_code": 0, "duration_secs": 10,
+            "telemetry": {"job_name": "drone name", "repo": repo, "conclusion": "success"}
+        }),
+    )
+    .await;
+    assert!(status.is_success());
+    // A row on the retention boundary belongs to the finished report even
+    // when the job entered the queue before the cutoff.
+    let finished = h.queen.store().telemetry_since(0, 10).await.unwrap()[0].finished_at;
+    h.queen.store().prune_telemetry(finished).await.unwrap();
+    let rows = h.queen.store().telemetry_since(0, 10).await.unwrap();
+    assert_eq!(rows[0].telemetry.job_name, "drone name");
+    let timing = rows[0].queue_timing.as_ref().unwrap();
+    assert_eq!(timing.first_seen_at, queued.first_seen_at);
+    assert_eq!(timing.started_at, Some(start.unix_timestamp()));
+    assert_eq!(timing.burst_enrollment_secs, None);
+    let report = borg::telemetry::build_report(&rows, &[], 100, 100, 10);
+    let stages: Vec<_> = report
+        .queue_stages
+        .iter()
+        .map(|stage| stage.stage.as_str())
+        .collect();
+    assert_eq!(stages, ["discovery", "placement", "runner_pickup", "total"]);
+    for stage in report.queue_stages {
+        assert_eq!(stage.class, borg::classes::Class::Light);
+        assert_eq!(stage.scope, borg::classes::Scope::Pr);
+        assert_eq!(stage.samples, 1);
+        assert_eq!(stage.p50_secs, stage.p95_secs);
+    }
+}
+
 fn labels(mint: &Value) -> Vec<String> {
     mint["labels"]
         .as_array()
@@ -1926,4 +1998,127 @@ async fn shutdown_exits_within_its_grace_while_a_tick_and_a_request_are_in_fligh
         "the queen stopped accepting connections"
     );
     drop(stalled);
+}
+
+#[tokio::test]
+async fn local_standby_adopts_a_running_lease_after_primary_exits() {
+    use std::time::{Duration, Instant};
+
+    use borg::lead::LeaseStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("queen.sqlite");
+    let h = Harness::start_file(json!({}), &db).await;
+    let token = h.enroll("d1").await;
+    h.heartbeat(&token, &[]).await.error_for_status().unwrap();
+    h.queue_job(80, "borg-ci-light-pr", 5);
+
+    let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = address.local_addr().unwrap();
+    drop(address);
+    let cfg = dir.path().join("queen.json");
+    std::fs::write(
+        &cfg,
+        json!({
+            "github": {"org": support::ORG, "app_id": "12345", "api_base": h.gh_url},
+            "repos": h.queen.config().repos,
+            "db_path": db,
+            "listen": listen.to_string(),
+            "warm_floors": [],
+            "poll_interval_secs": 1,
+            "local_leader": {"ttl_secs": 4, "renew_secs": 1}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let spawn = || {
+        tokio::process::Command::new(crate::admin_cli::borg_bin())
+            .args(["queen", "run", "--config"])
+            .arg(&cfg)
+            .env("BORG_APP_PRIVATE_KEY", &h.private_pem)
+            .env_remove("BORG_JANITOR_TOKEN")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut primary = spawn();
+    let store = h.queen.store();
+    let lease = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(lease) = store.active_leases().await.unwrap().into_iter().next() {
+                break lease;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("primary minted");
+    assert_eq!(borg::lead::parse_runner_epoch(&lease.runner_name), Some(1));
+    {
+        let mut state = h.state();
+        state.runners[0]["status"] = json!("online");
+        state.runners[0]["busy"] = json!(true);
+        state.jobs = vec![running_feedback_job(&lease, 80)];
+    }
+
+    let mut standby = spawn();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let running = store
+                .lease(&lease.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .as_str()
+                == "running";
+            let renewed = store.read().await.unwrap().unwrap().1.0 != "1";
+            if running && renewed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("primary reconciled and renewed with a standby");
+    assert!(standby.try_wait().unwrap().is_none());
+    assert_eq!(h.state().mints.len(), 1);
+
+    let started = Instant::now();
+    primary.kill().await.unwrap();
+    let status_url = format!("http://{listen}/status");
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let epoch = store.read().await.unwrap().unwrap().0.epoch;
+            if epoch == 2
+                && let Ok(res) = h.http.get(&status_url).send().await
+                && let Ok(status) = res.json::<Value>().await
+                && !status["last_tick_at"].is_null()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("standby took over and reconciled");
+    eprintln!(
+        "Queen takeover with active work took {:?}",
+        started.elapsed()
+    );
+    let adopted = store.active_leases().await.unwrap();
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0].id, lease.id);
+    assert_eq!(h.state().mints.len(), 1);
+    assert!(h.state().deleted.is_empty());
+    let result = h
+        .http
+        .post(format!("http://{listen}/v1/leases/{}/result", lease.id))
+        .bearer_auth(&token)
+        .json(&json!({"exit_code": 0, "duration_secs": 10}))
+        .send()
+        .await
+        .unwrap();
+    assert!(result.status().is_success());
+    standby.kill().await.unwrap();
 }

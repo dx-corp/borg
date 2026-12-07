@@ -24,11 +24,19 @@ use crate::rollout::RolloutState;
 use crate::secret::Secret;
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS queen_leader (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    holder TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    generation INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS drones (
     name           TEXT PRIMARY KEY,
     token_hash     TEXT NOT NULL UNIQUE,
     enrolled_at    INTEGER NOT NULL,
     last_heartbeat INTEGER,
+    first_heartbeat INTEGER,
     capacity       TEXT,
     caps           TEXT,
     accepting      INTEGER NOT NULL DEFAULT 1,
@@ -147,6 +155,7 @@ CREATE TABLE IF NOT EXISTS leases (
     jit_config   TEXT,
     state        TEXT NOT NULL,
     created_at   INTEGER NOT NULL,
+    minted_at    INTEGER,
     expires_at   INTEGER NOT NULL,
     finished_at  INTEGER,
     exit_code    INTEGER,
@@ -178,6 +187,21 @@ CREATE TABLE IF NOT EXISTS job_telemetry (
     finished_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS job_telemetry_finished ON job_telemetry(finished_at);
+CREATE TABLE IF NOT EXISTS github_job_queue (
+    repo TEXT NOT NULL,
+    job_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    first_seen_at INTEGER,
+    lease_id TEXT,
+    placement_at INTEGER,
+    started_at INTEGER,
+    vm_boot_secs INTEGER,
+    class TEXT,
+    scope TEXT,
+    PRIMARY KEY (repo, job_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS github_job_queue_lease ON github_job_queue(lease_id);
+CREATE INDEX IF NOT EXISTS github_job_queue_created ON github_job_queue(created_at);
 -- Host load at lease start and end, with the GitHub job the lease ran; see
 -- hostdiag.rs. Pruned after seven days and to a row cap.
 CREATE TABLE IF NOT EXISTS lease_hosts (
@@ -713,6 +737,7 @@ impl Store {
             "ALTER TABLE drones ADD COLUMN quarantine_strikes INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE drones ADD COLUMN health_cleared_at INTEGER",
             "ALTER TABLE drones ADD COLUMN version_since INTEGER",
+            "ALTER TABLE drones ADD COLUMN first_heartbeat INTEGER",
             "ALTER TABLE drones ADD COLUMN reclaim TEXT",
             "ALTER TABLE drones ADD COLUMN env_facts TEXT",
             "ALTER TABLE leases ADD COLUMN preempted_at INTEGER",
@@ -734,6 +759,7 @@ impl Store {
             // What the lease reserves when the queen sized it by its job; NULL
             // is its class size.
             "ALTER TABLE leases ADD COLUMN reserve_mib INTEGER",
+            "ALTER TABLE leases ADD COLUMN minted_at INTEGER",
             // The GitHub job the lease's runner took, as job memory names a
             // job: repository, workflow id and job name, with the workflow's
             // display name. NULL until the queen has seen the job with its
@@ -792,15 +818,19 @@ impl Store {
         now: i64,
     ) -> Result<(), StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        sqlx::query("UPDATE drones SET last_heartbeat = ?, capacity = ?, caps = ?, accepting = ?, cache_stats = ? WHERE name = ?")
-            .bind(now)
-            .bind(to_text(capacity)?)
-            .bind(to_text(caps)?)
-            .bind(i64::from(accepting))
-            .bind(to_text(&cache_stats)?)
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE drones SET last_heartbeat = ?1,
+            first_heartbeat = CASE WHEN last_heartbeat IS NULL THEN ?1 ELSE first_heartbeat END,
+            capacity = ?2, caps = ?3, accepting = ?4, cache_stats = ?5 WHERE name = ?6",
+        )
+        .bind(now)
+        .bind(to_text(capacity)?)
+        .bind(to_text(caps)?)
+        .bind(i64::from(accepting))
+        .bind(to_text(&cache_stats)?)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1559,10 +1589,18 @@ impl Store {
     }
 
     pub async fn insert_lease(&self, l: &LeaseRow) -> Result<(), StoreError> {
+        self.insert_minted_lease(l, None).await
+    }
+
+    pub(crate) async fn insert_minted_lease(
+        &self,
+        l: &LeaseRow,
+        minted_at: Option<i64>,
+    ) -> Result<(), StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
-            "INSERT INTO leases (id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO leases (id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, minted_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&l.id)
         .bind(&l.drone)
@@ -1576,6 +1614,7 @@ impl Store {
         .bind(l.created_at)
         .bind(l.expires_at)
         .bind(l.reserve_mib.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
+        .bind(minted_at)
         .execute(&self.pool)
         .await?;
         Ok(())

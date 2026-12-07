@@ -473,6 +473,10 @@ pub struct ActiveLease {
     /// it picked up is known to need. `None` holds its class's memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_mib: Option<u64>,
+    /// The memory its runner's labels declare (`borg-mem-<N>g`), MiB: only a
+    /// runner minted with that label is handed a job that asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_floor_mib: Option<u64>,
 }
 
 impl ActiveLease {
@@ -485,6 +489,7 @@ impl ActiveLease {
             state: LeaseState::Running,
             disk_mib: None,
             mem_mib: None,
+            mem_floor_mib: None,
         }
     }
 
@@ -498,6 +503,7 @@ impl ActiveLease {
             state,
             disk_mib: crate::classes::disk_labels_mib(&g.labels),
             mem_mib: Some(g.mem_mib),
+            mem_floor_mib: crate::classes::mem_labels_mib(&g.labels),
         }
     }
 
