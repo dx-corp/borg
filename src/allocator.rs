@@ -445,7 +445,7 @@ pub enum LeaseState {
     /// Granted or minted, runner idle: can still absorb queued demand.
     Pending,
     /// Runner is executing a job: consumes capacity and keeps its class's
-    /// running disk reserve ([`DroneState::disk_reserve_mib`]) for what the
+    /// running disk reserve (`DroneState::disk_reserve_mib`) for what the
     /// job may still write.
     Running,
     /// Granted or placed and not started, but covering no queued demand (a
@@ -465,7 +465,7 @@ pub struct ActiveLease {
     pub state: LeaseState,
     /// Free work disk this lease needs to start, MiB, when its job asked for
     /// more than its class needs (`borg-disk-<N>g`). Until it runs it holds
-    /// the larger of the two; see [`ActiveLease::disk_need_on`].
+    /// the larger of the two; see `ActiveLease::disk_need_on`.
     #[serde(default)]
     pub disk_mib: Option<u64>,
     /// Memory this lease reserves, MiB, when the queen sized it by its job
@@ -599,7 +599,7 @@ pub struct QueueAge {
 /// heavy-deploy builds queued since 21:45 kept the light-deploy IaC apply and
 /// the hourly drift check waiting from 22:37 while platform-api publishes took
 /// each heavy runner). The time since borg last granted the class measures
-/// what borg controls; see [`deploy_rank`].
+/// what borg controls; see `deploy_rank`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServedAge {
     pub class: Class,
@@ -666,7 +666,7 @@ pub const LARGER_HOLD_SECS: u64 = 600;
 /// - Enough of the drones that can host it to cover what waits are held: as
 ///   their smaller leases end the room is kept until it makes a larger slot,
 ///   and a smaller lease is granted there only into room that never could
-///   (what is left beside the larger leases it runs; [`Free::spares`]).
+///   (what is left beside the larger leases it runs; `Free::spares`).
 ///
 /// Smaller work whose oldest job has waited `after_secs` is no longer held
 /// off (the preference stays), so a small queue waits at most that long
@@ -953,7 +953,7 @@ pub struct ClassIdle {
 /// Idle room for one class that work of one scope could take: slots on
 /// drones whose trust and admission accept that scope. [`ClassIdle`] counts a
 /// deploy-only drone's room as idle for the class, so pull-request work could
-/// look covered by slots it can never use ([`idle_by_scope`]).
+/// look covered by slots it can never use (`idle_by_scope`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeIdle {
     pub class: Class,

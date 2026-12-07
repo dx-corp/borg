@@ -15,9 +15,9 @@
 //!    it goes idle, and it gets work only when owned hosts are full.
 //!
 //!    A canary updates only once the work it holds has finished, so the host
-//!    chosen is the one that can update soonest ([`canary_preference`]): one
+//!    chosen is the one that can update soonest (`canary_preference`): one
 //!    holding no work, else the one whose work is expected to finish first
-//!    ([`DroneView::drain_eta_secs`]). A host expected to hold work past
+//!    (`DroneView::drain_eta_secs`). A host expected to hold work past
 //!    `drain_timeout_secs` is the last choice.
 //!
 //!    A canary that can prove nothing is replaced by another host of its OS:
@@ -80,7 +80,7 @@
 //! resets it or the target changes. A newer target that only follows the queen's
 //! build waits for the rollout in flight, unless that rollout's stage has not
 //! moved for `soak_secs + supersede_stalled_after_secs` (see
-//! [`settled_target`]); the canary stage is timed from the start of the
+//! `settled_target`); the canary stage is timed from the start of the
 //! rollout, so replacing a canary does not put the newer build off. The module
 //! is pure: the caller supplies the clock, the
 //! fleet view and the job outcomes, and persists the returned state.
@@ -356,7 +356,7 @@ pub struct RolloutState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cordoned: Vec<String>,
     /// Canaries replaced in this rollout, by reason
-    /// ([`CANARY_REPLACEMENT_REASONS`]).
+    /// (`CANARY_REPLACEMENT_REASONS`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub canary_replacements: BTreeMap<String, u32>,
     /// Canaries that ran the target and finished no job for

@@ -9,7 +9,7 @@
 //! The queen already holds the authoritative signal: the drone stopped
 //! heartbeating and the lease ended with no result. This module turns that
 //! into a `host_lost` record, distinct from a job failure, and re-runs the job
-//! once through the jobs rerun API ([`crate::requeue::Actions`], the same call
+//! once through the jobs rerun API (`crate::requeue::Actions`, the same call
 //! the preemption requeuer makes).
 //!
 //! # Classification (the queen's own evidence)
