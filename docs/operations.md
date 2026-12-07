@@ -1429,17 +1429,15 @@ reach:
   pending run of the same workflow on the same branch is on another commit
   (a run waiting for its concurrency group is `pending`, so the janitor lists
   that status too; otherwise the newest tip is invisible to it). A started push run
-  is kept while it can still pass (`started_push`): it is the batch verdict for
-  every push since the previous completed run. GitHub reports a run as
-  `queued` while any of its jobs waits for a runner, so the janitor reads the
-  run's jobs: one job running or concluded means started, even when no job is
-  running at that moment (on a starved fleet the scope job finishes and every
-  other job waits). With `cancel_running`, a started superseded push run is
-  cancelled once one of its jobs has failed. Its verdict is final, and a
-  workflow that keeps one running run per concurrency group (platform-ci on
-  main) would otherwise hold the group while every newer push waits and is
-  replaced before it starts. On 2026-11-08 a 15:30Z main run, red since 15:57Z,
-  held main CI until 17:25Z this way.
+  is never cancelled, red or green, whatever `cancel_running` says
+  (`started_push`): it is the batch verdict for every push since the previous
+  completed run, and only a finished run names every failure on the branch.
+  GitHub reports a run as `queued` while any of its jobs waits for a runner,
+  so the janitor reads the run's jobs: one job running or concluded means
+  started, even when no job is running at that moment (on a starved fleet the
+  scope job finishes and every other job waits). Until 2026-12-07 a red
+  started run was cancelled at its first failure; that day no main
+  platform-ci run finished, so red main could be neither proven nor bisected.
 * `superseded_unstarted_workflows`: delivery workflows (Publish Images), by
   path or name. Their push runs on `superseded_push_branches` are cancelled
   when a newer run of the same workflow is queued, running or pending, but
@@ -1459,19 +1457,6 @@ reach:
 * `superseded_unstarted_force_cancel_after_mins`: a delivery run the janitor
   cancelled that GitHub still lists this many minutes later, with no counted
   job started, is force-cancelled (`force_cancelled`). Unset: never.
-* `verdict_jobs` and `verdict_wait_secs` (default 3600): a red superseded
-  push run is kept while one of the named jobs is unfinished, because those
-  jobs attest closure verdicts on success and the next main run then skips
-  the units they covered. A name matches GitHub's job name exactly or followed
-  by a parenthesized matrix or display suffix (`full-rust-test-shard` covers
-  `full-rust-test-shard (platform-api)`, not `full-rust-test-workspace`). The
-  wait is capped at `verdict_wait_secs` from the run's first failed job, so a
-  red run on a starved fleet still releases the group; kept runs are counted
-  as `awaiting_verdicts`. List every platform-ci job that runs
-  `.github/actions/attest-closure-verdict`
-  (`scripts/ci/test-red-main-alarm.py` checks the list against the workflow).
-  On 2026-11-20, 97 of the last 100 main platform-ci runs were cancelled after
-  an unrelated job failed, before any test shard attested.
 * `repos`: the repositories a pass covers, a subset of the queen's `repos`.
   Default: all of them. Set it when the queen also watches repositories only to
   serve their alias lanes (for example a deploy repository): `dedupe_same_sha`

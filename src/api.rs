@@ -2740,11 +2740,6 @@ pub fn render_metrics(status: &Status) -> String {
                 t.started_push,
             ),
             (
-                "awaiting_verdicts",
-                "Red superseded push runs kept until their verdict jobs finish",
-                t.awaiting_verdicts,
-            ),
-            (
                 "raced",
                 "Runs that changed state before the janitor cancelled them",
                 t.raced,
