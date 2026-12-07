@@ -1597,11 +1597,7 @@ fn deploy_can_launch_when_shared_pools_compete_for_the_final_slot() {
     assert_eq!(created(&p), [("shared", "us-central1-a")]);
     assert_eq!(p.pools[1].outcome, "reserved_for_deploy");
 
-    let deploy = [
-        shared[0].clone(),
-        shared[1].clone(),
-        unmet(Class::Heavy, Scope::Deploy, 1),
-    ];
+    let deploy = [shared[0], shared[1], unmet(Class::Heavy, Scope::Deploy, 1)];
     let p = sustained(&cfg, &deploy, &[], &[]);
     assert_eq!(
         created(&p),
