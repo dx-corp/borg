@@ -30,13 +30,20 @@ pub(crate) fn build_version(package: &str, binary: &[u8]) -> String {
 }
 
 /// [`build_version`] of the running binary (`/proc/self/exe` opens the
-/// running image even after the file was replaced on disk). Blocking: reads
-/// the whole binary.
+/// running image even after the file was replaced on disk). The first
+/// successful call reads and hashes the executable for the whole process.
 pub(crate) fn running_build_version() -> Option<String> {
-    let bytes = fs::read("/proc/self/exe")
-        .or_else(|_| std::env::current_exe().and_then(fs::read))
-        .ok()?;
-    Some(build_version(env!("CARGO_PKG_VERSION"), &bytes))
+    static VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut cached = VERSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cached.is_none() {
+        let bytes = fs::read("/proc/self/exe")
+            .or_else(|_| std::env::current_exe().and_then(fs::read))
+            .ok()?;
+        *cached = Some(build_version(env!("CARGO_PKG_VERSION"), &bytes));
+    }
+    cached.clone()
 }
 
 /// What to do about the queen's `desired_version` right now.
