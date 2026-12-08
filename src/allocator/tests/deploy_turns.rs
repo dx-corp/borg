@@ -57,10 +57,11 @@ fn light_deploy_is_not_starved_by_a_heavy_deploy_backlog() {
     aged(&mut i, Class::Heavy, Scope::Deploy, 7_851);
     aged(&mut i, Class::Light, Scope::Deploy, 4_637);
 
-    // By job age alone heavy goes first, cannot fit, and holds the drone;
-    // light, which fits, waits behind it.
+    // By job age alone heavy goes first, cannot fit, and holds the drone.
+    // The hold covers the heavy build's room only (2026-12-08): both lights
+    // fit beside it and the light still running once the build ends.
     let by_age = allocate(&i);
-    assert_eq!(count(&by_age, Class::Light, Scope::Deploy), 0, "{by_age:?}");
+    assert_eq!(count(&by_age, Class::Light, Scope::Deploy), 2, "{by_age:?}");
     assert_eq!(by_age.reserved_for.len(), 1);
     assert_eq!(by_age.reserved_for[0].class, Class::Heavy);
 

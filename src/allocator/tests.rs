@@ -1,6 +1,7 @@
 use super::*;
 
 mod admitting;
+mod backfill;
 mod deploy_turns;
 mod disk_reserve;
 mod job_memory;
@@ -933,16 +934,6 @@ fn reservation_backfill_preserves_cpu_and_lease_limits() {
         );
         assert_within_budget(&i, &a);
     }
-}
-
-#[test]
-fn reservation_with_multiple_existing_leases_does_not_backfill() {
-    let mut i = backfill_input();
-    i.leases
-        .push(lease("a", Class::Light, Scope::Main, LeaseState::Running));
-    let a = allocate(&i);
-    assert_eq!(a.reserved_for.len(), 1);
-    assert!(a.grants.is_empty());
 }
 
 #[test]
