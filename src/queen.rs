@@ -304,6 +304,8 @@ pub struct Queen {
     unit_cursor: std::sync::Mutex<BTreeMap<Scope, String>>,
     wake_sender: Arc<dyn WakeSender>,
     tick_lock: tokio::sync::Mutex<()>,
+    /// The running tick's `now` and start instant (see `tick_clock`).
+    tick_started: std::sync::Mutex<Option<(i64, std::time::Instant)>>,
     watch: std::sync::Mutex<FleetWatch>,
     burst: std::sync::Mutex<BurstSim>,
     /// Creates and deletes burst VMs; present only when burst is live.
@@ -442,6 +444,7 @@ impl Queen {
             unit_cursor: std::sync::Mutex::new(BTreeMap::new()),
             wake_sender: Arc::new(UdpWakeSender),
             tick_lock: tokio::sync::Mutex::new(()),
+            tick_started: std::sync::Mutex::new(None),
             watch: std::sync::Mutex::new(FleetWatch::default()),
             cpu_pressure: std::sync::Mutex::new(BTreeMap::new()),
             admission_prev: std::sync::Mutex::new(BTreeMap::new()),
@@ -671,6 +674,8 @@ impl Queen {
     pub async fn tick(&self, now: OffsetDateTime) -> Result<(), QueenError> {
         let _serial = self.tick_lock.lock().await;
         let now_ts = now.unix_timestamp();
+        *self.tick_started.lock().expect("tick start lock") =
+            Some((now_ts, std::time::Instant::now()));
 
         let runners = self.github.list_runners().await?;
         let prefix = self.runner_prefix();
@@ -2903,9 +2908,11 @@ impl Queen {
         };
         // The calls above took time and the insert may refresh its token: it
         // asks a fresh clock once authenticated, right before it is sent.
+        // On the tick's clock (see `tick_clock`): its age is compared with
+        // later ticks' `now`, never with the wall clock.
         let mut requested_at = now;
         let admit = || {
-            requested_at = OffsetDateTime::now_utc().unix_timestamp().max(now);
+            requested_at = self.tick_clock(now);
             cfg.create_refusal_on_wall_clock(now)
         };
         let op = match gce.insert_instance(zone, &template_ref, &body, admit).await {
@@ -2975,6 +2982,7 @@ mod pinned;
 mod rollout_pass;
 mod static_runners;
 mod stuck_jobs;
+mod tick_clock;
 #[cfg(test)]
 use admission::pressure_window_mean;
 pub use build::QueenBuild;
