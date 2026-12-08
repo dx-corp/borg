@@ -1694,8 +1694,11 @@ A founder-approved raise (or cut) for a fixed time goes in
 
 It sets any of `drone_hours_per_day`, `drone_hours_per_month`,
 `max_estimated_usd_per_day`, `max_estimated_usd_per_month`,
-`reserve_hours` and `max_drones` (which replaces `burst.max_drones`, the cap
-across every pool; each pool's own cap still binds), and needs `expires_at` (RFC 3339, like
+`reserve_hours`, `max_drones` (which replaces `burst.max_drones`, the cap
+across every pool; each pool's own cap still binds) and `pool_max_drones`
+(a map from pool name to the `max_drones` that replaces that pool's own, 1
+to 10, for example `{"shared": 6, "light": 8}`; every name must be a
+configured pool), and needs `expires_at` (RFC 3339, like
 `burst.allowance.expires_at`), `approved_by` and `reason`. Before
 `expires_at` the queen runs on the base budget with those values replaced;
 from the first pass at or after it, on the base budget alone. Nothing needs

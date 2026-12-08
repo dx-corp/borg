@@ -1921,6 +1921,79 @@ fn a_temporary_max_drones_applies_until_it_expires() {
 }
 
 #[test]
+fn a_temporary_pool_max_drones_applies_until_it_expires() {
+    let expires = T0 + 3600;
+    let c = pools_with(|v| {
+        v["budget"]["temporary"] = serde_json::json!({
+            "max_drones": 12,
+            "pool_max_drones": {"shared": 7, "light": 5},
+            "expires_at": rfc3339(expires),
+            "approved_by": "founder",
+            "reason": "test",
+        });
+    })
+    .unwrap();
+    let caps = |now: i64| -> Vec<(String, u32)> {
+        c.at(now)
+            .pools()
+            .into_iter()
+            .map(|p| (p.name, p.max_drones))
+            .collect()
+    };
+    let named = |v: [(&str, u32); 3]| -> Vec<(String, u32)> {
+        v.into_iter().map(|(n, m)| (n.to_owned(), m)).collect()
+    };
+    assert_eq!(
+        caps(expires - 1),
+        named([("shared", 7), ("light", 5), ("deploy", 2)]),
+        "named pools take the raise, the rest keep their own cap"
+    );
+    assert_eq!(c.at(expires - 1).max_drones, 12);
+    for now in [expires, expires + 86_400] {
+        assert_eq!(
+            caps(now),
+            named([("shared", 4), ("light", 3), ("deploy", 2)]),
+            "back to each pool's own cap at {now}"
+        );
+        assert_eq!(c.at(now).max_drones, 8);
+    }
+}
+
+#[test]
+fn an_invalid_temporary_pool_max_drones_fails_validation() {
+    let with = |pool_max: serde_json::Value| {
+        pools_with(|v| {
+            v["budget"]["temporary"] = serde_json::json!({
+                "pool_max_drones": pool_max,
+                "expires_at": "2027-01-16T00:00:00Z",
+                "approved_by": "founder",
+                "reason": "test",
+            });
+        })
+        .map(|_| ())
+    };
+    assert_eq!(with(serde_json::json!({"shared": 10})), Ok(()));
+    let unknown = with(serde_json::json!({"gpu": 2})).unwrap_err();
+    assert!(unknown.contains("not a configured pool"), "{unknown}");
+    for bad in [0, 11] {
+        let err = with(serde_json::json!({"light": bad})).unwrap_err();
+        assert!(err.contains("pool_max_drones[light]"), "{bad}: {err}");
+    }
+    let empty = with(serde_json::json!({})).unwrap_err();
+    assert!(empty.contains("at least one"), "{empty}");
+    // Without pools there is no pool to name.
+    let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+    block["budget"]["temporary"] = serde_json::json!({
+        "pool_max_drones": {"default": 2},
+        "expires_at": "2027-01-16T00:00:00Z",
+        "approved_by": "founder",
+        "reason": "test",
+    });
+    let c: BurstSettings = serde_json::from_value(block).unwrap();
+    assert!(c.validate().is_err());
+}
+
+#[test]
 fn a_temporary_budget_above_the_ceilings_keeps_the_config_valid() {
     // The ceilings bound the base budget and the control API; a dated,
     // founder-approved raise above them must not make the config invalid
@@ -2122,4 +2195,107 @@ fn an_enrollment_closes_a_tripped_breaker_and_a_failed_probe_rearms_it() {
     assert!(!b.tripped());
     assert_eq!(b.failures, 0);
     assert_eq!(b.reason, None);
+}
+
+/// The drones `p` drains, in action order.
+fn drained(p: &Plan) -> Vec<&str> {
+    p.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Drain { drone, .. } => Some(drone.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Three light drones: `qa` idle and oldest, `qb` with one lease, `qc` with
+/// two leases and the newest.
+fn three_light() -> ([ObservedDrone; 3], [BurstVm; 3]) {
+    (
+        [
+            drone("gcp-light-qa", true, 0),
+            drone("gcp-light-qb", true, 1),
+            drone("gcp-light-qc", true, 2),
+        ],
+        [
+            vm("gcp-light-qa", "us-central1-a", T0 - 3000),
+            vm("gcp-light-qb", "us-central1-a", T0 - 2000),
+            vm("gcp-light-qc", "us-central1-a", T0 - 1000),
+        ],
+    )
+}
+
+#[test]
+fn a_pool_cap_lowered_mid_run_drains_the_excess_idle_first_and_never_kills_a_job() {
+    let c = pools_with(|v| v["pools"][1]["max_drones"] = serde_json::json!(1)).unwrap();
+    let light = [unmet(Class::Light, Scope::Main, 9)];
+    let (drones, vms) = three_light();
+    let mut st = BurstState::default();
+    let p = run(&c, &mut st, T0, &light, &drones, &vms);
+    assert_eq!(
+        drained(&p),
+        ["gcp-light-qa", "gcp-light-qb"],
+        "two over the cap of 1: the idle one, then the one with fewer leases"
+    );
+    assert!(
+        p.actions
+            .iter()
+            .all(|a| !matches!(a, Action::Delete { .. })),
+        "{:?}",
+        p.actions
+    );
+
+    // Next pass, both drained: the empty one is deleted, the busy one keeps
+    // its job, and demand does not undrain either while the pool is at its cap.
+    let vms = vms.map(|v| {
+        if v.drone == "gcp-light-qc" {
+            v
+        } else {
+            BurstVm {
+                draining_at: Some(T0),
+                ..v
+            }
+        }
+    });
+    let p = run(&c, &mut st, T0 + 60, &light, &drones, &vms);
+    assert_eq!(
+        p.actions
+            .iter()
+            .filter(|a| !matches!(a, Action::Scrub { .. }))
+            .cloned()
+            .collect::<Vec<_>>(),
+        [Action::Delete {
+            drone: "gcp-light-qa".to_owned(),
+            why: "drained and empty",
+        }]
+    );
+}
+
+#[test]
+fn a_temporary_pool_cap_that_expires_drains_the_drones_above_the_base_cap() {
+    let expires = T0 + 3600;
+    let c = pools_with(|v| {
+        v["pools"][1]["max_drones"] = serde_json::json!(1);
+        v["budget"]["temporary"] = serde_json::json!({
+            "pool_max_drones": {"light": 3},
+            "expires_at": rfc3339(expires),
+            "approved_by": "founder",
+            "reason": "test",
+        });
+    })
+    .unwrap();
+    let light = [unmet(Class::Light, Scope::Main, 9)];
+    let (drones, vms) = three_light();
+    let mut st = BurstState::default();
+    let before = run(
+        &c.at(expires - 60),
+        &mut st,
+        expires - 60,
+        &light,
+        &drones,
+        &vms,
+    );
+    assert!(drained(&before).is_empty(), "{:?}", before.actions);
+    let after = run(&c.at(expires), &mut st, expires, &light, &drones, &vms);
+    assert_eq!(drained(&after), ["gcp-light-qa", "gcp-light-qb"]);
 }
