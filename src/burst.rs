@@ -122,6 +122,12 @@ fn default_tailscale_api_base() -> String {
     crate::tskey::DEFAULT_API_BASE.to_owned()
 }
 
+/// Where a release build of borg is published; `{version}` is the running
+/// build version (`0.1.0+<12 hex>`).
+fn default_release_binary_url() -> String {
+    "https://github.com/dx-corp/borg/releases/download/v{version}/borg-linux-x64-musl".to_owned()
+}
+
 fn default_tailscale_tag() -> String {
     "tag:borg-drone".to_owned()
 }
@@ -134,6 +140,10 @@ fn default_drone_max_mem_mib() -> u64 {
 }
 fn default_breaker_failures() -> u32 {
     2
+}
+/// One hour between automatic probes of a tripped breaker.
+fn default_breaker_retry_secs() -> i64 {
+    3600
 }
 
 /// The `burst` block of the queen config. Off unless `enabled`; dry-run unless
@@ -168,9 +178,14 @@ pub struct BurstSettings {
     #[serde(default)]
     ceilings: Option<crate::control::Ceilings>,
     /// Consecutive burst VMs that may fail to enroll before the circuit
-    /// breaker stops all creates (see [`Breaker`]).
+    /// breaker pauses creates in that pool (see [`Breaker`]).
     #[serde(default = "default_breaker_failures")]
     pub(crate) breaker_failures: u32,
+    /// Seconds a tripped breaker waits before it lets one probe VM through
+    /// (see [`Breaker::probe_due`]). A probe that enrolls closes the breaker;
+    /// one that does not restarts the wait.
+    #[serde(default = "default_breaker_retry_secs")]
+    pub(crate) breaker_retry_secs: i64,
     /// The single pool's scale-up rule. Absent when `pools` is set.
     #[serde(default)]
     scale_up: Option<ScaleUpSettings>,
@@ -208,6 +223,17 @@ fn rfc3339_unix(at: &str) -> Option<i64> {
     OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(OffsetDateTime::unix_timestamp)
+}
+
+/// `at` (seconds since the epoch) as RFC 3339 UTC, or `-` when out of range.
+pub(crate) fn utc_text(at: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(at)
+        .ok()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| "-".to_owned())
 }
 
 impl Allowance {
@@ -541,6 +567,13 @@ pub struct GceSettings {
     /// (iac `install-owned-runner-toolchain.sh`). Required unless `dry_run`.
     #[serde(default)]
     pub toolchain_script_path: Option<PathBuf>,
+    /// The queen's own build as a published release asset, `{version}` filled
+    /// with its build version. A burst VM downloads it from there first,
+    /// checked against the queen binary's SHA-256, and from the queen only if
+    /// that fails: the queen's tailnet path served the 24 MB binary at ~30 KB/s
+    /// (12/08), most of a 13-16 minute boot. Empty disables it.
+    #[serde(default = "default_release_binary_url")]
+    pub(crate) release_binary_url: String,
     /// Owner caps passed to `borg drone install` on the VM.
     #[serde(default = "default_drone_max_vcpu")]
     pub(crate) drone_max_vcpu: u32,
@@ -738,6 +771,9 @@ impl BurstSettings {
         }
         if self.breaker_failures == 0 {
             return bad("breaker_failures must be at least 1");
+        }
+        if self.breaker_retry_secs < 60 {
+            return bad("breaker_retry_secs must be at least 60");
         }
         if down.idle_secs <= 0 || down.retire_margin_secs < 0 || down.provision_grace_secs <= 0 {
             return bad("scale_down needs positive idle_secs and provision_grace_secs");
@@ -1033,6 +1069,9 @@ pub struct BurstVm {
     pub(crate) ended_at: Option<i64>,
     /// When the bootstrap secrets were removed from instance metadata.
     pub(crate) scrubbed_at: Option<i64>,
+    /// First drone heartbeat, independent of the GCE metadata scrub.
+    pub(crate) enrolled_at: Option<i64>,
+    pub(crate) bootstrap_stage: Option<String>,
 }
 
 /// A burst-prefixed drone as the queen sees it.
@@ -1057,13 +1096,8 @@ pub(super) struct Observed<'a> {
     pub(super) scope_idle: &'a [ScopeIdle],
     pub(super) drones: &'a [ObservedDrone],
     pub(super) vms: &'a [BurstVm],
-    /// The enrollment circuit breaker is tripped (see [`Breaker`]): create
-    /// nothing until an operator resets it.
-    pub(super) breaker_tripped: bool,
-    /// Never-enrolled deletes the breaker still allows before it trips. A
-    /// pass whose own deletes reach it creates nothing, so the VM that trips
-    /// the breaker is not followed by another.
-    pub(super) breaker_room: u32,
+    /// Live enrollment breakers by pool. Dry runs simulate without a breaker.
+    pub(super) breakers: Option<&'a Breakers>,
 }
 
 /// Timers the rule remembers between passes, and what it decided.
@@ -1200,7 +1234,7 @@ pub struct Plan {
     /// Each pool's part, in config order.
     pools: Vec<PoolPlan>,
     /// Stable key for why a drone is or is not being created: `disabled`,
-    /// `breaker_tripped`, `no_demand`,
+    /// `breaker_tripped`, `breaker_probing`, `no_demand`,
     /// `over_budget`, `provisioning`, `at_max_drones`, `sustaining`,
     /// `no_headroom` or `create`.
     pub(super) outcome: &'static str,
@@ -1458,7 +1492,11 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 pool_retiring[i] += 1;
             }
         }
-        if !alive && age < down.provision_grace_secs && vm.draining_at.is_none() {
+        if !alive
+            && vm.enrolled_at.is_none()
+            && age < down.provision_grace_secs
+            && vm.draining_at.is_none()
+        {
             provisioning += 1;
             if let Some(i) = pool {
                 pool_provisioning[i] += 1;
@@ -1548,8 +1586,6 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
     } else {
         None
     };
-    let breaker =
-        obs.breaker_tripped || never_enrolled_deletes(&actions, &live_vms) >= obs.breaker_room;
     // Every drone that will be live, and its hourly rate, for the headroom
     // reserve; creates of earlier pools this pass are added as they are made.
     let mut planned_drones = live_vms.len();
@@ -1558,6 +1594,23 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
     let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut pool_plans = Vec::with_capacity(n_pools);
     for (i, p) in pools.iter().enumerate() {
+        let (breaker_held, probe_limit) = obs.breakers.map_or((false, None), |breakers| {
+            let breaker = breakers.get(&p.name).cloned().unwrap_or_default();
+            let failures = never_enrolled_deletes(&actions, &live_vms, p);
+            if breaker.probe_due(cfg.breaker_retry_secs, now) {
+                // A probe tests this pool. Provisioning elsewhere is independent.
+                (
+                    false,
+                    Some(usize::from(failures == 0 && pool_provisioning[i] == 0)),
+                )
+            } else {
+                (
+                    breaker.tripped()
+                        || failures >= cfg.breaker_failures.saturating_sub(breaker.failures),
+                    None,
+                )
+            }
+        });
         let up = &p.scale_up;
         let d = &demand[i];
         let pool_room = usize::try_from(p.max_drones)
@@ -1576,7 +1629,7 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 );
             }
             ("no_allowance", why.clone())
-        } else if breaker {
+        } else if breaker_held {
             (
                 "breaker_tripped",
                 "enrollment circuit breaker tripped; reset with borg queen-ctl burst reset-breaker"
@@ -1592,6 +1645,12 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             )
         } else if over_budget {
             ("over_budget", "budget spent".to_owned())
+        } else if probe_limit == Some(0) {
+            (
+                "breaker_probing",
+                "enrollment circuit breaker tripped; one probe VM at a time until a drone enrolls"
+                    .to_owned(),
+            )
         } else if pool_provisioning[i] > 0 {
             (
                 "provisioning",
@@ -1630,6 +1689,9 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             )
         } else {
             let mut n = room.min(drones_for(up, d.weighted_unmet));
+            if let Some(left) = probe_limit {
+                n = n.min(left);
+            }
             // Reserve headroom for every drone that would then be live.
             let (day, month) = (
                 cfg.budget.drone_hours_per_day,
@@ -1923,12 +1985,11 @@ pub struct NeverEnrolled {
     pub(super) zone: String,
     created_at: i64,
     pub(super) ended_at: i64,
+    pub(super) bootstrap_stage: Option<String>,
 }
 
-/// VMs in `vms` that ended within the window without ever enrolling. The
-/// queen scrubs a VM's bootstrap secrets on its drone's first live
-/// heartbeat, so an ended VM that was never scrubbed or drained never
-/// enrolled. A create that failed outright ends in the pass that made it
+/// VMs in `vms` that ended within the window without ever enrolling.
+/// A create that failed outright ends in the pass that made it
 /// (`ended_at == created_at`) and is not counted: no VM booted.
 fn never_enrolled(vms: &[BurstVm], dry_run: bool, now: i64) -> Vec<NeverEnrolled> {
     if dry_run {
@@ -1936,7 +1997,7 @@ fn never_enrolled(vms: &[BurstVm], dry_run: bool, now: i64) -> Vec<NeverEnrolled
     }
     let mut out: Vec<NeverEnrolled> = vms
         .iter()
-        .filter(|v| v.scrubbed_at.is_none() && v.draining_at.is_none())
+        .filter(|v| v.enrolled_at.is_none() && v.draining_at.is_none())
         .filter_map(|v| {
             let ended = v.ended_at?;
             (ended > v.created_at && now - ended <= NEVER_ENROLLED_WINDOW_SECS).then(|| {
@@ -1946,6 +2007,7 @@ fn never_enrolled(vms: &[BurstVm], dry_run: bool, now: i64) -> Vec<NeverEnrolled
                     zone: v.zone.clone(),
                     created_at: v.created_at,
                     ended_at: ended,
+                    bootstrap_stage: v.bootstrap_stage.clone(),
                 }
             })
         })
@@ -1959,11 +2021,15 @@ fn never_enrolled(vms: &[BurstVm], dry_run: bool, now: i64) -> Vec<NeverEnrolled
 /// A burst VM that the queen deletes because its drone never heartbeated
 /// within `provision_grace_secs` is a failed enrollment. After
 /// `breaker_failures` consecutive failures the breaker trips: the burst rule
-/// creates nothing more (outcome `breaker_tripped`) until an operator resets
-/// it through the control API, which is audited. A drone's first heartbeat
-/// (the queen scrubs its bootstrap secrets) is a success and sets the count
-/// back to zero; it does not untrip a tripped breaker. On 2026-10-27..30 every
-/// burst VM crashed at boot and the queen kept creating them for three days.
+/// creates nothing for that pool (outcome `breaker_tripped`) for `breaker_retry_secs`, then
+/// lets one probe VM through (outcome `breaker_probing` while it provisions).
+/// A drone's first heartbeat sets this pool's count back to zero and closes
+/// its breaker. A probe that never enrolls restarts the wait, so a broken image costs one VM's
+/// grace period per `breaker_retry_secs`. An operator can still close it
+/// early through the audited control API. On 2026-10-27..30 every burst VM
+/// crashed at boot and the queen kept creating them for three days; on
+/// 2026-12-07 two intermittent misses held a breaker that needed a manual
+/// reset shut for 8.5 hours while main CI starved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Breaker {
     /// Consecutive failed enrollments since the last success or reset.
@@ -1973,20 +2039,43 @@ pub struct Breaker {
     pub(super) reason: Option<String>,
 }
 
+pub(crate) type Breakers = BTreeMap<String, Breaker>;
+
+/// The legacy aggregate reports the most recently tripped active pool, or
+/// the highest failure count if every pool is closed.
+pub(crate) fn breaker_summary(breakers: &Breakers) -> Breaker {
+    breakers
+        .values()
+        .max_by_key(|b| (b.tripped_at, b.failures))
+        .cloned()
+        .unwrap_or_default()
+}
+
 impl Breaker {
     pub(super) fn tripped(&self) -> bool {
         self.tripped_at.is_some()
+    }
+
+    /// When a tripped breaker next lets a probe VM through.
+    pub(crate) fn next_probe_at(&self, retry_secs: i64) -> Option<i64> {
+        self.tripped_at.map(|t| t.saturating_add(retry_secs))
+    }
+
+    /// Tripped, and `retry_secs` have passed since it tripped or since the
+    /// last probe failed.
+    pub(super) fn probe_due(&self, retry_secs: i64, now: i64) -> bool {
+        self.next_probe_at(retry_secs).is_some_and(|at| now >= at)
     }
 }
 
 /// Deletes in `actions` of VMs that never enrolled: what [`update_breaker`]
 /// will count as failures once they are carried out.
-fn never_enrolled_deletes(actions: &[Action], live_vms: &[&BurstVm]) -> u32 {
+fn never_enrolled_deletes(actions: &[Action], live_vms: &[&BurstVm], pool: &Pool) -> u32 {
     let n = actions
         .iter()
         .filter(|a| {
-            matches!(a, Action::Delete { drone, .. } if live_vms.iter().any(|v| {
-                &v.drone == drone && v.scrubbed_at.is_none() && v.draining_at.is_none()
+            matches!(a, Action::Delete { drone, .. } if pool.owns(drone) && live_vms.iter().any(|v| {
+                &v.drone == drone && v.enrolled_at.is_none() && v.draining_at.is_none()
             }))
         })
         .count();
@@ -1995,10 +2084,13 @@ fn never_enrolled_deletes(actions: &[Action], live_vms: &[&BurstVm]) -> u32 {
 
 /// Fold one live pass into the breaker. `before` is the VM list the pass
 /// started from and `after` the list once its actions were carried out; a
-/// failure is a VM deleted this pass as never enrolled (no scrub, no drain),
-/// a success a VM scrubbed this pass. Returns whether this pass tripped it.
+/// failure is a VM deleted this pass as never enrolled (no heartbeat, no drain),
+/// a success a first heartbeat. A success closes a tripped breaker; a
+/// failure while tripped (a probe that never enrolled) restarts its wait.
+/// Returns whether this pass tripped it or re-tripped it.
 pub(super) fn update_breaker(
     b: &mut Breaker,
+    pool: &Pool,
     threshold: u32,
     before: &[BurstVm],
     after: &[BurstVm],
@@ -2006,27 +2098,33 @@ pub(super) fn update_breaker(
 ) -> bool {
     let was = |drone: &str| before.iter().find(|v| v.drone == drone);
     if after.iter().any(|v| {
-        v.scrubbed_at == Some(now) && was(&v.drone).is_some_and(|o| o.scrubbed_at.is_none())
+        pool.owns(&v.drone)
+            && v.enrolled_at.is_some()
+            && was(&v.drone).is_some_and(|o| o.enrolled_at.is_none())
     }) {
         b.failures = 0;
+        b.tripped_at = None;
+        b.reason = None;
     }
     let mut tripped_now = false;
     for v in after.iter().filter(|v| {
-        v.ended_at == Some(now)
+        pool.owns(&v.drone)
+            && v.ended_at == Some(now)
             && v.created_at < now
-            && v.scrubbed_at.is_none()
+            && v.enrolled_at.is_none()
             && v.draining_at.is_none()
             && was(&v.drone).is_some_and(|o| o.ended_at.is_none())
     }) {
         b.failures = b.failures.saturating_add(1);
-        if !b.tripped() && b.failures >= threshold {
+        if b.failures >= threshold {
             b.tripped_at = Some(now);
             b.reason = Some(format!(
-                "{} consecutive burst VMs never enrolled (last: {} in {}, created {}s before it was deleted)",
+                "{} consecutive burst VMs never enrolled (last: {} in {}, deleted after {}s, bootstrap: {})",
                 b.failures,
                 v.vm,
                 v.zone,
-                now - v.created_at
+                now - v.created_at,
+                v.bootstrap_stage.as_deref().unwrap_or("unavailable")
             ));
             tripped_now = true;
         }
@@ -2178,6 +2276,8 @@ pub(super) fn new_vm(drone: String, vm: String, zone: String, now: i64) -> Burst
         draining_at: None,
         ended_at: None,
         scrubbed_at: None,
+        enrolled_at: None,
+        bootstrap_stage: None,
     }
 }
 

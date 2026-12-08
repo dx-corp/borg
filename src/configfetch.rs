@@ -111,6 +111,11 @@ pub async fn fetch(
 /// `.toml`, else JSON). The queen rejects unknown keys, so a config written
 /// for a newer borg would stop an older queen at its next start; a rejected
 /// fetch leaves `out` as it was and is an error.
+///
+/// A `path` ending in `.sh` is a script the queen serves (the burst toolchain
+/// installer, `burst.gce.toolchain_script_path`): it must be UTF-8, start with
+/// a `#!` line and be at least [`MIN_SCRIPT_BYTES`], so an empty or truncated
+/// fetch never replaces a working script.
 pub fn write_validated(
     out: &Path,
     path: &str,
@@ -118,6 +123,7 @@ pub fn write_validated(
     bytes: &[u8],
 ) -> Result<(), FetchError> {
     let parsed = match std::str::from_utf8(bytes) {
+        Ok(text) if path.ends_with(".sh") => check_script(text),
         Ok(text) if path.ends_with(".toml") => QueenConfig::from_toml(text).map(drop),
         Ok(text) => QueenConfig::from_json(text).map(drop),
         Err(e) => Err(crate::config::ConfigError::Invalid(format!(
@@ -133,6 +139,23 @@ pub fn write_validated(
         out: out.to_owned(),
         source,
     })
+}
+
+/// The smallest script [`write_validated`] accepts.
+pub const MIN_SCRIPT_BYTES: usize = 1024;
+
+fn check_script(text: &str) -> Result<(), crate::config::ConfigError> {
+    let invalid = |why: String| Err(crate::config::ConfigError::Invalid(why));
+    if text.len() < MIN_SCRIPT_BYTES {
+        return invalid(format!(
+            "script is {} bytes, under the {MIN_SCRIPT_BYTES}-byte floor",
+            text.len()
+        ));
+    }
+    if !text.starts_with("#!") {
+        return invalid("script does not start with a #! line".to_owned());
+    }
+    Ok(())
 }
 
 /// Write `bytes` to `out` atomically (temporary file, then rename), 0644.

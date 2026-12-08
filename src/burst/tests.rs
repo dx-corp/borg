@@ -24,15 +24,12 @@ fn unmet(class: Class, scope: Scope, count: u32) -> Unmet {
 }
 
 fn vm(drone: &str, zone: &str, created_at: i64) -> BurstVm {
-    BurstVm {
-        drone: drone.to_owned(),
-        vm: drone.replace("gcp", "borg"),
-        zone: zone.to_owned(),
+    new_vm(
+        drone.to_owned(),
+        drone.replace("gcp", "borg"),
+        zone.to_owned(),
         created_at,
-        draining_at: None,
-        ended_at: None,
-        scrubbed_at: None,
-    }
+    )
 }
 
 const TEMPLATE: &str = "projects/p/global/instanceTemplates/borg-burst-v1";
@@ -76,8 +73,7 @@ fn run(
             scope_idle: &[],
             drones,
             vms,
-            breaker_tripped: false,
-            breaker_room: u32::MAX,
+            breakers: None,
         },
     )
 }
@@ -574,8 +570,7 @@ fn free_slots_absorb_queued_jobs_before_they_count() {
                 scope_idle: &[],
                 drones: &[],
                 vms: &[],
-                breaker_tripped: false,
-                breaker_room: u32::MAX,
+                breakers: None,
             },
         )
     };
@@ -614,8 +609,7 @@ fn a_full_medium_lane_with_two_free_slots_still_bursts() {
             scope_idle: &[],
             drones: &[],
             vms: &[],
-            breaker_tripped: false,
-            breaker_room: u32::MAX,
+            breakers: None,
         },
     );
     // The two free slots absorb two pr jobs: 19*3 + 11*1.
@@ -659,8 +653,7 @@ fn idle_slots_only_absorb_jobs_of_scopes_their_drones_admit() {
                 scope_idle,
                 drones: &[],
                 vms: &[],
-                breaker_tripped: false,
-                breaker_room: u32::MAX,
+                breakers: None,
             },
         )
     };
@@ -910,6 +903,7 @@ fn never_enrolled_lists_only_vms_that_ended_without_a_heartbeat() {
         BurstVm {
             ended_at: Some(now - 300),
             scrubbed_at: Some(now - 3000),
+            enrolled_at: Some(now - 3000),
             ..vm("gcp-burst-b", "us-central1-a", now - 4000)
         },
         // Drained and deleted normally: not listed.
@@ -945,6 +939,7 @@ fn never_enrolled_lists_only_vms_that_ended_without_a_heartbeat() {
             zone: "us-central1-b".to_owned(),
             created_at: now - 2100,
             ended_at: now - 600,
+            bootstrap_stage: None,
         }]
     );
     assert!(never_enrolled(&vms, true, now).is_empty());
@@ -1318,8 +1313,7 @@ fn run_pinned(
             scope_idle: &[],
             drones: &[],
             vms,
-            breaker_tripped: false,
-            breaker_room: u32::MAX,
+            breakers: None,
         },
     )
 }
@@ -1650,8 +1644,7 @@ fn ordered_zones_take_the_first_zone_until_it_fails() {
         scope_idle: &[],
         drones: &drones,
         vms: &vms,
-        breaker_tripped: false,
-        breaker_room: u32::MAX,
+        breakers: None,
     };
     plan(&c, &mut st, &obs(T0));
     let p = plan(&c, &mut st, &obs(T0 + 600));
@@ -1950,4 +1943,183 @@ fn a_temporary_budget_above_the_ceilings_keeps_the_config_valid() {
     block["budget"]["drone_hours_per_day"] = serde_json::json!(25.0);
     let c: BurstSettings = serde_json::from_value(block).unwrap();
     assert!(c.validate().unwrap_err().contains("ceilings"));
+}
+
+fn creates_in(p: &Plan) -> usize {
+    p.actions
+        .iter()
+        .filter(|a| matches!(a, Action::Create { .. }))
+        .count()
+}
+
+/// Sustained heavy demand planned with the breaker in the given state.
+fn plan_breaker(tripped: bool, probe: bool, vms: &[BurstVm]) -> Plan {
+    let c = cfg();
+    let mut breakers = Breakers::new();
+    if tripped || probe {
+        let tripped_at = if probe { T0 - c.breaker_retry_secs } else { T0 };
+        breakers.insert(
+            c.pools()[0].name.clone(),
+            Breaker {
+                tripped_at: Some(tripped_at),
+                failures: c.breaker_failures,
+                reason: None,
+            },
+        );
+    }
+    let mut st = BurstState::default();
+    // 150 weighted: three drones' worth when nothing holds them back.
+    let need = [unmet(Class::Heavy, Scope::Main, 50)];
+    let obs = |now| Observed {
+        now,
+        unmet: &need,
+        pinned: &[],
+        idle: &[],
+        scope_idle: &[],
+        drones: &[],
+        vms,
+        breakers: Some(&breakers),
+    };
+    plan(&c, &mut st, &obs(T0));
+    plan(&c, &mut st, &obs(T0 + 600))
+}
+
+#[test]
+fn a_due_probe_creates_exactly_one_vm() {
+    // Closed, the same demand wants several drones.
+    assert_eq!(creates_in(&plan_breaker(false, false, &[])), 3);
+    let held = plan_breaker(true, false, &[]);
+    assert_eq!(creates_in(&held), 0);
+    assert_eq!(held.outcome, "breaker_tripped");
+    let probe = plan_breaker(false, true, &[]);
+    assert_eq!(creates_in(&probe), 1, "{:?}", probe.actions);
+    assert_eq!(probe.outcome, "create");
+}
+
+#[test]
+fn a_probe_waits_while_a_vm_is_provisioning() {
+    let p = plan_breaker(false, true, &[vm("gcp-burst-a", "us-central1-a", T0 + 300)]);
+    assert_eq!(creates_in(&p), 0, "{:?}", p.actions);
+    assert_eq!(p.outcome, "breaker_probing");
+}
+
+#[test]
+fn a_light_failure_leaves_shared_and_deploy_capacity_available() {
+    let c = pools_cfg();
+    let need = [
+        unmet(Class::Heavy, Scope::Main, 9),
+        unmet(Class::Light, Scope::Pr, 9),
+        unmet(Class::Light, Scope::Deploy, 1),
+    ];
+    let vms = [vm("gcp-light-bad", "us-central1-a", T0 - 1500)];
+    let breakers = Breakers::from([(
+        "light".to_owned(),
+        Breaker {
+            failures: c.breaker_failures - 1,
+            ..Breaker::default()
+        },
+    )]);
+    let mut st = BurstState::default();
+    let obs = |now| Observed {
+        now,
+        unmet: &need,
+        pinned: &[],
+        idle: &[],
+        scope_idle: &[],
+        drones: &[],
+        vms: &vms,
+        breakers: Some(&breakers),
+    };
+    plan(&c, &mut st, &obs(T0));
+    let p = plan(&c, &mut st, &obs(T0 + 600));
+    assert_eq!(p.pools[1].outcome, "breaker_tripped");
+    assert_eq!(
+        created(&p),
+        [("shared", "us-central1-a"), ("deploy", "us-central1-a")]
+    );
+}
+
+#[test]
+fn shared_enrollment_cannot_close_the_light_breaker_or_block_its_probe() {
+    let c = pools_cfg();
+    let light = c.pools().remove(1);
+    let mut open = Breaker {
+        tripped_at: Some(T0 - c.breaker_retry_secs),
+        failures: c.breaker_failures,
+        reason: None,
+    };
+    let shared = vm("gcp-burst-shared", "us-central1-a", T0);
+    let ready = BurstVm {
+        enrolled_at: Some(T0 + 600),
+        ..shared.clone()
+    };
+    assert!(!update_breaker(
+        &mut open,
+        &light,
+        c.breaker_failures,
+        std::slice::from_ref(&shared),
+        &[ready],
+        T0 + 600
+    ));
+    assert!(open.tripped());
+
+    let need = [unmet(Class::Light, Scope::Pr, 9)];
+    let breakers = Breakers::from([("light".to_owned(), open)]);
+    let mut st = BurstState::default();
+    let vms = [shared];
+    let obs = |now| Observed {
+        now,
+        unmet: &need,
+        pinned: &[],
+        idle: &[],
+        scope_idle: &[],
+        drones: &[],
+        vms: &vms,
+        breakers: Some(&breakers),
+    };
+    plan(&c, &mut st, &obs(T0));
+    assert_eq!(
+        created(&plan(&c, &mut st, &obs(T0 + 600))),
+        [("light", "us-central1-a")]
+    );
+}
+
+#[test]
+fn an_enrollment_closes_a_tripped_breaker_and_a_failed_probe_rearms_it() {
+    let pool = cfg().pools().remove(0);
+    let mut b = Breaker {
+        failures: 2,
+        tripped_at: Some(T0),
+        reason: Some("2 consecutive burst VMs never enrolled".to_owned()),
+    };
+    assert!(!b.probe_due(3600, T0 + 3599));
+    assert!(b.probe_due(3600, T0 + 3600));
+    assert_eq!(b.next_probe_at(3600), Some(T0 + 3600));
+
+    // The probe never enrolls: deleted unscrubbed, the wait restarts.
+    let now = T0 + 3600 + 1500;
+    let probe = vm("gcp-burst-p", "us-central1-a", T0 + 3600);
+    let mut ended = probe.clone();
+    ended.ended_at = Some(now);
+    assert!(update_breaker(&mut b, &pool, 2, &[probe], &[ended], now));
+    assert_eq!(b.tripped_at, Some(now));
+    assert_eq!(b.failures, 3);
+    assert!(!b.probe_due(3600, now + 60));
+
+    // The next probe enrolls: the breaker closes even before GCE scrubs it.
+    let later = now + 3600 + 300;
+    let probe = vm("gcp-burst-q", "us-central1-a", now + 3600);
+    let mut scrubbed = probe.clone();
+    scrubbed.enrolled_at = Some(later);
+    assert!(!update_breaker(
+        &mut b,
+        &pool,
+        2,
+        &[probe],
+        &[scrubbed],
+        later
+    ));
+    assert!(!b.tripped());
+    assert_eq!(b.failures, 0);
+    assert_eq!(b.reason, None);
 }

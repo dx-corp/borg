@@ -19,7 +19,7 @@ use crate::allocator::{
     Reservation, allocate_reserved,
 };
 use crate::burst::PinnedUnmet;
-use crate::classes::{Class, Classes, is_resource_label, parse_disk_label, parse_mem_label};
+use crate::classes::{Class, Classes, Scope, is_resource_label, parse_disk_label, parse_mem_label};
 use crate::github::QueuedJob;
 
 use super::coverage::PinnedPromotion;
@@ -169,6 +169,102 @@ pub(super) fn place<Q, F>(
         }));
     }
     (grants, decisions, unmet, promote)
+}
+
+/// How long a main job pinned to labelled drones may wait before one of
+/// those drones is held for it.
+pub(super) const HOLD_AFTER_SECS: i64 = 30 * 60;
+
+/// Hold a drone for each pinned group whose main job has waited
+/// [`HOLD_AFTER_SECS`] with no runner minted for it. Run after [`place`] and
+/// before class demand: the held drone takes no class this pass (its
+/// `blocked_classes` is every class), so its room is not refilled with other
+/// work as its leases finish, and the next pinned pass places the job on it
+/// once it fits. Without this, the rust Hawk partition (`cgroup-host-ns`,
+/// `borg-mem-18g`) queued for over three hours on 2026-12-08 behind smaller
+/// leases on its three carriers, and held the main platform-ci run with it.
+///
+/// The drone held is the largest the group's jobs can run on (by memory
+/// budget, then vCPU, then name, so the choice is stable across passes): it
+/// frees the room soonest. A group a pending or held lease already covers,
+/// such as one [`place`] granted this pass, is not held for. Returns the
+/// holds as reservations, for `/status` and unit placement.
+pub(super) fn hold(
+    groups: &BTreeMap<PinKey, PinnedGroup>,
+    input: &mut AllocatorInput,
+    now: OffsetDateTime,
+) -> Vec<Reservation> {
+    let mut holds: Vec<Reservation> = Vec::new();
+    for group in groups.values() {
+        let Some(class) = group
+            .jobs
+            .iter()
+            .filter(|j| (now - j.created_at).whole_seconds() >= HOLD_AFTER_SECS)
+            .filter_map(|j| j.labels.iter().find_map(|l| input.classes.parse_label(l)))
+            .filter(|&(_, scope)| scope == Scope::Main)
+            .map(|(class, _)| class)
+            .max()
+        else {
+            continue;
+        };
+        let mem_need = group.mem_gib.map(|gib| gib << 10);
+        let covered = input.leases.iter().any(|l| {
+            group.drones.contains(&l.drone_id)
+                && matches!(l.state, LeaseState::Pending | LeaseState::Held)
+                && l.scope == Scope::Main
+                && l.class == class
+                && (mem_need.is_none() || l.mem_floor_mib == mem_need)
+        });
+        if covered {
+            continue;
+        }
+        let spec = input.classes.spec(class);
+        let target = input
+            .drones
+            .iter()
+            .filter(|d| {
+                group.drones.contains(&d.id)
+                    && d.accepting
+                    && d.trust.admits(Scope::Main)
+                    && !d.blocked_classes.contains(&class)
+                    && d.vcpu >= spec.vcpu
+                    && d.mem_mib >= mem_need.unwrap_or(spec.mem_mib)
+            })
+            .max_by(|a, b| {
+                (a.mem_mib, a.vcpu)
+                    .cmp(&(b.mem_mib, b.vcpu))
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .map(|d| d.id.clone());
+        let Some(id) = target else { continue };
+        if let Some(d) = input.drones.iter_mut().find(|d| d.id == id) {
+            d.blocked_classes = Class::ALL.to_vec();
+        }
+        tracing::info!(
+            "pinned hold: {id} held for {} ({class:?} main, waited over {HOLD_AFTER_SECS}s)",
+            describe_key(&group.wants, &group.mem_labels, &group.disk_labels),
+        );
+        holds.push(Reservation {
+            drone_id: id,
+            class,
+            scope: Scope::Main,
+        });
+    }
+    holds
+}
+
+fn describe_key(
+    wants: &BTreeSet<String>,
+    mem: &BTreeSet<String>,
+    disk: &BTreeSet<String>,
+) -> String {
+    let all: Vec<&str> = wants
+        .iter()
+        .chain(mem)
+        .chain(disk)
+        .map(String::as_str)
+        .collect();
+    format!("[{}]", all.join(","))
 }
 
 /// What [`place`] grants, decides, leaves unmet and promotes.
@@ -343,6 +439,7 @@ mod tests {
             workflow_id: None,
             id,
             repo: "dx-corp/mono".to_owned(),
+            run_id: 0,
             name: format!("job {id}"),
             labels: labels.iter().map(|l| (*l).to_owned()).collect(),
             created_at: OffsetDateTime::UNIX_EPOCH,
@@ -493,6 +590,122 @@ mod tests {
         let (mut grants, _, unmet, _) = place(&groups, &mut input, &[], summarize);
         grants.extend(allocate_reserved(&input, &[]).grants);
         (grants, unmet)
+    }
+
+    fn hold_input(
+        drones: Vec<crate::allocator::DroneState>,
+        leases: Vec<ActiveLease>,
+    ) -> AllocatorInput {
+        AllocatorInput {
+            classes: Classes::default(),
+            demand: Vec::new(),
+            drones,
+            leases,
+            warm_floors: Vec::new(),
+            queue_ages: Vec::new(),
+            served: Vec::new(),
+            starvation_after_secs: None,
+            weights: crate::bid::ScoreWeights::default(),
+            admission: None,
+            pr_turn: crate::allocator::PrTurn::default(),
+            larger_hold: crate::allocator::LargerHold::default(),
+            mint_mem_mib: Default::default(),
+            mint_fit: Default::default(),
+        }
+    }
+
+    /// The 2026-12-08 shape: the rust Hawk partition asks for
+    /// `cgroup-host-ns` and `borg-mem-18g`, carried by a small and a large
+    /// drone, and has waited past the hold threshold.
+    fn hawk_fleet() -> (
+        Vec<QueuedJob>,
+        BTreeMap<PinKey, PinnedGroup>,
+        Vec<crate::allocator::DroneState>,
+    ) {
+        let jobs = vec![job(1, &["borg-ci-heavy", "cgroup-host-ns", "borg-mem-18g"])];
+        let extra: HashMap<String, Vec<String>> = [
+            ("small".to_owned(), vec!["cgroup-host-ns".to_owned()]),
+            ("big".to_owned(), vec!["cgroup-host-ns".to_owned()]),
+            ("plain".to_owned(), Vec::new()),
+        ]
+        .into();
+        let (_, groups) = split(&jobs, &Classes::default(), &extra, &[]);
+        let mut big = drone("big", 200);
+        big.mem_mib = 122_880;
+        let drones = vec![drone("small", 200), big, drone("plain", 200)];
+        (jobs, groups, drones)
+    }
+
+    fn after(secs: i64) -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(secs)
+    }
+
+    #[test]
+    fn a_main_job_pinned_past_the_threshold_holds_the_largest_carrier_from_class_work() {
+        let (_, groups, drones) = hawk_fleet();
+        let mut input = hold_input(drones, Vec::new());
+        let holds = hold(&groups, &mut input, after(HOLD_AFTER_SECS));
+        assert_eq!(
+            holds,
+            [Reservation {
+                drone_id: "big".into(),
+                class: Class::Heavy,
+                scope: Scope::Main,
+            }]
+        );
+        let blocked = |id: &str| {
+            input
+                .drones
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap()
+                .blocked_classes
+                .clone()
+        };
+        assert_eq!(blocked("big"), Class::ALL.to_vec());
+        assert!(blocked("small").is_empty());
+        assert!(blocked("plain").is_empty());
+        // The class pass hands the held drone no smaller work: light main
+        // demand lands only on the other drones.
+        input.demand = vec![Demand {
+            class: Class::Light,
+            scope: Scope::Main,
+            count: 6,
+        }];
+        let grants = allocate_reserved(&input, &[]).grants;
+        assert!(!grants.is_empty());
+        assert!(grants.iter().all(|g| g.drone_id != "big"), "{grants:?}");
+    }
+
+    #[test]
+    fn no_hold_before_the_threshold_for_pull_requests_or_when_a_runner_covers_the_job() {
+        let (_, groups, drones) = hawk_fleet();
+        // Younger than the threshold.
+        let mut input = hold_input(drones.clone(), Vec::new());
+        assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS - 1)).is_empty());
+        assert!(input.drones.iter().all(|d| d.blocked_classes.is_empty()));
+        // A runner minted for it (pending, with its memory floor) covers it.
+        let pending = ActiveLease {
+            drone_id: "small".into(),
+            class: Class::Heavy,
+            scope: Scope::Main,
+            state: LeaseState::Pending,
+            disk_mib: None,
+            mem_mib: Some(18 << 10),
+            mem_floor_mib: Some(18 << 10),
+        };
+        let mut input = hold_input(drones.clone(), vec![pending]);
+        assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS)).is_empty());
+        // Pull-request work never holds a drone.
+        let pr = [job(
+            2,
+            &["borg-ci-heavy-pr", "cgroup-host-ns", "borg-mem-18g"],
+        )];
+        let extra: HashMap<String, Vec<String>> =
+            [("big".to_owned(), vec!["cgroup-host-ns".to_owned()])].into();
+        let (_, pr_groups) = split(&pr, &Classes::default(), &extra, &[]);
+        let mut input = hold_input(drones, Vec::new());
+        assert!(hold(&pr_groups, &mut input, after(10 * HOLD_AFTER_SECS)).is_empty());
     }
 
     #[test]

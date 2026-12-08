@@ -114,3 +114,27 @@ fn a_fetched_config_this_binary_rejects_is_not_written() {
     // No temporary file is left behind by a refusal.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn a_fetched_script_must_be_a_real_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("toolchain.sh");
+    let path = "scripts/install-owned-runner-toolchain.sh";
+    let good = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\n{}",
+        "# pinned\n".repeat(200)
+    );
+    borg::configfetch::write_validated(&out, path, "main", good.as_bytes()).unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), good);
+    // Empty, truncated, or not a script (an HTML error page): refused, and
+    // the script already in place is kept.
+    let html = format!("<html>{}</html>", " ".repeat(2000));
+    for bad in [&b""[..], &b"#!/bin/bash\n"[..], html.as_bytes()] {
+        let err = borg::configfetch::write_validated(&out, path, "main", bad).unwrap_err();
+        assert!(
+            matches!(err, borg::configfetch::FetchError::Rejected { .. }),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), good);
+    }
+}

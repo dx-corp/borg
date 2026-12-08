@@ -23,6 +23,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+mod burst;
 mod handoff;
 mod job_memory;
 mod sanitize;
@@ -391,7 +392,13 @@ async fn explain(
         .store()
         .placement_history(kind, &key, client.as_deref())
         .await?;
-    Ok(Json(Explanation::new(query.key, history)))
+    let mut report = Explanation::new(query.key, history);
+    if kind == PlacementKind::Runner {
+        report.burst_breaker = crate::control::breaker_view(&queen)
+            .await?
+            .and_then(|b| b.tripped_line());
+    }
+    Ok(Json(report))
 }
 
 /// Check the control API bearer token. 404 when the API is not configured.
@@ -475,20 +482,15 @@ async fn control_reset_breaker(
     authenticate_control(&queen, &headers)?;
     let r: crate::control::BreakerReset = serde_json::from_slice(&body)
         .map_err(|e| ApiError::BadRequest(format!("bad request body: {e}")))?;
-    if !queen
-        .config()
-        .burst
-        .as_ref()
-        .is_some_and(crate::burst::BurstSettings::provisions)
-    {
+    let Some(cfg) = queen.config().burst.as_ref().filter(|b| b.provisions()) else {
         return Err(ApiError::NotFound);
-    }
+    };
     let (actor, reason) =
         crate::control::check_actor_reason(&r.actor, &r.reason).map_err(ApiError::BadRequest)?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let old = queen
         .store()
-        .reset_burst_breaker(actor, reason, now)
+        .reset_burst_breaker(&cfg.pools(), actor, reason, now)
         .await?;
     tracing::info!(
         "control: burst.breaker reset by {actor} ({reason}); was tripped={} failures={}",
@@ -1125,6 +1127,9 @@ pub struct Status {
     pub unmet_placeable: Vec<Unmet>,
     /// Drones held back for starving demand.
     pub reserved_for: Vec<Reservation>,
+    /// Main and deploy jobs queued past `capacity_alarm.job_wait_secs`,
+    /// longest first, pinned or not (`job_stuck`).
+    pub stuck_jobs: Vec<crate::queen::StuckJob>,
     /// Static (non-borg) runners GitHub reports offline: they stopped
     /// heartbeating and take no jobs.
     static_runners_offline: Vec<crate::queen::OfflineRunner>,
@@ -1552,13 +1557,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         )),
         None => None,
     };
-    let burst_breaker = match cfg.burst.as_ref().filter(|b| b.provisions()) {
-        Some(b) => Some(crate::control::BreakerView::new(
-            &queen.store().burst_breaker().await?.0,
-            b.breaker_failures,
-        )),
-        None => None,
-    };
+    let burst_breaker = crate::control::breaker_view(queen).await?;
     let mut rollout = RolloutStatus {
         target_version: queen.rollout_target(),
         gate: snap.rollout.clone(),
@@ -1586,6 +1585,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         unmet: snap.unmet,
         unmet_placeable: snap.unmet_placeable,
         reserved_for: snap.reserved_for,
+        stuck_jobs: snap.stuck_jobs,
         static_runners_offline: snap.static_offline,
         burst: snap.burst,
         burst_control,
@@ -1895,6 +1895,20 @@ pub fn render_metrics(status: &Status) -> String {
             .collect(),
     );
     gauge(
+        "borg_stuck_jobs",
+        "Main and deploy jobs queued past capacity_alarm.job_wait_secs (job_stuck), pinned or not.",
+        [Scope::Main, Scope::Deploy]
+            .into_iter()
+            .map(|sc| {
+                let n = status.stuck_jobs.iter().filter(|j| j.scope == sc).count();
+                (
+                    format!("scope=\"{}\"", sc.as_str()),
+                    f64::from(u32::try_from(n).unwrap_or(u32::MAX)),
+                )
+            })
+            .collect(),
+    );
+    gauge(
         "borg_deploy_live_drones",
         "Fresh accepting drones that admit deploy jobs; deploy jobs queue forever at 0.",
         vec![(
@@ -1969,21 +1983,7 @@ pub fn render_metrics(status: &Status) -> String {
             .collect(),
     );
     if let Some(br) = &status.burst_breaker {
-        gauge(
-            "borg_burst_breaker_tripped",
-            "1 while the burst enrollment circuit breaker is tripped: no burst VM is created until an operator resets it.",
-            vec![(String::new(), f64::from(u8::from(br.tripped)))],
-        );
-        gauge(
-            "borg_burst_breaker_failures",
-            "Consecutive burst VMs that never enrolled since the last enrollment or reset.",
-            vec![(String::new(), f64::from(br.failures))],
-        );
-        gauge(
-            "borg_burst_breaker_threshold",
-            "Consecutive never-enrolled burst VMs that trip the breaker.",
-            vec![(String::new(), f64::from(br.threshold))],
-        );
+        burst::breaker_metrics(br, &mut gauge, num);
     }
     if let Some(b) = &status.burst {
         gauge(
@@ -1994,10 +1994,11 @@ pub fn render_metrics(status: &Status) -> String {
                 .map(|n| {
                     (
                         format!(
-                            "drone=\"{}\",vm=\"{}\",zone=\"{}\"",
+                            "drone=\"{}\",vm=\"{}\",zone=\"{}\",bootstrap_stage=\"{}\"",
                             label_value(&n.drone),
                             label_value(&n.vm),
-                            label_value(&n.zone)
+                            label_value(&n.zone),
+                            label_value(n.bootstrap_stage.as_deref().unwrap_or("unavailable"))
                         ),
                         num(n.ended_at),
                     )

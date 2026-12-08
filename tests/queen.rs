@@ -1317,7 +1317,10 @@ async fn terminal_unusable_or_deleted_jobs_are_not_retried() {
         let lease = h.queen.store().lease(&id).await.unwrap().unwrap();
         h.state().jobs = vec![running_feedback_job(&lease, 82)];
         h.tick().await;
+        // The run leaves the listings and its jobs listing is gone, so only
+        // the job lookup can say how the job ended.
         h.state().queued_runs.clear();
+        h.state().jobs_fail_runs.insert(1, 404);
         if deleted {
             h.state().jobs.clear();
         } else {
@@ -1388,6 +1391,7 @@ async fn a_timed_out_feedback_lookup_is_bounded_and_retried_later() {
     h.tick().await;
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
     h.state().queued_runs.clear();
+    h.state().jobs_fail_runs.insert(1, 404);
     h.state().job_gate = Some(gate.clone());
     tokio::time::timeout(std::time::Duration::from_secs(3), h.tick())
         .await
@@ -2126,4 +2130,54 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
         .unwrap();
     assert!(result.status().is_success());
     standby.kill().await.unwrap();
+}
+
+/// Jobs the queen counts as queued, from `/status`.
+async fn queued_total(h: &Harness) -> u64 {
+    h.status().await["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["queued"].as_u64().unwrap())
+        .sum()
+}
+
+#[tokio::test]
+async fn a_run_seen_with_a_queued_job_stays_polled_when_the_run_listings_drop_it() {
+    let h = Harness::start(json!({})).await;
+    let token = h.enroll("d1").await;
+    h.heartbeat(&token, &[]).await;
+    // Queued an hour and a minute: past `capacity_alarm.job_wait_secs`.
+    h.queue_job(1, "borg-ci-heavy", 3660);
+    h.tick().await;
+    assert_eq!(queued_total(&h).await, 1);
+    let stuck = h.status().await["stuck_jobs"].clone();
+    assert_eq!(stuck.as_array().unwrap().len(), 1, "{stuck}");
+    assert_eq!(stuck[0]["job_id"], 1);
+    assert!(
+        h.metrics()
+            .await
+            .contains("borg_stuck_jobs{scope=\"main\"} 1")
+    );
+
+    // GitHub's status-filtered listings leave the run out (and it is too old
+    // for the newest unfiltered page): the job is still queued and counted.
+    h.state().queued_runs.clear();
+    h.tick().await;
+    assert_eq!(queued_total(&h).await, 1, "dropped from demand");
+    assert_eq!(h.status().await["stuck_jobs"].as_array().unwrap().len(), 1);
+
+    // A remembered run GitHub no longer serves is skipped without failing the
+    // tick, and forgotten.
+    h.state().jobs_fail_runs.insert(1, 404);
+    h.tick().await;
+    assert_eq!(queued_total(&h).await, 0);
+    h.state().jobs_fail_runs.clear();
+    h.tick().await;
+    assert_eq!(queued_total(&h).await, 0, "a forgotten run is not polled");
+    assert!(
+        h.metrics()
+            .await
+            .contains("borg_stuck_jobs{scope=\"main\"} 0")
+    );
 }

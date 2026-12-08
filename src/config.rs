@@ -341,6 +341,9 @@ pub struct CapacityAlarmSettings {
     pub(crate) classes: Vec<Class>,
     pub(crate) max_slots: u32,
     pub(crate) after_secs: i64,
+    /// A main or deploy job queued this long raises `job_stuck`, naming the
+    /// job, whatever class demand says; 0 turns it off.
+    pub(crate) job_wait_secs: i64,
 }
 
 impl Default for CapacityAlarmSettings {
@@ -350,6 +353,7 @@ impl Default for CapacityAlarmSettings {
             classes: vec![Class::Heavy, Class::Medium],
             max_slots: 2,
             after_secs: 600,
+            job_wait_secs: 3600,
         }
     }
 }

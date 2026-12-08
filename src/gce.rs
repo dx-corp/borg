@@ -329,6 +329,22 @@ impl GceClient {
         }
     }
 
+    /// Read the startup marker before deletion makes the serial buffer
+    /// unavailable. Keep the raw console out of the Queen's logs and status.
+    pub(crate) async fn bootstrap_stage(
+        &self,
+        zone: &str,
+        vm: &str,
+    ) -> Result<Option<String>, GceError> {
+        let path = self.zone_path(zone, &format!("instances/{vm}/serialPort"));
+        let rb = self
+            .request(Method::GET, &path)
+            .await?
+            .timeout(Duration::from_secs(3));
+        let (_, reply) = self.send("GET", &path, rb).await?;
+        Ok(reply["contents"].as_str().and_then(last_bootstrap_stage))
+    }
+
     /// Every instance in the project labeled `borg-burst=queen`, in any zone,
     /// that is not already being deleted. Needs `compute.instances.list`.
     pub(crate) async fn list_burst_instances(&self) -> Result<Vec<ListedVm>, GceError> {
@@ -417,6 +433,47 @@ impl GceClient {
         self.send("POST", &set, rb).await?;
         Ok(true)
     }
+}
+
+fn last_bootstrap_stage(serial: &str) -> Option<String> {
+    serial.lines().rev().find_map(|line| {
+        let (_, marker) = line.split_once("borg-burst-stage v1 ")?;
+        let mut fields = marker.split_ascii_whitespace();
+        let stage = fields.next()?;
+        let state = fields.next()?;
+        let seconds = fields.next()?.parse::<u32>().ok()?;
+        if fields.next().is_some()
+            || !matches!(
+                stage,
+                "setup"
+                    | "metadata"
+                    | "packages"
+                    | "tailnet"
+                    | "queen"
+                    | "toolchain"
+                    | "enrollment"
+                    | "cache"
+            )
+            || !matches!(state, "running" | "done" | "failed")
+        {
+            return None;
+        }
+        Some(format!("{stage} {state} after {seconds}s"))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn serial_capture_keeps_only_the_last_allowlisted_marker() {
+    let serial = "other output\nagent: borg-burst-stage v1 toolchain running 0\r\n\
+        agent: borg-burst-stage v1 toolchain failed 1053\r\n\
+        agent: borg-burst-stage v1 arbitrary secret 0\n\
+        agent: borg-burst-stage v1 enrollment failed 0 extra";
+    assert_eq!(
+        last_bootstrap_stage(serial).as_deref(),
+        Some("toolchain failed after 1053s")
+    );
+    assert_eq!(last_bootstrap_stage("old unstructured log"), None);
 }
 
 /// The label every burst VM carries, and its value.
@@ -618,11 +675,28 @@ pub(crate) fn instance_body(gce: &GceSettings, spec: &VmSpec<'_>, template: &Val
 }
 
 /// The startup script for `spec`'s drone: it joins the tailnet, fetches the
-/// queen's own binary and the toolchain script from the queen, and installs
+/// queen's own binary (the release asset first, checked against the queen's
+/// SHA-256, else from the queen) and the toolchain script, and installs
 /// the drone with its pool's trust, owner caps and runner labels. Secrets
 /// are read from metadata at run time, never inlined. Labels are validated
 /// runner labels (alphanumerics, `.`, `_`, `-`), so quoting them is enough.
 fn render_bootstrap(gce: &GceSettings, spec: &VmSpec<'_>) -> String {
+    let (url, sha) = match crate::drone::selfupdate::running_binary_sha256() {
+        Some(sha) if !gce.release_binary_url.is_empty() => (
+            gce.release_binary_url.replace(
+                "{version}",
+                &format!("{}+{}", env!("CARGO_PKG_VERSION"), &sha[..12]),
+            ),
+            sha,
+        ),
+        _ => (String::new(), String::new()),
+    };
+    render_bootstrap_with(gce, spec, (&url, &sha))
+}
+
+/// [`render_bootstrap`] with the release binary's URL and SHA-256 given
+/// (both empty: fetch the binary from the queen only).
+fn render_bootstrap_with(gce: &GceSettings, spec: &VmSpec<'_>, (url, sha): (&str, &str)) -> String {
     let pool = spec.pool;
     let extra: String = pool
         .extra_labels
@@ -635,6 +709,8 @@ fn render_bootstrap(gce: &GceSettings, spec: &VmSpec<'_>) -> String {
             "__QUEEN_URL__",
             gce.queen_url.as_deref().unwrap_or_default(),
         )
+        .replace("__BORG_URL__", url)
+        .replace("__BORG_SHA256__", sha)
         .replace("__DRONE__", spec.drone)
         .replace("__TAG__", &gce.tailscale_tag)
         .replace("__TRUST__", pool.trust.as_str())
@@ -838,6 +914,14 @@ mod tests {
             "secrets are read from metadata, never inlined"
         );
         assert!(!script.contains("__"), "every placeholder is rendered");
+        let mask = script
+            .find("unattended-upgrades.service")
+            .expect("the boot stops unattended-upgrades");
+        assert!(
+            mask < script.find(" update -q ").unwrap()
+                && mask < script.find("toolchain.sh --install").unwrap(),
+            "apt-daily and unattended-upgrades stop before the boot's own apt work"
+        );
     }
 
     #[test]
@@ -962,5 +1046,27 @@ mod tests {
             Some("ZONE_RESOURCE_POOL_EXHAUSTED: no capacity")
         );
         assert_eq!(operation_error(&json!({"status": "DONE"})), None);
+    }
+
+    #[test]
+    fn the_bootstrap_fetches_the_release_binary_first_and_checks_it() {
+        let sha = "ab".repeat(32);
+        let url = "https://github.com/dx-corp/borg/releases/download/v0.1.0+abababababab/borg-linux-x64-musl";
+        let script = render_bootstrap_with(&gce(), &spec(), (url, &sha));
+        assert!(script.contains(&format!("BORG_URL='{url}'")), "{script}");
+        assert!(script.contains(&format!("BORG_SHA256='{sha}'")));
+        assert!(script.contains("sha256sum -c -"));
+        // The queen stays the fallback, and is used alone without a release.
+        assert!(script.contains("$QUEEN_URL/bootstrap/borg"));
+        assert!(!script.contains("__"), "every placeholder is rendered");
+        let bare = render_bootstrap_with(&gce(), &spec(), ("", ""));
+        assert!(bare.contains("BORG_URL=''") && bare.contains("BORG_SHA256=''"));
+        assert!(!bare.contains("__"));
+        // The default URL template names the release asset by build version.
+        assert!(
+            gce()
+                .release_binary_url
+                .contains("v{version}/borg-linux-x64-musl")
+        );
     }
 }

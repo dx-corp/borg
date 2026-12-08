@@ -334,24 +334,86 @@ pub struct BreakerReset {
 /// The circuit breaker as `/status` and the control API show it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BreakerView {
+    #[serde(flatten)]
+    pub(crate) summary: PoolBreakerView,
+    pub(crate) pools: BTreeMap<String, PoolBreakerView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PoolBreakerView {
     pub(crate) tripped: bool,
     /// Consecutive burst VMs that never enrolled since the last success or reset.
     pub(crate) failures: u32,
     /// Failures that trip it (`burst.breaker_failures`).
     pub(crate) threshold: u32,
-    tripped_at: Option<i64>,
-    reason: Option<String>,
+    pub(crate) tripped_at: Option<i64>,
+    pub(crate) reason: Option<String>,
+    /// While tripped, when the queen lets one probe VM through
+    /// (`burst.breaker_retry_secs` after the trip or the last failed probe).
+    pub(crate) next_probe_at: Option<i64>,
 }
 
-impl BreakerView {
-    pub(super) fn new(b: &crate::burst::Breaker, threshold: u32) -> Self {
+/// The burst enrollment circuit breaker, when burst provisions VMs.
+pub(crate) async fn breaker_view(
+    queen: &crate::queen::Queen,
+) -> Result<Option<BreakerView>, crate::store::StoreError> {
+    Ok(
+        match queen.config().burst.as_ref().filter(|b| b.provisions()) {
+            Some(b) => {
+                let pools = b.pools();
+                let (breakers, _) = queen.store().burst_breaker(&pools).await?;
+                let view = |breaker: &crate::burst::Breaker| {
+                    PoolBreakerView::new(breaker, b.breaker_failures, b.breaker_retry_secs)
+                };
+                Some(BreakerView {
+                    summary: view(&crate::burst::breaker_summary(&breakers)),
+                    pools: pools
+                        .into_iter()
+                        .map(|p| {
+                            let breaker = breakers.get(&p.name).cloned().unwrap_or_default();
+                            (p.name, view(&breaker))
+                        })
+                        .collect(),
+                })
+            }
+            None => None,
+        },
+    )
+}
+
+impl PoolBreakerView {
+    pub(super) fn new(b: &crate::burst::Breaker, threshold: u32, retry_secs: i64) -> Self {
         Self {
             tripped: b.tripped(),
             failures: b.failures,
             threshold,
             tripped_at: b.tripped_at,
             reason: b.reason.clone(),
+            next_probe_at: b.next_probe_at(retry_secs),
         }
+    }
+}
+
+impl BreakerView {
+    /// A summary of blocked pools for the placement diagnostics.
+    pub(crate) fn tripped_line(&self) -> Option<String> {
+        let blocked: Vec<_> = self
+            .pools
+            .iter()
+            .filter_map(|(name, b)| {
+                Some(format!(
+                    "{name}: {} (probe due {})",
+                    b.reason.as_deref().unwrap_or("-"),
+                    crate::burst::utc_text(b.next_probe_at?),
+                ))
+            })
+            .collect();
+        (!blocked.is_empty()).then(|| {
+            format!(
+                "burst enrollment circuit breaker TRIPPED for {}",
+                blocked.join("; ")
+            )
+        })
     }
 }
 
@@ -575,20 +637,33 @@ pub fn render_status(v: &Value) -> Vec<String> {
             out.push(line);
         }
     }
-    let br = &v["burst_breaker"];
-    if !br.is_null() {
+    let format_breaker = |br: &Value| {
         if br["tripped"] == true {
-            out.push(format!(
-                "circuit breaker: TRIPPED at {}: {} (no burst VM is created until `borg queen-ctl burst reset-breaker --reason ...`)",
+            format!(
+                "TRIPPED at {}: {} (next probe VM at {}; `borg queen-ctl burst reset-breaker --reason ...` closes it now)",
                 utc(&br["tripped_at"]),
-                plain(&br["reason"])
-            ));
+                plain(&br["reason"]),
+                utc(&br["next_probe_at"])
+            )
         } else {
-            out.push(format!(
-                "circuit breaker: closed, {}/{} consecutive VMs never enrolled",
+            format!(
+                "closed, {}/{} consecutive VMs never enrolled",
                 plain(&br["failures"]),
                 plain(&br["threshold"])
-            ));
+            )
+        }
+    };
+    let br = &v["burst_breaker"];
+    if !br.is_null() {
+        if let Some(pools) = br["pools"].as_object() {
+            for (name, view) in pools {
+                out.push(format!(
+                    "circuit breaker ({name}): {}",
+                    format_breaker(view)
+                ));
+            }
+        } else {
+            out.push(format!("circuit breaker: {}", format_breaker(br)));
         }
     }
     let b = &v["burst"];

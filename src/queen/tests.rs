@@ -83,8 +83,9 @@ fn pr_turns_come_after_consecutive_main_grants() {
     assert_eq!(pr_turn_classes(&counts, 2), [Class::Heavy]);
 }
 
-/// `config/borg/queen.json` sets `main_grants_between: 1`: while pull
-/// requests starve, grants of a class alternate between main and them.
+/// `main_grants_between: 1` (`config/borg/queen.json` until 2026-12-08):
+/// while pull requests starve, grants of a class alternate between main and
+/// them.
 #[test]
 fn one_main_grant_between_alternates_main_and_pull_request_grants() {
     let grant = |scope| crate::allocator::Grant {
@@ -124,6 +125,44 @@ fn one_main_grant_between_alternates_main_and_pull_request_grants() {
     assert!(pr_turn_classes(&counts, 1).is_empty());
     advance_pr_turns(&mut counts, &[grant(Scope::Main)], 1);
     assert_eq!(pr_turn_classes(&counts, 1), [Class::Heavy]);
+}
+
+/// `config/borg/queen.json` sets `main_grants_between: 3`: while pull
+/// requests starve, main keeps three of every four grants of a class.
+#[test]
+fn three_main_grants_between_keep_three_of_four_grants_for_main() {
+    let grant = |scope| crate::allocator::Grant {
+        drone_id: "a".into(),
+        class: Class::Heavy,
+        scope,
+        labels: vec![],
+        mem_mib: 0,
+        vcpu: 0,
+    };
+    let mut counts = BTreeMap::new();
+    let mut order = Vec::new();
+    for _ in 0..8 {
+        let scope = if pr_turn_classes(&counts, 3).contains(&Class::Heavy) {
+            Scope::Pr
+        } else {
+            Scope::Main
+        };
+        advance_pr_turns(&mut counts, &[grant(scope)], 3);
+        order.push(scope);
+    }
+    assert_eq!(
+        order,
+        [
+            Scope::Main,
+            Scope::Main,
+            Scope::Main,
+            Scope::Pr,
+            Scope::Main,
+            Scope::Main,
+            Scope::Main,
+            Scope::Pr
+        ]
+    );
 }
 
 #[test]
