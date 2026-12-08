@@ -308,10 +308,12 @@ async fn starving_heavy_job_reserves_a_drone_and_shows_in_status() {
     h.queue_job(4, "borg-ci-light-pr", 300);
     h.tick().await;
 
+    // The hold covers the heavy job's room only: the light fits beside the
+    // heavy once both mediums end, so it lands; nothing else does.
     assert_eq!(
         h.state().mints.len(),
-        2,
-        "nothing new lands on the reserved drone"
+        3,
+        "only work that fits beside the reserved heavy lands"
     );
     let status = h.status().await;
     assert_eq!(

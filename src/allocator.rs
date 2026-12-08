@@ -1131,6 +1131,51 @@ fn slots_in(mem: u128, cpu: u128, leases: Option<u128>, spec: &ClassSpec) -> u64
 type Pool = Rc<Cell<u64>>;
 
 /// Remaining room on a drone while allocating.
+/// Existing leases a reserved host checks every completion order of before
+/// it admits backfill: 4096 subsets at most.
+const BACKFILL_SUBSET_LEASES: usize = 12;
+
+/// Memory, vCPU, leases and per-class leases a set of leases holds on one
+/// drone, for [`Free::preserves_reservation`].
+#[derive(Clone, Default)]
+struct Load {
+    mem_mib: u128,
+    vcpu: u128,
+    leases: u128,
+    by_class: BTreeMap<Class, u128>,
+}
+
+impl Load {
+    fn add(&mut self, class: Class, spec: &ClassSpec, count: u32) {
+        let n = u128::from(count);
+        self.mem_mib += n * u128::from(spec.mem_mib);
+        self.vcpu += n * u128::from(spec.vcpu);
+        self.leases += n;
+        *self.by_class.entry(class).or_default() += n;
+    }
+
+    fn join(&mut self, other: &Load) {
+        self.mem_mib += other.mem_mib;
+        self.vcpu += other.vcpu;
+        self.leases += other.leases;
+        for (&c, &n) in &other.by_class {
+            *self.by_class.entry(c).or_default() += n;
+        }
+    }
+
+    fn fits(&self, drone: &DroneState) -> bool {
+        self.mem_mib <= u128::from(drone.mem_mib)
+            && self.vcpu <= u128::from(drone.vcpu)
+            && drone
+                .max_leases
+                .is_none_or(|cap| self.leases <= u128::from(cap))
+            && drone
+                .class_caps
+                .iter()
+                .all(|(c, &cap)| self.by_class.get(c).copied().unwrap_or(0) <= u128::from(cap))
+    }
+}
+
 struct Free<'a> {
     drone: &'a DroneState,
     mem_mib: u64,
@@ -1143,6 +1188,8 @@ struct Free<'a> {
     in_flight_by: BTreeMap<Class, u32>,
     /// The memory those leases hold per class, MiB: what ends with them.
     in_flight_mem: BTreeMap<Class, u64>,
+    /// Each lease in flight: its class, memory held (MiB) and vCPU.
+    in_flight_leases: Vec<(Class, u64, u32)>,
     /// Work-filesystem space left for new leases.
     disk: DiskLedger,
     admission: AdmissionState,
@@ -1244,54 +1291,59 @@ impl Free<'_> {
         self.evaluate_bid(class, scope, pressure, weights).score
     }
 
-    /// Backfill may share a reserved host only when its sole existing lease
-    /// can finish and leave room for the reserved job alongside every new
-    /// grant. With several existing leases, preserve the full drain instead
-    /// of guessing their completion order.
+    /// Backfill may share a reserved host only when it can never delay the
+    /// reserved job. The reservation holds the reserved job's own memory,
+    /// vCPU, lease and class slot, nothing more: whichever existing leases
+    /// are still running when the reserved job could start, the backfill and
+    /// this pass's grants must fit beside it and them. The existing leases
+    /// may end in any order, so every subset is checked; past
+    /// [`BACKFILL_SUBSET_LEASES`] leases, or on an empty host (held for room
+    /// outside borg's leases), the full drain is preserved instead.
     fn preserves_reservation(
         &self,
         input: &AllocatorInput,
         (reserved, reserved_scope): (Class, Scope),
         (class, scope): (Class, Scope),
     ) -> bool {
-        if self.in_flight != 1 {
+        let running = &self.in_flight_leases;
+        if running.is_empty() || running.len() > BACKFILL_SUBSET_LEASES {
             return false;
         }
-        let reserved_key = reserved;
-        let reserved = self.drone.sized(&input.mint_spec(reserved, reserved_scope));
-        let candidate = self.drone.sized(&input.mint_spec(class, scope));
-        let mut mem = u128::from(reserved.mem_mib) + u128::from(candidate.mem_mib);
-        let mut cpu = u128::from(reserved.vcpu) + u128::from(candidate.vcpu);
-        let mut leases = 2_u128;
+        let mut at_start = Load::default();
+        at_start.add(
+            reserved,
+            &self.drone.sized(&input.mint_spec(reserved, reserved_scope)),
+            1,
+        );
+        let mut backfill = Load::default();
+        backfill.add(class, &self.drone.sized(&input.mint_spec(class, scope)), 1);
         for (&(granted_class, granted_scope), &count) in &self.granted {
             let spec = self
                 .drone
                 .sized(&input.mint_spec(granted_class, granted_scope));
-            mem += u128::from(count) * u128::from(spec.mem_mib);
-            cpu += u128::from(count) * u128::from(spec.vcpu);
-            leases += u128::from(count);
+            backfill.add(granted_class, &spec, count);
         }
-        let reserved_class = |c: Class| {
-            u32::from(c == reserved_key)
-                + u32::from(c == class)
-                + self
-                    .granted
-                    .iter()
-                    .filter(|&(&(g, _), _)| g == c)
-                    .map(|(_, &n)| n)
-                    .sum::<u32>()
-        };
-        mem <= u128::from(self.drone.mem_mib)
-            && cpu <= u128::from(self.drone.vcpu)
-            && self
-                .drone
-                .max_leases
-                .is_none_or(|cap| leases <= u128::from(cap))
-            && self
-                .drone
-                .class_caps
-                .iter()
-                .all(|(&c, &cap)| reserved_class(c) <= cap)
+        (0..1_u32 << running.len()).all(|still_running| {
+            let mut load = at_start.clone();
+            for (i, &(c, mem_mib, vcpu)) in running.iter().enumerate() {
+                if still_running & (1 << i) != 0 {
+                    load.add(
+                        c,
+                        &ClassSpec {
+                            mem_mib,
+                            vcpu,
+                            docker: false,
+                        },
+                        1,
+                    );
+                }
+            }
+            if !load.fits(self.drone) {
+                return true;
+            }
+            load.join(&backfill);
+            load.fits(self.drone)
+        })
     }
 
     /// Leases of `class` this drone may still take under its class cap:
@@ -1591,6 +1643,7 @@ fn free_by_drone<'a>(
             in_flight: 0,
             in_flight_by: BTreeMap::new(),
             in_flight_mem: BTreeMap::new(),
+            in_flight_leases: Vec::new(),
             disk: DiskLedger::new(drone, []),
             admission: drone.admission(admission),
             granted: BTreeMap::new(),
@@ -1604,6 +1657,8 @@ fn free_by_drone<'a>(
             f.in_flight += 1;
             *f.in_flight_by.entry(lease.class).or_default() += 1;
             *f.in_flight_mem.entry(lease.class).or_default() += mem;
+            f.in_flight_leases
+                .push((lease.class, mem, classes.spec(lease.class).vcpu));
             f.disk.hold(lease.disk_hold_on(f.drone));
             *committed.entry(f.drone.id.as_str()).or_default() += mem;
         }
