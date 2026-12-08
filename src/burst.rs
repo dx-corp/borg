@@ -284,6 +284,11 @@ pub struct TemporaryBudget {
     /// lasts; each pool's own `max_drones` still binds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_drones: Option<u32>,
+    /// Replaces named pools' own `max_drones` while it lasts, so a raise
+    /// that needs more of one kind of drone ends with the rest of the block.
+    /// Every name must be a configured pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool_max_drones: Option<BTreeMap<String, u32>>,
     /// RFC 3339 UTC end, such as `2026-12-08T07:30:00Z`.
     pub(super) expires_at: String,
     /// Who approved it: the founder's handle.
@@ -304,6 +309,7 @@ impl TemporaryBudget {
             && self.max_estimated_usd_per_month.is_none()
             && self.reserve_hours.is_none()
             && self.max_drones.is_none()
+            && self.pool_max_drones.as_ref().is_none_or(BTreeMap::is_empty)
     }
 
     /// `base` with the values this sets in place of its own.
@@ -749,6 +755,18 @@ impl BurstSettings {
             {
                 return bad("budget.temporary.max_drones must be between 1 and 20");
             }
+            for (name, &m) in t.pool_max_drones.iter().flatten() {
+                if !self.pools.iter().flatten().any(|p| &p.name == name) {
+                    return bad(&format!(
+                        "budget.temporary.pool_max_drones names {name:?}, which is not a configured pool"
+                    ));
+                }
+                if !(1..=10).contains(&m) {
+                    return bad(&format!(
+                        "budget.temporary.pool_max_drones[{name}] must be between 1 and 10"
+                    ));
+                }
+            }
             if t.sets_nothing() {
                 return bad("budget.temporary must set at least one budget value");
             }
@@ -1036,9 +1054,25 @@ impl BurstSettings {
             .as_ref()
             .and_then(|t| t.max_drones)
             .unwrap_or(self.max_drones);
+        let pool_max = budget
+            .temporary
+            .as_ref()
+            .and_then(|t| t.pool_max_drones.as_ref());
+        let pools = self.pools.as_ref().map(|pools| {
+            pools
+                .iter()
+                .map(|p| PoolSettings {
+                    max_drones: pool_max
+                        .and_then(|m| m.get(&p.name).copied())
+                        .unwrap_or(p.max_drones),
+                    ..p.clone()
+                })
+                .collect()
+        });
         BurstSettings {
             budget,
             max_drones,
+            pools,
             ..self.clone()
         }
     }

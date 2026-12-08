@@ -1921,6 +1921,79 @@ fn a_temporary_max_drones_applies_until_it_expires() {
 }
 
 #[test]
+fn a_temporary_pool_max_drones_applies_until_it_expires() {
+    let expires = T0 + 3600;
+    let c = pools_with(|v| {
+        v["budget"]["temporary"] = serde_json::json!({
+            "max_drones": 12,
+            "pool_max_drones": {"shared": 7, "light": 5},
+            "expires_at": rfc3339(expires),
+            "approved_by": "founder",
+            "reason": "test",
+        });
+    })
+    .unwrap();
+    let caps = |now: i64| -> Vec<(String, u32)> {
+        c.at(now)
+            .pools()
+            .into_iter()
+            .map(|p| (p.name, p.max_drones))
+            .collect()
+    };
+    let named = |v: [(&str, u32); 3]| -> Vec<(String, u32)> {
+        v.into_iter().map(|(n, m)| (n.to_owned(), m)).collect()
+    };
+    assert_eq!(
+        caps(expires - 1),
+        named([("shared", 7), ("light", 5), ("deploy", 2)]),
+        "named pools take the raise, the rest keep their own cap"
+    );
+    assert_eq!(c.at(expires - 1).max_drones, 12);
+    for now in [expires, expires + 86_400] {
+        assert_eq!(
+            caps(now),
+            named([("shared", 4), ("light", 3), ("deploy", 2)]),
+            "back to each pool's own cap at {now}"
+        );
+        assert_eq!(c.at(now).max_drones, 8);
+    }
+}
+
+#[test]
+fn an_invalid_temporary_pool_max_drones_fails_validation() {
+    let with = |pool_max: serde_json::Value| {
+        pools_with(|v| {
+            v["budget"]["temporary"] = serde_json::json!({
+                "pool_max_drones": pool_max,
+                "expires_at": "2027-01-16T00:00:00Z",
+                "approved_by": "founder",
+                "reason": "test",
+            });
+        })
+        .map(|_| ())
+    };
+    assert_eq!(with(serde_json::json!({"shared": 10})), Ok(()));
+    let unknown = with(serde_json::json!({"gpu": 2})).unwrap_err();
+    assert!(unknown.contains("not a configured pool"), "{unknown}");
+    for bad in [0, 11] {
+        let err = with(serde_json::json!({"light": bad})).unwrap_err();
+        assert!(err.contains("pool_max_drones[light]"), "{bad}: {err}");
+    }
+    let empty = with(serde_json::json!({})).unwrap_err();
+    assert!(empty.contains("at least one"), "{empty}");
+    // Without pools there is no pool to name.
+    let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+    block["budget"]["temporary"] = serde_json::json!({
+        "pool_max_drones": {"default": 2},
+        "expires_at": "2027-01-16T00:00:00Z",
+        "approved_by": "founder",
+        "reason": "test",
+    });
+    let c: BurstSettings = serde_json::from_value(block).unwrap();
+    assert!(c.validate().is_err());
+}
+
+#[test]
 fn a_temporary_budget_above_the_ceilings_keeps_the_config_valid() {
     // The ceilings bound the base budget and the control API; a dated,
     // founder-approved raise above them must not make the config invalid
