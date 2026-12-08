@@ -1502,6 +1502,40 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
         .retain(|name, _| live_vms.iter().any(|v| &v.drone == name));
 
     let n_pools = pools.len();
+    // A pool above its cap (the cap was lowered, or a temporary raise in
+    // `budget.temporary.pool_max_drones` ended) drains its excess: drones with
+    // the fewest leases first, idle ones before busy ones, then the newest.
+    // Draining takes no new lease and the drone is deleted only once empty,
+    // so a running job always finishes. Drained drones still count under the
+    // caps until deleted, so their replacements elsewhere wait for the delete.
+    let pool_cap: Vec<usize> = pools
+        .iter()
+        .map(|p| usize::try_from(p.max_drones).unwrap_or(usize::MAX))
+        .collect();
+    let mut pool_active = vec![0usize; n_pools];
+    let mut over_cap: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (i, cap) in pool_cap.iter().enumerate() {
+        let mut active: Vec<&BurstVm> = live_vms
+            .iter()
+            .copied()
+            .filter(|v| {
+                pool_of(&pools, &v.drone).is_some_and(|(j, _)| j == i)
+                    && v.draining_at.is_none()
+                    && now - v.created_at < max_run - down.retire_margin_secs
+            })
+            .collect();
+        pool_active[i] = active.len().min(*cap);
+        if active.len() > *cap {
+            active.sort_by_key(|v| {
+                (
+                    drone(&v.drone).map_or(0, |d| d.leases),
+                    std::cmp::Reverse(v.created_at),
+                )
+            });
+            let excess = active.len() - cap;
+            over_cap.extend(active[..excess].iter().map(|v| v.drone.as_str()));
+        }
+    }
     let mut actions = Vec::new();
     let mut provisioning = 0u32;
     let mut retiring_vms = 0usize;
@@ -1547,7 +1581,17 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             st.idle_since.entry(vm.drone.clone()).or_insert(now);
         }
         match vm.draining_at {
-            Some(_) if holds && !disabled && !over_budget && !retiring && alive => {
+            Some(_)
+                if holds
+                    && !disabled
+                    && !over_budget
+                    && !retiring
+                    && alive
+                    && pool.is_some_and(|i| pool_active[i] < pool_cap[i]) =>
+            {
+                if let Some(i) = pool {
+                    pool_active[i] += 1;
+                }
                 actions.push(Action::Undrain {
                     drone: vm.drone.clone(),
                 });
@@ -1574,6 +1618,10 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             None if retiring => actions.push(Action::Drain {
                 drone: vm.drone.clone(),
                 why: "near its maximum run time",
+            }),
+            None if over_cap.contains(vm.drone.as_str()) => actions.push(Action::Drain {
+                drone: vm.drone.clone(),
+                why: "over its pool's cap",
             }),
             None if st
                 .idle_since
