@@ -1,5 +1,26 @@
 # Explaining placement
 
+## GitHub job queue timing
+
+`borg explain --config /path/to/queen.json --job 123 owner/repo` shows the
+retained queue timings for a GitHub Actions job on the Queen host. The job ID
+is the number after `/job/` in the Actions URL. `borg report` includes p50
+and p95 for each observed stage by the job's requested class and scope.
+
+- Discovery spans GitHub's queue timestamp to the first poll that saw the job queued.
+- Placement spans discovery to the mint of the runner GitHub assigned to the job.
+- Runner pickup spans that mint to GitHub's start time.
+- Burst enrollment measures the assigned burst VM's creation to its first
+  Queen heartbeat when both occurred during the job's wait. This can overlap
+  placement. A burst VM may have been launched for demand from several jobs.
+
+Missing or out-of-order timestamps leave the corresponding stage unavailable.
+Sample counts can differ by stage. The report summarizes jobs with completed
+telemetry, and a job can start between polls or pick up a runner minted before
+it queued. Per-job timings use the Queen's telemetry retention period.
+
+## Placement decisions
+
 `borg explain` reads decisions captured by the allocator at placement time.
 These records retain the considered hosts, remaining owner-capped resources,
 admission rejections, reservations, bid and profile scores, and selected host.

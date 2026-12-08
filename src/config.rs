@@ -133,22 +133,6 @@ pub struct JanitorSettings {
     /// started, is force-cancelled. Unset: never.
     #[serde(default)]
     pub(crate) superseded_unstarted_force_cancel_after_mins: Option<u64>,
-    /// Jobs of those workflows, by name (a parenthesized matrix or display
-    /// suffix also matches: `full-rust-test-shard` covers
-    /// `full-rust-test-shard (platform-api)`), that attest closure verdicts
-    /// on success. A started superseded push run with a failed job is kept
-    /// while one of them is unfinished, so the units it tests get a verdict
-    /// and the next main run need not test them again (2026-11-20: 97 of 100
-    /// main platform-ci runs were cancelled by unrelated failures before any
-    /// test shard attested). Empty: cancel at the first failure, as before.
-    #[serde(default)]
-    pub(crate) verdict_jobs: Vec<String>,
-    /// Upper bound, from the run's first failed job, on keeping a red
-    /// superseded push run for its `verdict_jobs`. Past it the run is
-    /// cancelled anyway, so on a starved fleet a red run cannot hold the
-    /// branch's concurrency group for hours.
-    #[serde(default = "default_verdict_wait")]
-    pub(crate) verdict_wait_secs: u64,
     /// Cancel `merge_group` runs whose merge-queue branch
     /// (`gh-readonly-queue/...`) no longer exists: the queue entry merged or
     /// left the queue, so the run's verdict is moot. Running ones too only
@@ -261,9 +245,6 @@ fn default_janitor_interval() -> u64 {
 fn default_janitor_max() -> u32 {
     20
 }
-fn default_verdict_wait() -> u64 {
-    3600
-}
 
 /// Cost-aware placement. A paid cloud drone (one whose name matches
 /// `drone_expiry.burst_prefixes`) scores `burst_cost_permille - 1000` below an
@@ -360,6 +341,9 @@ pub struct CapacityAlarmSettings {
     pub(crate) classes: Vec<Class>,
     pub(crate) max_slots: u32,
     pub(crate) after_secs: i64,
+    /// A main or deploy job queued this long raises `job_stuck`, naming the
+    /// job, whatever class demand says; 0 turns it off.
+    pub(crate) job_wait_secs: i64,
 }
 
 impl Default for CapacityAlarmSettings {
@@ -369,6 +353,7 @@ impl Default for CapacityAlarmSettings {
             classes: vec![Class::Heavy, Class::Medium],
             max_slots: 2,
             after_secs: 600,
+            job_wait_secs: 3600,
         }
     }
 }
@@ -595,6 +580,9 @@ pub struct QueenConfig {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
     pub db_path: PathBuf,
+    /// Let two processes on this host take turns serving the same SQLite file.
+    #[serde(default)]
+    pub local_leader: Option<crate::lead::LeadSettings>,
     #[serde(default = "default_runner_prefix")]
     pub runner_prefix: String,
     #[serde(default = "default_work_folder")]
@@ -859,6 +847,10 @@ impl QueenConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         self.classes.validate()?;
         let bad = |msg: &str| Err(ConfigError::Invalid(msg.to_owned()));
+        if let Some(lead) = &self.local_leader {
+            lead.validate()
+                .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        }
         if let Some(m) = &self.mirror_auth {
             m.validate()?;
         }

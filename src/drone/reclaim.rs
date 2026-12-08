@@ -25,8 +25,8 @@ use crate::drone::docker_reclaim::{self, DockerCli};
 use crate::drone::exec::Exec;
 use crate::drone::slots::{Slots, slot_dir};
 use crate::reclaim::{
-    Candidate, Cycle, Disk, Kind, Mode, ReclaimHost, ReclaimSettings, ReclaimStats, Root, Safety,
-    run_cycle,
+    Candidate, Cycle, DeletionRecord, Disk, Kind, Mode, Outcome, ReclaimHost, ReclaimSettings,
+    ReclaimStats, Root, Safety, run_cycle, slot_target_over_cap,
 };
 
 /// Seconds a single probe or listing command may take.
@@ -533,6 +533,108 @@ const LIST_INCREMENTAL: &str = r#"find "$1" -mindepth 2 -maxdepth 3 -type d -nam
 /// cargo target directory holds no file open there.
 const OPEN_PATHS: &str = r#"find /proc -mindepth 2 -maxdepth 3 \( -path '/proc/[0-9]*/cwd' -o -path '/proc/[0-9]*/exe' -o -path '/proc/[0-9]*/fd/*' \) -printf '%l\n' 2>/dev/null; echo .done"#;
 
+/// Whether any process has its working directory, executable or an open file
+/// inside `path`.
+fn in_use(cmd: &Commands, path: &Path) -> Result<bool, String> {
+    let out = cmd.sh(path, PROBE_SECS, OPEN_PATHS)?;
+    let mut lines: Vec<&str> = out.lines().collect();
+    if lines.pop() != Some(".done") {
+        return Err("process scan did not complete".into());
+    }
+    Ok(lines
+        .iter()
+        .any(|l| Path::new(l.trim_end_matches(" (deleted)")).starts_with(path)))
+}
+
+/// One cargo target generation [`rotate_slot_targets`] removed (or, dry
+/// run, would have) or failed to remove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rotation {
+    path: PathBuf,
+    size_bytes: u64,
+    reason: String,
+    outcome: Outcome,
+    error: Option<String>,
+}
+
+/// Rotate the cargo target generations of cache slot `key` that hold more
+/// than `cap_bytes`: every `<cache_root>/<namespace>/slots/<key>/cargo-target/<generation>`
+/// above the cap is removed, so the lease about to use the slot builds a
+/// fresh one. Called when the drone hands the slot to a lease, before its job
+/// starts, so nothing of that job uses the target yet; a generation any
+/// process still uses (or whose use cannot be read) stays.
+fn rotate_slot_targets(
+    cmd: &Commands,
+    cache_root: &Path,
+    key: &str,
+    cap_bytes: u64,
+    dry_run: bool,
+) -> Vec<Rotation> {
+    let mut out = Vec::new();
+    if cap_bytes == 0 {
+        return out;
+    }
+    let dirs = |p: &Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(p)
+            .map(|it| {
+                it.filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    for ns in dirs(cache_root) {
+        for generation in dirs(&ns.join("slots").join(key).join("cargo-target")) {
+            let size_bytes = match cmd
+                .sh(&generation, PROBE_SECS, r#"du -sxk -- "$1" | cut -f1"#)
+                .and_then(|o| o.trim().parse::<u64>().map_err(|e| e.to_string()))
+            {
+                Ok(kib) => kib.saturating_mul(1024),
+                Err(e) => {
+                    tracing::warn!("reclaim: cannot size {}: {e}", generation.display());
+                    continue;
+                }
+            };
+            let Some(reason) = slot_target_over_cap(cap_bytes, size_bytes) else {
+                continue;
+            };
+            match in_use(cmd, &generation) {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::warn!(
+                        "reclaim: {} is over its cap but in use; kept",
+                        generation.display()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("reclaim: {}: {e}; kept", generation.display());
+                    continue;
+                }
+            }
+            let (outcome, error) = if dry_run {
+                (Outcome::WouldDelete, None)
+            } else {
+                match cmd.sh(&generation, DELETE_SECS, r#"rm -rf -- "$1""#) {
+                    Ok(_) => (Outcome::Deleted, None),
+                    Err(e) => (Outcome::Failed, Some(e)),
+                }
+            };
+            out.push(Rotation {
+                path: generation,
+                size_bytes,
+                reason,
+                outcome,
+                error,
+            });
+        }
+    }
+    out
+}
+
 fn listed(out: &str) -> Result<Vec<PathBuf>, String> {
     let mut lines: Vec<&str> = out.lines().collect();
     if lines.pop() != Some(".done") {
@@ -696,14 +798,7 @@ impl LiveHost<'_> {
     }
 
     fn busy(&self, path: &Path) -> Result<bool, String> {
-        let out = self.cmd.sh(path, PROBE_SECS, OPEN_PATHS)?;
-        let mut lines: Vec<&str> = out.lines().collect();
-        if lines.pop() != Some(".done") {
-            return Err("process scan did not complete".into());
-        }
-        Ok(lines
-            .iter()
-            .any(|l| Path::new(l.trim_end_matches(" (deleted)")).starts_with(path)))
+        in_use(self.cmd, path)
     }
 
     /// Whether the owner of `path` (a static runner's user) runs a job now.
@@ -1159,6 +1254,66 @@ impl Reclaimer {
     pub(super) async fn note_slot_use(self: &Arc<Self>, index: usize) {
         let me = Arc::clone(self);
         let _ = tokio::task::spawn_blocking(move || me.stamp_slot(index)).await;
+    }
+
+    /// Rotate the cargo targets of the cache slot lease slot `index` holds
+    /// that exceed `slot_target_cap_gib`, before the lease's job starts
+    /// ([`rotate_slot_targets`]); each rotation is audited like any other
+    /// reclaim deletion.
+    pub(super) async fn rotate_oversized_slot_targets(self: &Arc<Self>, index: usize) {
+        let me = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || me.rotate_slot(index)).await;
+    }
+
+    fn rotate_slot(&self, index: usize) {
+        let cap = self.settings.slot_target_cap_gib.saturating_mul(1 << 30);
+        let key = cache_slot_key(&self.work_root, index);
+        let rotations = rotate_slot_targets(
+            &self.cmd,
+            &self.cache_root,
+            &key,
+            cap,
+            self.settings.dry_run,
+        );
+        if rotations.is_empty() {
+            return;
+        }
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let (Ok(mut seq), Ok(mut stats)) = (self.seq.lock(), self.stats.lock()) else {
+            return;
+        };
+        let mut records = Vec::new();
+        for r in rotations {
+            tracing::info!(
+                "reclaim {:?}: {} (cargo_target): {}{}",
+                r.outcome,
+                r.path.display(),
+                r.reason,
+                r.error
+                    .as_deref()
+                    .map(|e| format!("; {e}"))
+                    .unwrap_or_default()
+            );
+            if r.outcome == Outcome::Deleted {
+                stats.reclaimed_bytes_total =
+                    stats.reclaimed_bytes_total.saturating_add(r.size_bytes);
+            }
+            if let Ok(mut sizes) = self.sizes.lock() {
+                sizes.remove(&r.path);
+            }
+            *seq += 1;
+            records.push(DeletionRecord {
+                seq: *seq,
+                at: now,
+                path: r.path.display().to_string(),
+                kind: Kind::CargoTarget,
+                size_bytes: r.size_bytes,
+                reason: r.reason,
+                outcome: r.outcome,
+                error: r.error,
+            });
+        }
+        stats.push_records(&records);
     }
 
     fn stamp_slot(&self, index: usize) {
@@ -1906,6 +2061,60 @@ mod tests {
     /// A lease that starts while a long scan is paused owns its slot by the
     /// immediate pre-delete probe, even with no process inside the slot. A
     /// cargo target inside that slot is busy only while a process uses it.
+    /// The lease about to use a slot gets a fresh cargo target generation
+    /// when the one there is over the cap; one under the cap, another
+    /// slot's, and one a process still uses stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_oversized_slot_target_rotates_before_the_lease_uses_it() {
+        use crate::drone::exec::SystemExec;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let work_root = Path::new("/w");
+        let key = cache_slot_key(work_root, 0);
+        let slot = root.join("mono-ci/slots").join(&key);
+        let other = root
+            .join("mono-ci/slots")
+            .join(cache_slot_key(work_root, 1));
+        let fill = |dir: &Path, kib: usize| {
+            std::fs::create_dir_all(dir.join("debug/deps")).unwrap();
+            std::fs::write(dir.join("debug/deps/lib.rlib"), vec![7u8; kib * 1024]).unwrap();
+        };
+        let big = slot.join("cargo-target/2026-W50");
+        let small = slot.join("cargo-target/2026-W50-merge-gate");
+        let elsewhere = other.join("cargo-target/2026-W50");
+        let publish = root
+            .join("mono-publish/slots")
+            .join(&key)
+            .join("cargo-target/2026-W50");
+        fill(&big, 512);
+        fill(&small, 16);
+        fill(&elsewhere, 512);
+        fill(&publish, 512);
+        let cmd = Commands::new(Arc::new(SystemExec), "setpriv".into());
+        let cap = 256 * 1024;
+
+        let dry = rotate_slot_targets(&cmd, &root, &key, cap, true);
+        assert_eq!(dry.len(), 2, "{dry:?}");
+        assert!(dry.iter().all(|r| r.outcome == Outcome::WouldDelete));
+        assert!(big.exists() && publish.exists());
+
+        let mut user = SystemExec::spawn_reclaim_sleep(Path::new("/bin/sleep"), &publish).unwrap();
+        let done = rotate_slot_targets(&cmd, &root, &key, cap, false);
+        user.kill().unwrap();
+        user.wait().unwrap();
+        assert_eq!(
+            done.iter()
+                .map(|r| (&r.path, r.outcome))
+                .collect::<Vec<_>>(),
+            vec![(&big, Outcome::Deleted)]
+        );
+        assert!(done[0].reason.contains("cap"), "{:?}", done[0]);
+        assert!(!big.exists());
+        assert!(small.exists() && elsewhere.exists() && publish.exists());
+        assert!(rotate_slot_targets(&cmd, &root, &key, 0, false).is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_slot_guard_acquired_after_scan_is_busy_at_the_predelete_probe() {

@@ -179,9 +179,19 @@ with a release; the queen host's self-update unit fetches it, runs
 
 ### Leader lease
 
-The fenced leader lease for running several queens (`src/lead.rs`) exists as a
-tested module and is not wired into the queen yet. There is no config key, no
-store setting and no flag for it; run a single queen until the wiring ships.
+For same-host process failover, set `"local_leader": {"ttl_secs": 15, "renew_secs": 5}`
+and supervise two `borg queen run` processes with the same config, local SQLite
+file and listen address. Only the lease holder binds the socket and starts the
+reconcile, janitor and rerun loops. The successor waits for the old process's
+lock and lease to clear, then uses the existing SQLite records to reconcile
+both running and pending leases. New runners carry the new epoch in their names.
+
+Enable the setting on both processes before starting the standby. Keep the
+SQLite file and its sibling `.leader-lock` file on a local filesystem and
+leave the lock file in place while either process runs. The supervisor must
+terminate a wedged process to release its kernel lock. This setup covers
+process failure on a single host. Host failover needs shared authoritative
+lease and enrollment state.
 
 ### Job telemetry
 
@@ -1283,6 +1293,22 @@ alarm is on by default for heavy and medium, with `max_slots` 2 and
 "capacity_alarm": {"enabled": true, "classes": ["heavy", "medium"], "max_slots": 2, "after_secs": 600}
 ```
 
+`capacity_starved` judges class demand, and a job pinned to labelled drones
+(`cgroup-host-ns`, `borg-mem-<N>g`, ...) is split out of class demand, so it
+never sees one. The per-job alarm does: a main or deploy job queued for
+`capacity_alarm.job_wait_secs` (default 3600; 0 turns it off) logs a
+`job_stuck` event (drone `fleet`) naming the repository, run, job, labels and
+wait, once per job, and `job_unstuck` when it leaves the queue. `/status`
+`stuck_jobs` lists them longest first, and `borg_stuck_jobs{scope}` counts
+them. Pull-request jobs are left out: they yield to main by design.
+
+The queen reads queued jobs from GitHub's status-filtered run listings plus
+the newest page of the unfiltered listing. Those listings sometimes leave out
+an active run, and the unfiltered page covers only the newest hundred runs.
+So a run polled with a job not yet completed is polled again on the next tick
+whether or not a listing returns it, until its jobs are all completed or
+GitHub refuses the read with a non-transient error.
+
 `/status` `deploy_coverage` lists the fresh, accepting drones whose trust
 admits deploy jobs (`live_drones`). Deploy jobs run nowhere else, so with
 none they queue indefinitely, and `capacity_starved`, which watches main
@@ -1329,7 +1355,8 @@ Production Prometheus scrapes `/metrics` through the tailnet (job
 | `borg_drone_disk_admission{drone,state}` | 1 for the current disk admission state (`pass`, `fail`, `unknown`); `fail` blocks new leases. |
 | `borg_drone_disk_free_bytes{drone,mount}` / `borg_drone_disk_min_free_bytes{drone}` | Reported free bytes on the `work` and `cache` filesystems, and the floor. |
 | `borg_static_runner_offline_seconds{runner}` | Seconds since this queen first saw the runner offline. |
-| `borg_burst_never_enrolled_timestamp_seconds{drone,vm,zone}` | End time of each burst VM that ended in the last 24 hours without its drone ever heartbeating (`burst.never_enrolled` in `/status`). |
+| `borg_burst_never_enrolled_timestamp_seconds{drone,vm,zone,bootstrap_stage}` | End time and last bootstrap stage for each VM that ended in the last 24 hours without a heartbeat. |
+| `borg_burst_pool_breaker_tripped{pool}`, `borg_burst_pool_breaker_failures{pool}`, `borg_burst_pool_breaker_probe_due_timestamp_seconds{pool}` | Enrollment breaker state, failure count and probe time per pool. |
 | `borg_drone_info{drone,version,trust}` | The version each drone reports: `<package>+<first 12 hex of the binary's sha256>`, so a drone that missed a roll shows a different `version` from the fleet. Rollout targets without `+` match every build of a release. |
 | `borg_drone_host_invariant_failing{drone,check}` | 1 per host invariant the drone reports broken (`ip_forward`, `docker_daemon`, `container_network`, `disk`, `slots`; `drone::invariants`). The drone takes no leases while any but `disk` fails (disk has its own admission). `slots` means every slot directory holds files the drone could not remove, as root through Docker either, so it can start nothing (see [slots](#slots-path-remapping-and-compile-cache-keys)). The container network check runs a `busybox` container on the default bridge that must resolve and connect to `host_invariants.probe_host:probe_port` (github.com:443) at startup and every `interval_secs` (600). A failed probe is run again after 60 seconds, so a probe that did not finish keeps the drone out for about a minute; it still takes no leases until a probe passes. A probe that did not finish reports why in `host_invariant_failures[].detail` (at most 300 characters): timed out after 120 s, or the exit code (125 means docker could not run the container, an image pull or daemon error), then the first three stderr lines. The image comes from `host_invariants.probe_image` (`busybox:1.37`, which is Docker Hub unless the daemon has a registry mirror), pulled when missing; point it at a mirror a host without Docker Hub access can reach. |
 | `borg_drone_active_leases{drone}` / `borg_drone_accepting{drone}` | Leases the drone runs, and whether it takes new ones: a drone with free capacity 0 and no leases while its class has queued jobs is stuck. |
@@ -1419,17 +1446,15 @@ reach:
   pending run of the same workflow on the same branch is on another commit
   (a run waiting for its concurrency group is `pending`, so the janitor lists
   that status too; otherwise the newest tip is invisible to it). A started push run
-  is kept while it can still pass (`started_push`): it is the batch verdict for
-  every push since the previous completed run. GitHub reports a run as
-  `queued` while any of its jobs waits for a runner, so the janitor reads the
-  run's jobs: one job running or concluded means started, even when no job is
-  running at that moment (on a starved fleet the scope job finishes and every
-  other job waits). With `cancel_running`, a started superseded push run is
-  cancelled once one of its jobs has failed. Its verdict is final, and a
-  workflow that keeps one running run per concurrency group (platform-ci on
-  main) would otherwise hold the group while every newer push waits and is
-  replaced before it starts. On 2026-11-08 a 15:30Z main run, red since 15:57Z,
-  held main CI until 17:25Z this way.
+  is never cancelled, red or green, whatever `cancel_running` says
+  (`started_push`): it is the batch verdict for every push since the previous
+  completed run, and only a finished run names every failure on the branch.
+  GitHub reports a run as `queued` while any of its jobs waits for a runner,
+  so the janitor reads the run's jobs: one job running or concluded means
+  started, even when no job is running at that moment (on a starved fleet the
+  scope job finishes and every other job waits). Until 2026-12-07 a red
+  started run was cancelled at its first failure; that day no main
+  platform-ci run finished, so red main could be neither proven nor bisected.
 * `superseded_unstarted_workflows`: delivery workflows (Publish Images), by
   path or name. Their push runs on `superseded_push_branches` are cancelled
   when a newer run of the same workflow is queued, running or pending, but
@@ -1449,19 +1474,6 @@ reach:
 * `superseded_unstarted_force_cancel_after_mins`: a delivery run the janitor
   cancelled that GitHub still lists this many minutes later, with no counted
   job started, is force-cancelled (`force_cancelled`). Unset: never.
-* `verdict_jobs` and `verdict_wait_secs` (default 3600): a red superseded
-  push run is kept while one of the named jobs is unfinished, because those
-  jobs attest closure verdicts on success and the next main run then skips
-  the units they covered. A name matches GitHub's job name exactly or followed
-  by a parenthesized matrix or display suffix (`full-rust-test-shard` covers
-  `full-rust-test-shard (platform-api)`, not `full-rust-test-workspace`). The
-  wait is capped at `verdict_wait_secs` from the run's first failed job, so a
-  red run on a starved fleet still releases the group; kept runs are counted
-  as `awaiting_verdicts`. List every platform-ci job that runs
-  `.github/actions/attest-closure-verdict`
-  (`scripts/ci/test-red-main-alarm.py` checks the list against the workflow).
-  On 2026-11-20, 97 of the last 100 main platform-ci runs were cancelled after
-  an unrelated job failed, before any test shard attested.
 * `repos`: the repositories a pass covers, a subset of the queen's `repos`.
   Default: all of them. Set it when the queen also watches repositories only to
   serve their alias lanes (for example a deploy repository): `dedupe_same_sha`
@@ -1706,6 +1718,12 @@ it ends, `temporary` disappears and the values are the base ones again.
 
 #### Burst rule (`burst`)
 
+With `reserve_deploy_slot: true`, other burst pools leave one global drone
+slot and one drone's launch headroom in hours and estimated dollars for a
+deploy-only pool. A deploy-only drone that already counts toward the global
+cap occupies that reservation. Demand still controls when deploy starts.
+Enabling the reservation on a full fleet does not interrupt running leases.
+
 The `burst` block decides when the queen adds or removes burst drones. With
 `dry_run` (the default) it only logs and simulates; with `dry_run: false` it
 creates and deletes VMs (see "Live burst drones" below).
@@ -1802,7 +1820,7 @@ shared trust, exactly as before. With it, those keys move into each pool
   job asks for it with `runs-on: [<class label or alias>, gcp-usc1]`.
 - Each pool plans on its own: its demand, its live VMs (by prefix), its own
   `max_drones`, idle drain and retirement, and its own zone cooldowns. The
-  top-level `max_drones`, budgets, ceilings, allowance and breaker are shared:
+  top-level `max_drones`, budgets, ceilings and allowance are shared:
   the top-level `max_drones` caps all pools together, and dollars are each VM's
   hours at its own pool's `hourly_cost_usd`. Pools create in config order, so
   an earlier pool takes budget headroom first.
@@ -1967,21 +1985,24 @@ write applies at the next pass (`poll_interval_secs`).
 
 #### Enrollment circuit breaker
 
-A burst VM whose drone never heartbeats within `provision_grace_secs` is
-deleted as never enrolled. After `burst.breaker_failures` (default 2) such VMs
-in a row, the breaker trips: the queen creates no burst VM (pass outcome
-`breaker_tripped`, health event `burst_breaker_tripped` with the reason and the
-last VM) and keeps the drones that work. A drone's first heartbeat sets the
-count back to zero but does not close a tripped breaker. The state lives in
-the queen store (`burst_breaker`), so a restart keeps it. After fixing the
-cause (read the next VM's serial console: `borg-burst:` lines), close it with
-`borg queen-ctl burst reset-breaker --reason "..."`
-(`POST /v1/control/burst/reset-breaker` with `actor` and `reason`), audited
-as key `burst.breaker`. `/status` `burst_breaker` and the metrics
-`borg_burst_breaker_tripped`, `borg_burst_breaker_failures` and
-`borg_burst_breaker_threshold` show it (present only when burst is not
-dry-run). On 10/27-10/30 every burst VM crashed at boot (`GLIBC_2.38 not
-found`) and the queen kept creating them.
+Each burst pool has its own enrollment breaker. After
+`burst.breaker_failures` consecutive VMs (default 2) miss their first heartbeat
+and are deleted, launches pause for that pool. After `burst.breaker_retry_secs`
+(default 3600), one VM in the pool may probe if there is demand, budget, and
+no VM still provisioning in that pool. The first heartbeat closes the breaker
+and resets the count. A failed probe restarts the wait. The state survives a
+Queen restart. Upgrading from a stored global breaker preserves its state for
+each configured pool until that pool progresses.
+
+Read `/status` at `burst_breaker.pools` for each pool's failures, reason and
+`next_probe_at`. The same view appears in `borg queen-ctl status` and the
+placement diagnostics. `burst.never_enrolled` and the never-enrolled metric
+retain the last allowlisted bootstrap stage for 24 hours after deletion.
+The Queen's GCP role needs `compute.instances.getSerialPortOutput` on its
+burst VMs for that capture. For a VM that still exists, inspect
+`gcloud compute instances get-serial-port-output <vm> --zone <zone> --project <project> | grep borg-burst`.
+If a repaired pool needs an immediate retry, the existing audited
+`borg queen-ctl burst reset-breaker --reason "..."` resets all pools.
 
 Turning burst off creates nothing more; the drones the queen made are drained
 (`burst: burst disabled`) and deleted once they hold no lease, and the pass

@@ -91,6 +91,7 @@ pub fn env_facts(host: &dyn Host, now: i64) -> EnvFacts {
         cpu_psi_some_avg10_pm: cpu_psi_pm(host),
         load_per_cpu_pm: load_per_cpu_pm(host),
         mem_psi_some_avg10_pm: mem_psi_pm(host),
+        mem_headroom_mib: cgroup_headroom_mib(host),
         ..EnvFacts::default()
     }
 }
@@ -251,6 +252,50 @@ fn parse_vm_stat_available_mib(text: &str) -> Option<u64> {
         .checked_add(pages("Pages inactive")?)?
         .checked_add(pages("Pages speculative")?)?;
     Some(available.checked_mul(page_bytes)? / (1024 * 1024))
+}
+
+/// The least room (MiB) any memory-limited cgroup v2 ancestor of this
+/// process leaves: its `memory.max` less its working set (`memory.current`
+/// less `inactive_file`). A drone inside a slice it shares with other work
+/// (a `build.slice` capped below the host) can see plenty of host
+/// `MemAvailable` while the slice is nearly full, and a job there stops at
+/// the slice: Rust Hawk's memory probe and the kernel's OOM killer both
+/// measure it this way. `None` when no ancestor sets a limit or the
+/// hierarchy cannot be read.
+fn cgroup_headroom_mib(host: &dyn Host) -> Option<u64> {
+    let own = host.read_to_string(Path::new("/proc/self/cgroup"))?;
+    let path = own
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim();
+    let root = Path::new("/sys/fs/cgroup");
+    let mut dir = root.join(path.trim_start_matches('/'));
+    let mut least: Option<u64> = None;
+    loop {
+        if let Some(room) = cgroup_room_bytes(host, &dir) {
+            least = Some(least.map_or(room, |l| l.min(room)));
+        }
+        if dir == root || !dir.pop() || !dir.starts_with(root) {
+            break;
+        }
+    }
+    least.map(|bytes| bytes / (1024 * 1024))
+}
+
+/// `memory.max` less the working set of the cgroup at `dir`; `None` when it
+/// sets no limit (`max`) or a file is missing.
+fn cgroup_room_bytes(host: &dyn Host, dir: &Path) -> Option<u64> {
+    let read = |name: &str| host.read_to_string(&dir.join(name));
+    let max = read("memory.max")?.trim().parse::<u64>().ok()?;
+    let current = read("memory.current")?.trim().parse::<u64>().ok()?;
+    let inactive = read("memory.stat")
+        .and_then(|stat| {
+            stat.lines()
+                .find_map(|l| l.strip_prefix("inactive_file "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    Some(max.saturating_sub(current.saturating_sub(inactive)))
 }
 
 /// `MemAvailable` in MiB from a `meminfo` file at `path`.
@@ -690,6 +735,53 @@ mod tests {
         let f = env_facts(&h, 7);
         assert_eq!(f.mem_psi_some_avg10_pm, Some(62));
         assert_eq!((f.host_mem_available_mib, f.host_key), (None, None));
+    }
+
+    #[test]
+    fn headroom_is_the_least_room_any_limited_cgroup_ancestor_leaves() {
+        let gib = |n: u64| n * 1024 * 1024 * 1024;
+        let mut h = linux();
+        assert_eq!(cgroup_headroom_mib(&h), None);
+        h.files
+            .insert("/proc/self/cgroup", "0::/build.slice/borg-drone.service\n");
+        // No ancestor sets a limit: unknown, not zero.
+        h.files.insert(
+            "/sys/fs/cgroup/build.slice/borg-drone.service/memory.max",
+            "max\n",
+        );
+        assert_eq!(cgroup_headroom_mib(&h), None);
+        // The shared slice: 35 GiB cap, 26 GiB in use of which 2 GiB is
+        // inactive file cache, so 11 GiB of room.
+        let cap = gib(35).to_string().leak();
+        let used = gib(26).to_string().leak();
+        let inactive = format!("active_file 1\ninactive_file {}\n", gib(2)).leak();
+        h.files.insert("/sys/fs/cgroup/build.slice/memory.max", cap);
+        h.files
+            .insert("/sys/fs/cgroup/build.slice/memory.current", used);
+        h.files
+            .insert("/sys/fs/cgroup/build.slice/memory.stat", inactive);
+        assert_eq!(cgroup_headroom_mib(&h), Some(11 * 1024));
+        assert_eq!(env_facts(&h, 1).mem_headroom_mib, Some(11 * 1024));
+        // A tighter limit lower down wins.
+        let leaf_cap = gib(20).to_string().leak();
+        let leaf_used = gib(12).to_string().leak();
+        h.files.insert(
+            "/sys/fs/cgroup/build.slice/borg-drone.service/memory.max",
+            leaf_cap,
+        );
+        h.files.insert(
+            "/sys/fs/cgroup/build.slice/borg-drone.service/memory.current",
+            leaf_used,
+        );
+        assert_eq!(cgroup_headroom_mib(&h), Some(8 * 1024));
+        // A container's own root limit counts too.
+        let mut c = linux();
+        c.files.insert("/proc/self/cgroup", "0::/\n");
+        c.files
+            .insert("/sys/fs/cgroup/memory.max", gib(16).to_string().leak());
+        c.files
+            .insert("/sys/fs/cgroup/memory.current", gib(4).to_string().leak());
+        assert_eq!(cgroup_headroom_mib(&c), Some(12 * 1024));
     }
 
     const MEMINFO_28G: &str = "MemTotal:       29360128 kB\nMemFree: 1 kB\n";

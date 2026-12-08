@@ -7,7 +7,7 @@ use crate::allocator::{
     ActiveLease, DiskLedger, DroneState, LeaseState, MintMem, Promotion, ServedAge, StandbyStarts,
     Unmet, admissible_slots, max_slots,
 };
-use crate::classes::{Class, Classes, Scope, disk_labels_mib};
+use crate::classes::{Class, Classes, Scope, disk_labels_mib, mem_labels_mib};
 use crate::probe::Capacity;
 use crate::store::{LeaseRow, LeaseStatus};
 
@@ -25,6 +25,7 @@ pub(crate) fn as_active(l: &LeaseRow) -> ActiveLease {
         },
         disk_mib: disk_labels_mib(&l.labels),
         mem_mib: l.reserve_mib,
+        mem_floor_mib: mem_labels_mib(&l.labels),
     }
 }
 
@@ -470,6 +471,7 @@ mod tests {
             state: LeaseState::Held,
             disk_mib: None,
             mem_mib: None,
+            mem_floor_mib: None,
         });
         let promote = [Promotion {
             class: Class::Medium,

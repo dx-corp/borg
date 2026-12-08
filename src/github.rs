@@ -22,6 +22,8 @@ use crate::telemetry::{Conclusion, FailureClass, JobTelemetry, StepTiming};
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowJob {
     pub id: u64,
+    #[serde(skip)]
+    listed_at: Option<i64>,
     #[serde(default)]
     pub run_id: u64,
     #[serde(default)]
@@ -103,7 +105,22 @@ fn recent_active_missing(listed: &BTreeSet<u64>, recent: &[RunRef]) -> Vec<u64> 
     missing.into_iter().collect()
 }
 
+/// The runs of `jobs` that still have a job not completed: the runs the next
+/// poll reads again whether or not GitHub's run listings return them.
+fn runs_with_open_jobs(jobs: &[WorkflowJob]) -> BTreeSet<u64> {
+    jobs.iter()
+        .filter(|j| j.status != "completed")
+        .map(|j| j.run_id)
+        .collect()
+}
+
 impl WorkflowJob {
+    pub(crate) fn queue_timestamps(&self) -> Option<(i64, i64)> {
+        let created = timestamp(&self.created_at)?;
+        let started = timestamp(self.started_at.as_deref()?)?;
+        (created <= started).then_some((created, started))
+    }
+
     pub fn queued(&self, repo: &str) -> Result<Option<QueuedJob>, GithubError> {
         if self.status != "queued" {
             return Ok(None);
@@ -113,12 +130,14 @@ impl WorkflowJob {
         Ok(Some(QueuedJob {
             id: self.id,
             repo: repo.to_owned(),
+            run_id: self.run_id,
             name: self.name.clone(),
             workflow_id: self.workflow_id,
             labels: self.labels.clone().ok_or_else(|| {
                 GithubError::Decode(format!("job {} missing queued labels", self.id))
             })?,
             created_at,
+            listed_at: self.listed_at,
         }))
     }
 
@@ -199,8 +218,11 @@ impl GithubError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedJob {
+    pub(crate) listed_at: Option<i64>,
     pub id: u64,
     pub repo: String,
+    /// The run the job belongs to.
+    pub run_id: u64,
     /// The job's display name; its family steers placement (see
     /// [`crate::profile::family_of`]).
     pub(crate) name: String,
@@ -259,6 +281,10 @@ pub struct GithubClient {
     etags: std::sync::Mutex<HashMap<String, CachedGet>>,
     /// Each repository's last complete jobs view, reused while quota is low.
     last_jobs: std::sync::Mutex<HashMap<String, (i64, Vec<WorkflowJob>)>>,
+    /// Per repository, the runs whose jobs were not all completed at the last
+    /// poll. The next poll reads each again even when the run listings leave
+    /// it out, so a queued job never drops out of demand between polls.
+    open_runs: std::sync::Mutex<HashMap<String, BTreeSet<u64>>>,
 }
 
 struct CachedGet {
@@ -356,6 +382,7 @@ impl GithubClient {
             auth: tokio::sync::Mutex::new(AuthState::default()),
             etags: std::sync::Mutex::new(HashMap::new()),
             last_jobs: std::sync::Mutex::new(HashMap::new()),
+            open_runs: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -608,11 +635,33 @@ impl GithubClient {
             );
             run_ids.insert(id);
         }
+        // The newest unfiltered page covers only the last hundred runs: on
+        // 2026-12-08 the main platform-ci run 47961089612 had hundreds of
+        // newer runs within 35 minutes, so in 32 of 180 polls over 3 hours the
+        // filtered listings left it out, nothing caught it, and its queued
+        // `rust-visibility-scan (rust)` job dropped out of demand and out of
+        // the pinned hold. A run seen with an open job is therefore read
+        // again until its jobs are all completed, listed or not.
+        let remembered: BTreeSet<u64> = self
+            .open_runs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(repo).cloned())
+            .unwrap_or_default();
+        let unlisted: BTreeSet<u64> = remembered.difference(&run_ids).copied().collect();
+        if !unlisted.is_empty() {
+            tracing::info!(
+                "{repo}: {} run(s) with open jobs at the last poll are missing from the run listings; polling them anyway: {unlisted:?}",
+                unlisted.len()
+            );
+            run_ids.extend(unlisted.iter().copied());
+        }
         // One jobs listing per run dominates a tick (hundreds of runs across
         // the watched repositories), so list several runs at once. Workers
         // borrow the client and pull run ids from a shared index; results are
         // put back in run-id order so the output does not depend on timing.
         let run_ids: Vec<u64> = run_ids.into_iter().collect();
+        let skipped: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
         let next = AtomicUsize::new(0);
         let worker = || async {
             let mut got: Vec<(usize, Vec<WorkflowJob>)> = Vec::new();
@@ -629,8 +678,15 @@ impl GithubClient {
                     .await
                 {
                     Ok(jobs) => jobs,
-                    Err(e) if e.is_transient() => {
+                    // A remembered run that no listing returned may be gone
+                    // (deleted, say): skipping it must not fail the poll.
+                    Err(e) if e.is_transient() || unlisted.contains(&run) => {
                         tracing::warn!("skipping run {repo}#{run} this poll: {e}");
+                        if e.is_transient()
+                            && let Ok(mut s) = skipped.lock()
+                        {
+                            s.push(run);
+                        }
                         Vec::new()
                     }
                     Err(e) => return Err(e),
@@ -655,7 +711,22 @@ impl GithubClient {
             parts.extend(w?);
         }
         parts.sort_unstable_by_key(|(i, _)| *i);
-        Ok(parts.into_iter().flat_map(|(_, jobs)| jobs).collect())
+        let jobs: Vec<WorkflowJob> = parts.into_iter().flat_map(|(_, jobs)| jobs).collect();
+        // A remembered run skipped on a transient failure stays remembered
+        // and is read again next poll; one GitHub refused otherwise (gone,
+        // say) is forgotten.
+        let mut open = runs_with_open_jobs(&jobs);
+        open.extend(
+            skipped
+                .into_inner()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| remembered.contains(r)),
+        );
+        if let Ok(mut m) = self.open_runs.lock() {
+            m.insert(repo.to_owned(), open);
+        }
+        Ok(jobs)
     }
 
     /// The jobs of one run: its latest attempt's (`filter` `latest`) or every
@@ -680,10 +751,12 @@ impl GithubClient {
                 ))
                 .await?;
             let n = jobs.jobs.len();
+            let listed_at = unix_now();
             out.extend(jobs.jobs.into_iter().map(|mut job| {
                 // The enclosing run is authoritative even if an older API omits run_id.
                 job.run_id = run;
                 job.workflow_id = workflow_id.or(job.workflow_id);
+                job.listed_at = Some(listed_at);
                 job
             }));
             if n < 100 {

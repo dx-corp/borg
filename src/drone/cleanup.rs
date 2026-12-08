@@ -376,7 +376,7 @@ fn open_work_root(path: &Path) -> Result<(std::os::fd::OwnedFd, String), String>
 ///
 /// **Which directory.** The container gets the whole work root, not the
 /// directory to empty, and deletes nothing unless the directory it was given
-/// is the one the drone opened ([`open_work_root`], [`ROOT_REMOVE_SCRIPT`]):
+/// is the one the drone opened (`open_work_root`, `ROOT_REMOVE_SCRIPT`):
 /// a job that swaps the work root or its parent for a symlink between the
 /// drone's check and Docker's mount gets a container that exits. Inside the
 /// container `find` never follows a symlink, and a symlink that leads out of
@@ -384,7 +384,7 @@ fn open_work_root(path: &Path) -> Result<(std::os::fd::OwnedFd, String), String>
 ///
 /// **Which image.** Jobs share the Docker image store and can retag, load
 /// and delete images through their endpoint, so a tag proves nothing. The
-/// image is named by digest ([`cleanup_image`]), pulled by that digest when
+/// image is named by digest (`cleanup_image`), pulled by that digest when
 /// it is missing, accepted only when Docker reports that digest for it, and
 /// run by its image id. A drone that has run one id refuses another.
 ///
@@ -396,7 +396,7 @@ fn open_work_root(path: &Path) -> Result<(std::os::fd::OwnedFd, String), String>
 /// not do this: busybox ignores it under `-delete` and emptied a tmpfs
 /// mounted in a slot when this was tried with a recursive mount.
 ///
-/// **The container.** It is killed after [`ROOT_REMOVE_LIMIT`]. A removal
+/// **The container.** It is killed after `ROOT_REMOVE_LIMIT`. A removal
 /// counts only when no removal container for the directory is left: one that
 /// outlived its client would go on deleting under the next lease.
 pub struct RootRemover {
@@ -411,7 +411,7 @@ pub struct RootRemover {
 }
 
 impl RootRemover {
-    /// `probe_image` is `host_invariants.probe_image`; see [`cleanup_image`].
+    /// `probe_image` is `host_invariants.probe_image`; see `cleanup_image`.
     pub fn new(exec: Arc<dyn Exec>, docker: &str, probe_image: &str) -> Self {
         let (image, digest) = cleanup_image(probe_image);
         Self {

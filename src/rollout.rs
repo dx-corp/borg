@@ -15,9 +15,9 @@
 //!    it goes idle, and it gets work only when owned hosts are full.
 //!
 //!    A canary updates only once the work it holds has finished, so the host
-//!    chosen is the one that can update soonest ([`canary_preference`]): one
+//!    chosen is the one that can update soonest (`canary_preference`): one
 //!    holding no work, else the one whose work is expected to finish first
-//!    ([`DroneView::drain_eta_secs`]). A host expected to hold work past
+//!    (`DroneView::drain_eta_secs`). A host expected to hold work past
 //!    `drain_timeout_secs` is the last choice.
 //!
 //!    A canary that can prove nothing is replaced by another host of its OS:
@@ -80,7 +80,7 @@
 //! resets it or the target changes. A newer target that only follows the queen's
 //! build waits for the rollout in flight, unless that rollout's stage has not
 //! moved for `soak_secs + supersede_stalled_after_secs` (see
-//! [`settled_target`]); the canary stage is timed from the start of the
+//! `settled_target`); the canary stage is timed from the start of the
 //! rollout, so replacing a canary does not put the newer build off. The module
 //! is pure: the caller supplies the clock, the
 //! fleet view and the job outcomes, and persists the returned state.
@@ -356,7 +356,7 @@ pub struct RolloutState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cordoned: Vec<String>,
     /// Canaries replaced in this rollout, by reason
-    /// ([`CANARY_REPLACEMENT_REASONS`]).
+    /// (`CANARY_REPLACEMENT_REASONS`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub canary_replacements: BTreeMap<String, u32>,
     /// Canaries that ran the target and finished no job for
@@ -436,6 +436,11 @@ pub struct DroneView {
     /// Leases of each class the drone holds when empty; capacity a told drone
     /// takes out of service until it updates.
     pub(crate) slots: BTreeMap<Class, u32>,
+    /// Its extra placement labels (`cgroup-host-ns`, `gcp-usc1`, ...). A job
+    /// that asks for one runs only on a drone that carries it, so
+    /// a busy drone that is the last in-service carrier of one among the
+    /// drones serving its work waits ([`last_label_carrier`]).
+    pub(crate) labels: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -568,7 +573,8 @@ fn out_of_service(
 /// updating runs that class in a scope `d`'s trust admits. On 12/05 a wave
 /// drained borg-deploy-pve50, the only deploy-trusted drone, behind one long
 /// lease, and every deploy job waited 70 minutes. An idle drone updates at
-/// once, so only a busy one is held back.
+/// once, so only a busy one is held back. Labels are judged apart, by
+/// [`last_label_carrier`].
 fn last_of_scope(
     st: &RolloutState,
     drones: &[DroneView],
@@ -607,6 +613,53 @@ fn last_of_scope(
         }
     }
     None
+}
+
+/// The extra label `d` is the last busy carrier of, if telling it now would
+/// leave none: no other fresh, schedulable drone in service and not already
+/// updating carries it and runs a class `d` runs in a scope `d`'s trust
+/// admits. A job that asks for the label runs only there: on 12/07 GCP
+/// deploy drones counted for pve50, which alone carries `cgroup-host-ns`;
+/// the wave cordoned it behind a promotion finalizer that waited on a Dex
+/// gate only pve50 could run, and every promotion stalled. A label is judged
+/// apart from the class and scope ([`last_of_scope`]): requiring every other
+/// home of a scope to carry it held pve50 for main jobs that never ask for
+/// it.
+fn last_label_carrier<'a>(
+    st: &RolloutState,
+    drones: &[DroneView],
+    target: &str,
+    d: &'a DroneView,
+) -> Option<&'a str> {
+    if !d.in_service || !d.has_active_leases {
+        return None;
+    }
+    let updating = |o: &DroneView| {
+        st.members.contains(&o.name)
+            && !o
+                .version
+                .as_deref()
+                .is_some_and(|v| same_release(v, target))
+    };
+    let shares_work = |o: &DroneView| {
+        d.slots.iter().filter(|&(_, &n)| n > 0).any(|(c, _)| {
+            o.slots.get(c).is_some_and(|&n| n > 0)
+                && [Scope::Deploy, Scope::Main, Scope::Pr]
+                    .into_iter()
+                    .any(|scope| d.trust.admits(scope) && o.trust.admits(scope))
+        })
+    };
+    d.labels.iter().map(String::as_str).find(|label| {
+        !drones.iter().any(|o| {
+            o.name != d.name
+                && o.fresh
+                && !o.held
+                && o.in_service
+                && !updating(o)
+                && o.labels.contains(*label)
+                && shares_work(o)
+        })
+    })
 }
 
 /// Tell drones the target, by name, until the wave has `want` members, as far
@@ -667,6 +720,13 @@ fn tell_within_capacity(
                     d.name,
                     c.as_str(),
                     scope.as_str()
+                ));
+                continue;
+            }
+            if let Some(label) = last_label_carrier(st, drones, target, d) {
+                why.get_or_insert(format!(
+                    "{} waits: it is the last drone in service carrying {label}",
+                    d.name
                 ));
                 continue;
             }

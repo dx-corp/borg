@@ -24,11 +24,19 @@ use crate::rollout::RolloutState;
 use crate::secret::Secret;
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS queen_leader (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    holder TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    generation INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS drones (
     name           TEXT PRIMARY KEY,
     token_hash     TEXT NOT NULL UNIQUE,
     enrolled_at    INTEGER NOT NULL,
     last_heartbeat INTEGER,
+    first_heartbeat INTEGER,
     capacity       TEXT,
     caps           TEXT,
     accepting      INTEGER NOT NULL DEFAULT 1,
@@ -147,6 +155,7 @@ CREATE TABLE IF NOT EXISTS leases (
     jit_config   TEXT,
     state        TEXT NOT NULL,
     created_at   INTEGER NOT NULL,
+    minted_at    INTEGER,
     expires_at   INTEGER NOT NULL,
     finished_at  INTEGER,
     exit_code    INTEGER,
@@ -178,6 +187,21 @@ CREATE TABLE IF NOT EXISTS job_telemetry (
     finished_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS job_telemetry_finished ON job_telemetry(finished_at);
+CREATE TABLE IF NOT EXISTS github_job_queue (
+    repo TEXT NOT NULL,
+    job_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    first_seen_at INTEGER,
+    lease_id TEXT,
+    placement_at INTEGER,
+    started_at INTEGER,
+    vm_boot_secs INTEGER,
+    class TEXT,
+    scope TEXT,
+    PRIMARY KEY (repo, job_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS github_job_queue_lease ON github_job_queue(lease_id);
+CREATE INDEX IF NOT EXISTS github_job_queue_created ON github_job_queue(created_at);
 -- Host load at lease start and end, with the GitHub job the lease ran; see
 -- hostdiag.rs. Pruned after seven days and to a row cap.
 CREATE TABLE IF NOT EXISTS lease_hosts (
@@ -323,6 +347,7 @@ impl LeaseStatus {
 pub struct DroneRow {
     pub name: String,
     pub last_heartbeat: Option<i64>,
+    pub(crate) first_heartbeat: Option<i64>,
     pub capacity: Option<Capacity>,
     pub caps: HostCaps,
     pub accepting: bool,
@@ -532,17 +557,32 @@ pub struct Store {
 
 fn breaker_row(
     row: Option<&sqlx::sqlite::SqliteRow>,
-) -> Result<(crate::burst::Breaker, i64), StoreError> {
+    pools: &[crate::burst::Pool],
+) -> Result<(crate::burst::Breakers, i64), StoreError> {
     Ok(match row {
-        Some(r) => (
-            crate::burst::Breaker {
-                failures: u32::try_from(r.try_get::<i64, _>("failures")?).unwrap_or(u32::MAX),
-                tripped_at: r.try_get("tripped_at")?,
-                reason: r.try_get("reason")?,
-            },
-            r.try_get("version")?,
-        ),
-        None => (crate::burst::Breaker::default(), 0),
+        Some(r) => {
+            let version = r.try_get("version")?;
+            let mut scoped: crate::burst::Breakers =
+                if r.try_get::<Option<i64>, _>("pools_version")? == Some(version) {
+                    from_text(&r.try_get::<String, _>("pools")?)?
+                } else {
+                    // Retain the legacy gate while any affected pool waits for a
+                    // probe. A rollback writer owns the row if the versions differ.
+                    let legacy = crate::burst::Breaker {
+                        failures: u32::try_from(r.try_get::<i64, _>("failures")?)
+                            .unwrap_or(u32::MAX),
+                        tripped_at: r.try_get("tripped_at")?,
+                        reason: r.try_get("reason")?,
+                    };
+                    pools
+                        .iter()
+                        .map(|p| (p.name.clone(), legacy.clone()))
+                        .collect()
+                };
+            scoped.retain(|name, _| pools.iter().any(|pool| &pool.name == name));
+            (scoped, version)
+        }
+        None => (crate::burst::Breakers::new(), 0),
     })
 }
 
@@ -713,6 +753,7 @@ impl Store {
             "ALTER TABLE drones ADD COLUMN quarantine_strikes INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE drones ADD COLUMN health_cleared_at INTEGER",
             "ALTER TABLE drones ADD COLUMN version_since INTEGER",
+            "ALTER TABLE drones ADD COLUMN first_heartbeat INTEGER",
             "ALTER TABLE drones ADD COLUMN reclaim TEXT",
             "ALTER TABLE drones ADD COLUMN env_facts TEXT",
             "ALTER TABLE leases ADD COLUMN preempted_at INTEGER",
@@ -725,6 +766,10 @@ impl Store {
             "ALTER TABLE clients ADD COLUMN expires_at INTEGER",
             "ALTER TABLE drones ADD COLUMN runs_units INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE drones ADD COLUMN silent_from INTEGER",
+            "ALTER TABLE burst_breaker ADD COLUMN pools TEXT",
+            "ALTER TABLE burst_breaker ADD COLUMN pools_version INTEGER",
+            "ALTER TABLE burst_vms ADD COLUMN enrolled_at INTEGER",
+            "ALTER TABLE burst_vms ADD COLUMN bootstrap_stage TEXT",
             "ALTER TABLE drones ADD COLUMN silent_until INTEGER",
             "ALTER TABLE drones ADD COLUMN suspect_until INTEGER",
             // 1 while a host-lost rerun claim waits for GitHub's answer.
@@ -734,6 +779,7 @@ impl Store {
             // What the lease reserves when the queen sized it by its job; NULL
             // is its class size.
             "ALTER TABLE leases ADD COLUMN reserve_mib INTEGER",
+            "ALTER TABLE leases ADD COLUMN minted_at INTEGER",
             // The GitHub job the lease's runner took, as job memory names a
             // job: repository, workflow id and job name, with the workflow's
             // display name. NULL until the queen has seen the job with its
@@ -792,15 +838,19 @@ impl Store {
         now: i64,
     ) -> Result<(), StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        sqlx::query("UPDATE drones SET last_heartbeat = ?, capacity = ?, caps = ?, accepting = ?, cache_stats = ? WHERE name = ?")
-            .bind(now)
-            .bind(to_text(capacity)?)
-            .bind(to_text(caps)?)
-            .bind(i64::from(accepting))
-            .bind(to_text(&cache_stats)?)
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE drones SET last_heartbeat = ?1,
+            first_heartbeat = CASE WHEN last_heartbeat IS NULL THEN ?1 ELSE first_heartbeat END,
+            capacity = ?2, caps = ?3, accepting = ?4, cache_stats = ?5 WHERE name = ?6",
+        )
+        .bind(now)
+        .bind(to_text(capacity)?)
+        .bind(to_text(caps)?)
+        .bind(i64::from(accepting))
+        .bind(to_text(&cache_stats)?)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -875,7 +925,7 @@ impl Store {
     pub async fn drones(&self) -> Result<Vec<DroneRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT name, last_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, extra_labels, bids, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
+            "SELECT name, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, extra_labels, bids, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -888,6 +938,7 @@ impl Store {
                 Ok(DroneRow {
                     name: r.get("name"),
                     last_heartbeat: r.get("last_heartbeat"),
+                    first_heartbeat: r.get("first_heartbeat"),
                     capacity: capacity.as_deref().map(from_text).transpose()?,
                     caps: caps
                         .as_deref()
@@ -946,7 +997,8 @@ impl Store {
     pub(crate) async fn burst_vms(&self) -> Result<Vec<crate::burst::BurstVm>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT drone, vm, zone, created_at, draining_at, ended_at, scrubbed_at FROM burst_vms ORDER BY created_at, drone",
+            "SELECT drone, vm, zone, created_at, draining_at, ended_at, scrubbed_at, \
+             COALESCE(enrolled_at, scrubbed_at) AS enrolled_at, bootstrap_stage FROM burst_vms ORDER BY created_at, drone",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -960,16 +1012,64 @@ impl Store {
                 draining_at: r.get("draining_at"),
                 ended_at: r.get("ended_at"),
                 scrubbed_at: r.get("scrubbed_at"),
+                enrolled_at: r.get("enrolled_at"),
+                bootstrap_stage: r.get("bootstrap_stage"),
             })
             .collect())
     }
 
-    /// Replace the burst VM list with `vms` (a handful of rows, written
-    /// whole after every live pass so a restart keeps the spend record).
-    pub(crate) async fn save_burst_vms(
+    pub(super) async fn burst_heartbeat(
+        &self,
+        drone: &str,
+    ) -> Result<Option<(i64, i64)>, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query_as! macros need a build-time database
+        Ok(sqlx::query_as(
+            "SELECT COALESCE(first_heartbeat, last_heartbeat), last_heartbeat FROM drones WHERE name = ? AND last_heartbeat IS NOT NULL",
+        )
+        .bind(drone)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub(super) async fn save_bootstrap_stage(
+        &self,
+        vm: &crate::burst::BurstVm,
+    ) -> Result<(), StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        sqlx::query(
+            "UPDATE burst_vms SET bootstrap_stage = ? WHERE drone = ? AND ended_at IS NULL",
+        )
+        .bind(&vm.bootstrap_stage)
+        .bind(&vm.drone)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Checkpoint an accepted create before waiting for GCE. Other VM
+    /// transitions must commit with their breaker effects at the end of the pass.
+    pub(super) async fn record_burst_launch(
+        &self,
+        vm: &crate::burst::BurstVm,
+    ) -> Result<(), StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        sqlx::query("INSERT INTO burst_vms (drone, vm, zone, created_at) VALUES (?, ?, ?, ?)")
+            .bind(&vm.drone)
+            .bind(&vm.vm)
+            .bind(&vm.zone)
+            .bind(vm.created_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Commit VM transitions and their breaker effects together. An operator
+    /// reset that wins the version check still allows the VM records to commit.
+    pub(super) async fn save_burst_pass(
         &self,
         vms: &[crate::burst::BurstVm],
-    ) -> Result<(), StoreError> {
+        breaker: Option<(&crate::burst::Breakers, i64, i64)>,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query("DELETE FROM burst_vms")
@@ -978,7 +1078,7 @@ impl Store {
         for v in vms {
             // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
             sqlx::query(
-                "INSERT INTO burst_vms (drone, vm, zone, created_at, draining_at, ended_at, scrubbed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO burst_vms (drone, vm, zone, created_at, draining_at, ended_at, scrubbed_at, enrolled_at, bootstrap_stage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&v.drone)
             .bind(&v.vm)
@@ -987,11 +1087,19 @@ impl Store {
             .bind(v.draining_at)
             .bind(v.ended_at)
             .bind(v.scrubbed_at)
+            .bind(v.enrolled_at)
+            .bind(&v.bootstrap_stage)
             .execute(&mut *tx)
             .await?;
         }
+        let saved = match breaker {
+            Some((breakers, version, now)) => {
+                Self::save_burst_breaker(&mut tx, breakers, version, now).await?
+            }
+            None => true,
+        };
         tx.commit().await?;
-        Ok(())
+        Ok(saved)
     }
 
     /// The control overrides in force (see [`crate::control`]).
@@ -1076,30 +1184,35 @@ impl Store {
 
     /// The burst enrollment circuit breaker (see [`crate::burst::Breaker`])
     /// and its row version (0 when never written: closed, no failures).
-    pub(super) async fn burst_breaker(&self) -> Result<(crate::burst::Breaker, i64), StoreError> {
+    pub(super) async fn burst_breaker(
+        &self,
+        pools: &[crate::burst::Pool],
+    ) -> Result<(crate::burst::Breakers, i64), StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let row = sqlx::query(
-            "SELECT failures, tripped_at, reason, version FROM burst_breaker WHERE id = 1",
+            "SELECT failures, tripped_at, reason, version, pools, pools_version FROM burst_breaker WHERE id = 1",
         )
         .fetch_optional(&self.pool)
         .await?;
-        breaker_row(row.as_ref())
+        breaker_row(row.as_ref(), pools)
     }
 
     /// Write the breaker if its row is still at `version` (what the caller
     /// read). False when another writer (an operator reset) got there first;
     /// the caller's update is then dropped and the next pass starts over.
-    pub(super) async fn save_burst_breaker(
-        &self,
-        b: &crate::burst::Breaker,
+    async fn save_burst_breaker(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        breakers: &crate::burst::Breakers,
         version: i64,
         now: i64,
     ) -> Result<bool, StoreError> {
+        let b = crate::burst::breaker_summary(breakers);
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let done = sqlx::query(
-            "INSERT INTO burst_breaker (id, failures, tripped_at, reason, updated_at, version) VALUES (1, ?, ?, ?, ?, ?) \
+            "INSERT INTO burst_breaker (id, failures, tripped_at, reason, updated_at, version, pools, pools_version) VALUES (1, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET failures = excluded.failures, tripped_at = excluded.tripped_at, \
-             reason = excluded.reason, updated_at = excluded.updated_at, version = excluded.version \
+             reason = excluded.reason, updated_at = excluded.updated_at, version = excluded.version, \
+             pools = excluded.pools, pools_version = excluded.pools_version \
              WHERE burst_breaker.version = ?",
         )
         .bind(i64::from(b.failures))
@@ -1107,8 +1220,10 @@ impl Store {
         .bind(&b.reason)
         .bind(now)
         .bind(version + 1)
+        .bind(to_text(breakers)?)
+        .bind(version + 1)
         .bind(version)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         Ok(done.rows_affected() == 1)
     }
@@ -1118,6 +1233,7 @@ impl Store {
     /// the state it replaced.
     pub(super) async fn reset_burst_breaker(
         &self,
+        pools: &[crate::burst::Pool],
         actor: &str,
         reason: &str,
         now: i64,
@@ -1125,20 +1241,26 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let row = sqlx::query(
-            "SELECT failures, tripped_at, reason, version FROM burst_breaker WHERE id = 1",
+            "SELECT failures, tripped_at, reason, version, pools, pools_version FROM burst_breaker WHERE id = 1",
         )
         .fetch_optional(&mut *tx)
         .await?;
-        let (old, version) = breaker_row(row.as_ref())?;
+        let (old, version) = breaker_row(row.as_ref(), pools)?;
+        let cleared = crate::burst::Breakers::new();
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
-            "INSERT OR REPLACE INTO burst_breaker (id, failures, tripped_at, reason, updated_at, version) VALUES (1, 0, NULL, NULL, ?, ?)",
+            "INSERT OR REPLACE INTO burst_breaker (id, failures, tripped_at, reason, updated_at, version, pools, pools_version) VALUES (1, 0, NULL, NULL, ?, ?, ?, ?)",
         )
         .bind(now)
         .bind(version + 1)
+        .bind(to_text(&cleared)?)
+        .bind(version + 1)
         .execute(&mut *tx)
         .await?;
-        let state = |b: &crate::burst::Breaker| serde_json::json!({"tripped": b.tripped(), "failures": b.failures, "reason": b.reason});
+        let state = |pools: &crate::burst::Breakers| {
+            let b = crate::burst::breaker_summary(pools);
+            serde_json::json!({"tripped": b.tripped(), "failures": b.failures, "reason": b.reason, "pools": pools})
+        };
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
             "INSERT INTO control_audit (at, actor, reason, key, old_value, old_source, new_value, new_source) VALUES (?, ?, ?, 'burst.breaker', ?, 'breaker', ?, 'operator_reset')",
@@ -1147,11 +1269,11 @@ impl Store {
         .bind(actor)
         .bind(reason)
         .bind(to_text(&state(&old))?)
-        .bind(to_text(&state(&crate::burst::Breaker::default()))?)
+        .bind(to_text(&state(&cleared))?)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(old)
+        Ok(crate::burst::breaker_summary(&old))
     }
 
     /// The newest control audit entries, newest first.
@@ -1559,10 +1681,18 @@ impl Store {
     }
 
     pub async fn insert_lease(&self, l: &LeaseRow) -> Result<(), StoreError> {
+        self.insert_minted_lease(l, None).await
+    }
+
+    pub(crate) async fn insert_minted_lease(
+        &self,
+        l: &LeaseRow,
+        minted_at: Option<i64>,
+    ) -> Result<(), StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
-            "INSERT INTO leases (id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO leases (id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, minted_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&l.id)
         .bind(&l.drone)
@@ -1576,6 +1706,7 @@ impl Store {
         .bind(l.created_at)
         .bind(l.expires_at)
         .bind(l.reserve_mib.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
+        .bind(minted_at)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2012,6 +2143,15 @@ CREATE TABLE leases (
 INSERT INTO drones (name, token_hash, enrolled_at) VALUES ('d1', 'hash-d1', 1);
 INSERT INTO leases (id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at)
 VALUES ('l1', 'd1', 'medium', 'pr', '[\"a\"]', 'borg-d1-l1', 7, 'jit', 'pending', 100, 400);
+CREATE TABLE burst_breaker (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    failures INTEGER NOT NULL,
+    tripped_at INTEGER,
+    reason TEXT,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL
+);
+INSERT INTO burst_breaker VALUES (1, 2, 200, 'legacy failure', 200, 7);
 ",
         )
         .execute(&mut conn)
@@ -2035,7 +2175,103 @@ VALUES ('l1', 'd1', 'medium', 'pr', '[\"a\"]', 'borg-d1-l1', 7, 'jit', 'pending'
             assert_eq!(drones.len(), 1);
             assert_eq!(drones[0].name, "d1");
             assert_eq!(s.lease("l1").await.unwrap().unwrap().runner_id, 7);
+            let cfg: crate::burst::BurstSettings = serde_json::from_value(serde_json::json!({
+                "max_drones": 1,
+                "budget": {"drone_hours_per_day": 10, "drone_hours_per_month": 100},
+                "scale_up": {"classes": ["heavy"], "weights": {"main": 3, "pr": 1},
+                             "min_weighted_unmet": 6, "sustained_secs": 600},
+                "scale_down": {"idle_secs": 900, "provision_grace_secs": 1500},
+                "gce": {"project": "p", "network": "n", "subnet": "s", "machine_type": "m",
+                        "zones": ["us-central1-a"]}
+            }))
+            .unwrap();
+            let (breakers, version) = s.burst_breaker(&cfg.pools()).await.unwrap();
+            assert_eq!(version, 7);
+            assert_eq!(breakers["default"].tripped_at, Some(200));
         }
+    }
+
+    #[tokio::test]
+    async fn launch_checkpoint_leaves_prior_enrollment_for_the_breaker_pass() {
+        let store = Store::open_in_memory().await.unwrap();
+        let vm = |name: &str| {
+            crate::burst::new_vm(
+                name.into(),
+                format!("borg-{name}"),
+                "us-central1-a".into(),
+                1,
+            )
+        };
+        let mut first = vm("gcp-light-first");
+        store
+            .save_burst_pass(std::slice::from_ref(&first), None)
+            .await
+            .unwrap();
+        first.enrolled_at = Some(2);
+        let second = vm("gcp-light-second");
+        store.record_burst_launch(&second).await.unwrap();
+
+        let persisted = store.burst_vms().await.unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].drone, first.drone);
+        assert_eq!(persisted[0].enrolled_at, None);
+        assert_eq!(persisted[1].drone, second.drone);
+
+        store.save_burst_pass(&[first, second], None).await.unwrap();
+        assert_eq!(store.burst_vms().await.unwrap()[0].enrolled_at, Some(2));
+    }
+
+    #[tokio::test]
+    async fn breaker_reset_keeps_scoped_version_and_fences_in_flight_pass() {
+        let s = Store::open_in_memory().await.unwrap();
+        let (_, version) = s.burst_breaker(&[]).await.unwrap();
+        let tripped = crate::burst::Breakers::from([(
+            "light".into(),
+            crate::burst::Breaker {
+                failures: 2,
+                tripped_at: Some(100),
+                reason: Some("missed heartbeat".into()),
+            },
+        )]);
+        assert!(
+            s.save_burst_pass(&[], Some((&tripped, version, 100)))
+                .await
+                .unwrap()
+        );
+        s.reset_burst_breaker(&[], "ops", "fixed bootstrap", 200)
+            .await
+            .unwrap();
+
+        let vm = crate::burst::BurstVm {
+            drone: "gcp-light-test".into(),
+            vm: "borg-gce-light-test".into(),
+            zone: "us-central1-a".into(),
+            created_at: 101,
+            draining_at: None,
+            ended_at: Some(201),
+            scrubbed_at: None,
+            enrolled_at: None,
+            bootstrap_stage: Some("toolchain failed after 100s".into()),
+        };
+        assert!(
+            !s.save_burst_pass(&[vm], Some((&tripped, version + 1, 201)))
+                .await
+                .unwrap()
+        );
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let row = sqlx::query_as::<_, (i64, String, i64)>(
+            "SELECT version, pools, pools_version FROM burst_breaker WHERE id = 1",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (version + 2, "{}".into(), version + 2));
+        let vms = s.burst_vms().await.unwrap();
+        assert_eq!(vms.len(), 1);
+        assert_eq!(
+            vms[0].bootstrap_stage.as_deref(),
+            Some("toolchain failed after 100s")
+        );
     }
 
     #[tokio::test]

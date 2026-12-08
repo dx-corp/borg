@@ -160,6 +160,12 @@ pub struct LiveFacts {
     /// The admission state this drone settled in on the previous pass.
     #[serde(default)]
     pub(crate) admission_prev: Option<AdmissionState>,
+    /// The least memory (MiB) a limited cgroup above the drone leaves
+    /// ([`crate::envcontract::EnvFacts::mem_headroom_mib`]); `None` when no
+    /// ancestor sets a limit or it was not measured. A `borg-mem-<N>g` job
+    /// is placed only where this is at least N.
+    #[serde(default)]
+    pub(crate) mem_headroom_mib: Option<u64>,
 }
 
 /// One node's memory as a drone on it reports it.
@@ -445,7 +451,7 @@ pub enum LeaseState {
     /// Granted or minted, runner idle: can still absorb queued demand.
     Pending,
     /// Runner is executing a job: consumes capacity and keeps its class's
-    /// running disk reserve ([`DroneState::disk_reserve_mib`]) for what the
+    /// running disk reserve (`DroneState::disk_reserve_mib`) for what the
     /// job may still write.
     Running,
     /// Granted or placed and not started, but covering no queued demand (a
@@ -465,7 +471,7 @@ pub struct ActiveLease {
     pub state: LeaseState,
     /// Free work disk this lease needs to start, MiB, when its job asked for
     /// more than its class needs (`borg-disk-<N>g`). Until it runs it holds
-    /// the larger of the two; see [`ActiveLease::disk_need_on`].
+    /// the larger of the two; see `ActiveLease::disk_need_on`.
     #[serde(default)]
     pub disk_mib: Option<u64>,
     /// Memory this lease reserves, MiB, when the queen sized it by its job
@@ -473,6 +479,10 @@ pub struct ActiveLease {
     /// it picked up is known to need. `None` holds its class's memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_mib: Option<u64>,
+    /// The memory its runner's labels declare (`borg-mem-<N>g`), MiB: only a
+    /// runner minted with that label is handed a job that asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_floor_mib: Option<u64>,
 }
 
 impl ActiveLease {
@@ -485,6 +495,7 @@ impl ActiveLease {
             state: LeaseState::Running,
             disk_mib: None,
             mem_mib: None,
+            mem_floor_mib: None,
         }
     }
 
@@ -498,6 +509,7 @@ impl ActiveLease {
             state,
             disk_mib: crate::classes::disk_labels_mib(&g.labels),
             mem_mib: Some(g.mem_mib),
+            mem_floor_mib: crate::classes::mem_labels_mib(&g.labels),
         }
     }
 
@@ -593,7 +605,7 @@ pub struct QueueAge {
 /// heavy-deploy builds queued since 21:45 kept the light-deploy IaC apply and
 /// the hourly drift check waiting from 22:37 while platform-api publishes took
 /// each heavy runner). The time since borg last granted the class measures
-/// what borg controls; see [`deploy_rank`].
+/// what borg controls; see `deploy_rank`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServedAge {
     pub class: Class,
@@ -660,7 +672,7 @@ pub const LARGER_HOLD_SECS: u64 = 600;
 /// - Enough of the drones that can host it to cover what waits are held: as
 ///   their smaller leases end the room is kept until it makes a larger slot,
 ///   and a smaller lease is granted there only into room that never could
-///   (what is left beside the larger leases it runs; [`Free::spares`]).
+///   (what is left beside the larger leases it runs; `Free::spares`).
 ///
 /// Smaller work whose oldest job has waited `after_secs` is no longer held
 /// off (the preference stays), so a small queue waits at most that long
@@ -947,7 +959,7 @@ pub struct ClassIdle {
 /// Idle room for one class that work of one scope could take: slots on
 /// drones whose trust and admission accept that scope. [`ClassIdle`] counts a
 /// deploy-only drone's room as idle for the class, so pull-request work could
-/// look covered by slots it can never use ([`idle_by_scope`]).
+/// look covered by slots it can never use (`idle_by_scope`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeIdle {
     pub class: Class,

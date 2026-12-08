@@ -488,81 +488,40 @@ async fn a_stuck_cancelled_delivery_run_is_not_forced_without_the_setting_or_onc
 }
 
 #[tokio::test]
-async fn a_red_superseded_main_run_finishes_its_verdict_jobs_before_it_is_cancelled() {
-    // 2026-11-20: 97 of the last 100 main platform-ci runs were cancelled
-    // once any job failed, before a `full-rust-test-shard` job could attest
-    // a closure verdict, so no main run ever banked one.
-    let rfc3339 = |secs_ago: i64| {
-        (time::OffsetDateTime::now_utc() - time::Duration::seconds(secs_ago))
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap()
-    };
+async fn a_red_superseded_main_run_runs_to_completion() {
+    // 2026-12-07: red main platform-ci runs were cancelled at their first
+    // failure once a newer push waited (run 47884353262 after 56 minutes,
+    // twelve jobs red, the rest unreported), so no main run finished all day.
     let push = |id: u64, status: &str, sha: &str| {
         json!({"id": id, "workflow_id": 1, "status": status, "event": "push",
             "head_sha": sha, "head_branch": "main", "pull_requests": []})
     };
-    let setup = |failed_secs_ago: i64, shard: &str| {
-        let shard = shard.to_string();
-        let failed_at = rfc3339(failed_secs_ago);
-        move |h: &Harness| {
+    for conclusion in ["failure", "cancelled", "timed_out"] {
+        let h = Harness::start(with(
+            json!({"superseded_push_branches": ["main"], "cancel_running": true}),
+        ))
+        .await;
+        {
             let mut st = h.state();
             st.pr_runs.push(push(1, "in_progress", "a"));
             st.pr_runs.push(push(2, "pending", "b"));
             st.jobs.push(
                 json!({"id": 10, "run_id": 1, "name": "ci-contract-checks (corpus)",
-                "status": "completed", "conclusion": "failure", "completed_at": failed_at}),
+                "status": "completed", "conclusion": conclusion}),
             );
-            let shard = if shard == "completed" {
-                json!({"id": 11, "run_id": 1, "name": "full-rust-test-shard (platform-api)",
-                    "status": "completed", "conclusion": "success"})
-            } else {
-                json!({"id": 11, "run_id": 1, "name": "full-rust-test-shard (platform-api)",
-                    "status": shard})
-            };
-            st.jobs.push(shard);
             st.jobs.push(
-                json!({"id": 12, "run_id": 1, "name": "platform-ui-e2e (1/6)",
+                json!({"id": 11, "run_id": 1, "name": "platform-ui-e2e (1/6)",
                 "status": "in_progress"}),
             );
         }
-    };
-    let rule = json!({"superseded_push_branches": ["main"], "cancel_running": true,
-        "verdict_jobs": ["full-rust-test-shard"], "verdict_wait_secs": 3600});
-
-    // A shard still running, 2 minutes after the first failure: kept.
-    let h = Harness::start(with(rule.clone())).await;
-    setup(120, "in_progress")(&h);
-    let r = h.janitor_pass().await;
-    assert_eq!(
-        (r.superseded_push, r.awaiting_verdicts, r.cancelled_running),
-        (1, 1, 0),
-        "{r:?}"
-    );
-    assert!(h.state().cancelled.is_empty());
-
-    // The shard attested and finished: the red run goes, whatever else runs.
-    let h = Harness::start(with(rule.clone())).await;
-    setup(120, "completed")(&h);
-    let r = h.janitor_pass().await;
-    assert_eq!((r.awaiting_verdicts, r.cancelled_running), (0, 1), "{r:?}");
-    assert_eq!(h.state().cancelled, [1]);
-
-    // Still waiting for a runner an hour after the first failure: the cap
-    // lets the newer tip start.
-    let h = Harness::start(with(rule)).await;
-    setup(3700, "queued")(&h);
-    let r = h.janitor_pass().await;
-    assert_eq!((r.awaiting_verdicts, r.cancelled_running), (0, 1), "{r:?}");
-    assert_eq!(h.state().cancelled, [1]);
-
-    // Without verdict_jobs the first failure cancels, as before.
-    let h = Harness::start(with(
-        json!({"superseded_push_branches": ["main"], "cancel_running": true}),
-    ))
-    .await;
-    setup(120, "in_progress")(&h);
-    let r = h.janitor_pass().await;
-    assert_eq!((r.awaiting_verdicts, r.cancelled_running), (0, 1), "{r:?}");
+        let r = h.janitor_pass().await;
+        assert_eq!(
+            (r.superseded_push, r.started_push, r.cancelled_running),
+            (1, 1, 0),
+            "{conclusion}: {r:?}"
+        );
+        assert!(h.state().cancelled.is_empty(), "{conclusion}");
+    }
 }
 
 #[tokio::test]
@@ -657,10 +616,10 @@ async fn a_publishing_delivery_holder_reading_pending_keeps_its_publish_jobs() {
 }
 
 #[tokio::test]
-async fn a_red_main_holder_takes_the_cap_before_closed_pull_request_runs() {
-    // 2026-12-03: a red main platform-ci run held the main concurrency group
-    // for six hours because every pass spent its 50 cancels on closed pull
-    // requests first and deferred the holder.
+async fn superseded_main_pushes_take_the_cap_before_closed_pull_request_runs() {
+    // 2026-12-03: a superseded main platform-ci run held the main concurrency
+    // group for six hours because every pass spent its 50 cancels on closed
+    // pull requests first and deferred it.
     let rule = |max: u32| {
         with(json!({
             "cancel_running": true,
@@ -680,22 +639,17 @@ async fn a_red_main_holder_takes_the_cap_before_closed_pull_request_runs() {
             "head_sha": sha, "head_branch": "main", "pull_requests": []})
     };
 
-    // Three closed-PR runs, a cap of two, and a red main holder listed after
-    // them: the holder is cancelled in this pass, the PR runs take the rest.
+    // Three closed-PR runs, a cap of two, and an unstarted superseded main
+    // run listed after them: it is cancelled in this pass, the PR runs take
+    // the rest.
     let h = Harness::start(rule(2)).await;
     {
         let mut st = h.state();
         for id in 1..=3 {
             st.pr_runs.push(closed(id));
         }
-        st.pr_runs.push(push(10, "in_progress", "a"));
-        st.pr_runs.push(push(11, "pending", "b"));
-        st.jobs.push(json!({"id": 100, "run_id": 10, "name": "lint",
-            "status": "completed", "conclusion": "failure"}));
-        st.jobs.push(
-            json!({"id": 101, "run_id": 10, "name": "platform-ui-e2e (1/6)",
-            "status": "queued"}),
-        );
+        st.pr_runs.push(push(10, "queued", "a"));
+        st.pr_runs.push(push(11, "queued", "b"));
     }
     let r = h.janitor_pass().await;
     assert_eq!(
@@ -707,11 +661,11 @@ async fn a_red_main_holder_takes_the_cap_before_closed_pull_request_runs() {
             r.deferred,
             r.deferred_push
         ),
-        (1, 1, 3, 1, 2, 0),
+        (1, 0, 3, 2, 2, 0),
         "{r:?}"
     );
     let cancelled = h.state().cancelled.clone();
-    assert_eq!(cancelled, [10, 1], "the holder goes first");
+    assert_eq!(cancelled, [10, 1], "the main run goes first");
 
     // More superseded pushes than the cap: the leftover is reported as a
     // deferred push in /status.

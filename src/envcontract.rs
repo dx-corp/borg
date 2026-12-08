@@ -216,6 +216,11 @@ pub struct EnvFacts {
     /// without `host_metrics_url`.
     #[serde(default)]
     pub(crate) host_mem_available_mib: Option<u64>,
+    /// The least memory (MiB) any limited cgroup above the drone leaves:
+    /// `memory.max` less its working set, the measure a job's own memory
+    /// probe (Rust Hawk) applies. `None` when no ancestor sets a limit.
+    #[serde(default)]
+    pub(crate) mem_headroom_mib: Option<u64>,
     /// The node's name and boot time: drones reporting the same key share
     /// that node's memory.
     #[serde(default)]
@@ -1245,6 +1250,7 @@ mod tests {
             cpu_busy_pm: None,
             mem_psi_some_avg10_pm: None,
             host_mem_available_mib: None,
+            mem_headroom_mib: None,
             host_key: None,
             tools: Some(tool_map(&[
                 ("git", "git version 2.45.0"),

@@ -67,6 +67,10 @@ pub struct Explanation {
     /// Empty explicitly means no retained decision, not successful placement.
     pub history: Vec<HistoryEntry>,
     pub retention_limit: i64,
+    /// For a runner label, while the burst enrollment circuit breaker is
+    /// tripped: why no Compute Engine drone is being added for this demand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_breaker: Option<String>,
 }
 
 impl Explanation {
@@ -75,12 +79,16 @@ impl Explanation {
             key: key.into(),
             history,
             retention_limit: MAX_HISTORY,
+            burst_breaker: None,
         }
     }
 }
 
 pub fn render_text(report: &Explanation) -> String {
     let mut out = String::new();
+    if let Some(line) = &report.burst_breaker {
+        let _ = writeln!(out, "{line}");
+    }
     if report.history.is_empty() {
         let _ = writeln!(out, "{}: no retained placement decision", report.key);
         return out;

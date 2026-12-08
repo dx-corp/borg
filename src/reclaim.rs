@@ -38,6 +38,14 @@
 //! * **Cap.** `cache_slot_cap_gib` (0: none) bounds the slots of one cache
 //!   (`<cache_root>/<namespace>`) together; above it the least recently used
 //!   slots go in any mode.
+//! * **Target cap.** `slot_target_cap_gib` (120; 0: none) bounds each
+//!   `cargo-target/<generation>` of a CI cache slot. The current week's
+//!   generation is busy whenever a lease holds its slot, and a busy drone
+//!   hands the same low slots to lease after lease, so no cycle ever sees it
+//!   idle. The drone therefore checks it when it hands the slot to a lease,
+//!   before the job starts: one above the cap is removed (rotated), and the
+//!   job builds a fresh generation instead of failing its own capacity check
+//!   (`scripts/dev/local_build_capacity.py`, the same 120 GiB).
 //! * **Hygiene.** Below the high-water mark only items untouched for
 //!   `idle_max_age_secs` (7 days; 0 turns it off) are removed.
 //! * **Admission.** Free space below the queen's disk-admission floor means
@@ -191,6 +199,10 @@ pub struct ReclaimSettings {
     /// together, in GiB; above it the least recently used slots go in any
     /// mode. 0: no cap, slots go only by pressure and hygiene.
     pub(crate) cache_slot_cap_gib: u64,
+    /// Cap on one `cargo-target/<generation>` of a CI cache slot, in GiB,
+    /// checked when a lease is handed the slot: a generation above it is
+    /// rotated before the job starts. 0: no cap.
+    pub(crate) slot_target_cap_gib: u64,
     /// With default roots, also reclaim what the static GitHub runners on
     /// this host leave: their `_work` checkouts, tool caches and user caches
     /// while the runner has no job, their old `_diag` logs, and regenerable
@@ -301,6 +313,8 @@ impl Default for ReclaimSettings {
             interval_secs: 600,
             free_floor_gib: 0,
             cache_slot_cap_gib: 0,
+            // The CI capacity check's own limit (`LOCAL_BUILD_MAXIMUM_TARGET_GIB`).
+            slot_target_cap_gib: 120,
             static_runner_work: true,
             runner_diag_max_age_secs: 24 * 3600,
             tmp_max_age_secs: 24 * 3600,
@@ -380,6 +394,9 @@ impl ReclaimSettings {
         }
         if self.cache_slot_cap_gib > 65_536 {
             return Err("reclaim cache_slot_cap_gib is at most 65536".into());
+        }
+        if self.slot_target_cap_gib > 65_536 {
+            return Err("reclaim slot_target_cap_gib is at most 65536".into());
         }
         if self.max_deletions_per_cycle == 0 || self.interval_secs == 0 {
             return Err(
@@ -647,7 +664,7 @@ impl ReclaimStats {
         self.push_records(&cycle.records);
     }
 
-    fn push_records(&mut self, records: &[DeletionRecord]) {
+    pub(crate) fn push_records(&mut self, records: &[DeletionRecord]) {
         for r in records {
             if r.kind.is_wire_v1() {
                 self.recent.push(r.clone());
@@ -667,6 +684,19 @@ impl ReclaimStats {
             self.recent_ext.drain(..m).collect(),
         )
     }
+}
+
+/// Why a CI cache slot's cargo target generation of `size_bytes` must be
+/// rotated before a lease's job uses it, with the cap in bytes (`None`: at or
+/// under the cap, or no cap).
+pub(crate) fn slot_target_over_cap(cap_bytes: u64, size_bytes: u64) -> Option<String> {
+    (cap_bytes > 0 && size_bytes > cap_bytes).then(|| {
+        format!(
+            "slot target holds {} > {} cap; rotated before the lease's job",
+            gib(size_bytes),
+            gib(cap_bytes)
+        )
+    })
 }
 
 fn tier(k: Kind) -> u8 {
@@ -1077,6 +1107,21 @@ mod tests {
             self.deleted.borrow_mut().push(c.path.clone());
             Ok(c.size_bytes)
         }
+    }
+
+    #[test]
+    fn a_slot_target_rotates_only_above_its_cap() {
+        let cap = ReclaimSettings::default().slot_target_cap_gib * GIB;
+        assert_eq!(cap, 120 * GIB);
+        assert_eq!(slot_target_over_cap(cap, 120 * GIB), None);
+        let why = slot_target_over_cap(cap, 150 * GIB + GIB / 2).unwrap();
+        assert!(why.contains("150.5 GiB > 120.0 GiB cap"), "{why}");
+        assert_eq!(slot_target_over_cap(0, 500 * GIB), None);
+        let too_big = ReclaimSettings {
+            slot_target_cap_gib: 70_000,
+            ..ReclaimSettings::default()
+        };
+        assert!(too_big.validate().is_err());
     }
 
     fn cand(path: &str, kind: Kind, gib: u64, idle_h: u64) -> Candidate {

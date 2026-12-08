@@ -565,6 +565,23 @@ pub fn bound_reserve(
     (mib != class_mem_mib).then_some(mib)
 }
 
+/// What a lease reserves given what it would otherwise (`reserve`, `None`
+/// for its class size) and the memory its runner's labels declare
+/// (`floor_mib`, `borg-mem-<N>g`): the larger of the two. A declared floor
+/// is the job's own statement of what it needs, so a learned reservation
+/// never takes the lease under it; `None` again means the class size.
+pub fn floored_reserve(
+    reserve: Option<u64>,
+    class_mem_mib: u64,
+    floor_mib: Option<u64>,
+) -> Option<u64> {
+    let Some(floor) = floor_mib else {
+        return reserve;
+    };
+    let mib = reserve.unwrap_or(class_mem_mib).max(floor);
+    (mib != class_mem_mib).then_some(mib)
+}
+
 /// How far under the largest job its runner could be handed a runner may be
 /// sized, MiB: what a drone keeps back for its own system by default
 /// ([`crate::allocator::HostCaps::reserve_mem_mib`]). GitHub chooses which
@@ -731,6 +748,26 @@ pub(crate) type Cached = Option<(i64, u64, Arc<JobMemoryProfiles>)>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declared_floor_wins_over_a_smaller_learned_reservation() {
+        let heavy = 20 * 1024;
+        let floor = Some(18 * 1024);
+        // rust-visibility-scan (rust) learned 11456 MiB; its job declares 18 GiB.
+        assert_eq!(floored_reserve(Some(11_456), heavy, floor), Some(18 * 1024));
+        // Nothing learned: the class size already covers the floor.
+        assert_eq!(floored_reserve(None, heavy, floor), None);
+        // A learned reservation above the floor stands.
+        assert_eq!(
+            floored_reserve(Some(22 * 1024), heavy, floor),
+            Some(22 * 1024)
+        );
+        // A floor above the class size raises a class-sized lease.
+        assert_eq!(floored_reserve(None, 8 * 1024, floor), Some(18 * 1024));
+        // No floor: unchanged.
+        assert_eq!(floored_reserve(Some(11_456), heavy, None), Some(11_456));
+        assert_eq!(floored_reserve(None, heavy, None), None);
+    }
 
     const REPO: &str = "o/r";
     /// The id of the workflow these jobs belong to unless a test says otherwise.

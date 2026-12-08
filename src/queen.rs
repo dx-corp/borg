@@ -121,6 +121,8 @@ pub struct Snapshot {
     pub(crate) deploy_coverage: DeployCoverage,
     /// The burst rule after the last pass; `None` when burst is off.
     pub(super) burst: Option<BurstView>,
+    /// Main and deploy jobs queued past `capacity_alarm.job_wait_secs`.
+    pub(crate) stuck_jobs: Vec<StuckJob>,
     /// Cost-aware placement: running totals of where grants went and, in
     /// dry-run, where they would have gone.
     pub(crate) placement: crate::placement::PlacementView,
@@ -143,6 +145,8 @@ struct FleetWatch {
     starved_since: BTreeMap<Class, i64>,
     raised: BTreeSet<Class>,
     deploy: DeployCoverage,
+    /// Jobs whose `job_stuck` event is raised, by job id.
+    stuck: BTreeMap<u64, StuckJob>,
     /// Non-borg runner name to the pass time it was first seen offline.
     offline_since: BTreeMap<String, i64>,
     /// Main grants per class since that class last granted a pull request,
@@ -170,76 +174,6 @@ fn advance_pr_turns(
             Scope::Deploy => {}
         }
     }
-}
-
-/// Runners in the organization that borg did not mint, for one label.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct StaticRunners {
-    pub online: u32,
-    /// Online and not running a job: able to take a queued job right now.
-    pub idle: u32,
-}
-
-/// Group the organization's non-borg online runners by label.
-fn static_runners(runners: &[Runner], borg_prefix: &str) -> BTreeMap<String, StaticRunners> {
-    let mut out: BTreeMap<String, StaticRunners> = BTreeMap::new();
-    for r in runners
-        .iter()
-        .filter(|r| !r.name.starts_with(borg_prefix) && r.status == "online")
-    {
-        for l in &r.labels {
-            let e = out.entry(l.name.clone()).or_default();
-            e.online += 1;
-            if !r.busy {
-                e.idle += 1;
-            }
-        }
-    }
-    out
-}
-
-/// A non-borg runner that GitHub lists as offline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct OfflineRunner {
-    pub(super) name: String,
-    /// Custom labels only (`self-hosted`, `Linux` and the like are dropped).
-    labels: Vec<String>,
-    /// Unix time this queen first saw it offline (resets on a queen restart).
-    pub(super) offline_since: i64,
-}
-
-/// Labels GitHub assigns to every self-hosted runner.
-const BUILTIN_LABELS: [&str; 6] = ["self-hosted", "Linux", "macOS", "Windows", "X64", "ARM64"];
-
-/// The organization's non-borg runners that are offline, oldest first.
-/// `seen` carries first-seen times between passes and forgets runners that
-/// came back or were deleted.
-fn offline_static_runners(
-    runners: &[Runner],
-    borg_prefix: &str,
-    now: i64,
-    seen: &mut BTreeMap<String, i64>,
-) -> Vec<OfflineRunner> {
-    let offline: Vec<&Runner> = runners
-        .iter()
-        .filter(|r| !r.name.starts_with(borg_prefix) && r.status == "offline")
-        .collect();
-    seen.retain(|name, _| offline.iter().any(|r| &r.name == name));
-    let mut out: Vec<OfflineRunner> = offline
-        .into_iter()
-        .map(|r| OfflineRunner {
-            name: r.name.clone(),
-            labels: r
-                .labels
-                .iter()
-                .map(|l| l.name.clone())
-                .filter(|l| !BUILTIN_LABELS.contains(&l.as_str()))
-                .collect(),
-            offline_since: *seen.entry(r.name.clone()).or_insert(now),
-        })
-        .collect();
-    out.sort_by(|a, b| (a.offline_since, &a.name).cmp(&(b.offline_since, &b.name)));
-    out
 }
 
 /// Demand borg itself has to place: each unmet count less the idle non-borg
@@ -347,6 +281,7 @@ fn spend_bids(drones: &mut [DroneState], granted: &[ActiveLease]) {
 
 pub struct Queen {
     pub(crate) cfg: QueenConfig,
+    local_leader: Option<crate::local_lead::LocalLeader>,
     build: Option<QueenBuild>,
     pub(crate) store: Store,
     github: GithubClient,
@@ -486,6 +421,7 @@ impl Queen {
     pub fn new(cfg: QueenConfig, store: Store, github: GithubClient) -> Self {
         Self {
             cfg,
+            local_leader: None,
             build: None,
             store,
             github,
@@ -513,6 +449,20 @@ impl Queen {
             gce: None,
             control_token_hash: None,
             control_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_local_leader(mut self, leader: crate::local_lead::LocalLeader) -> Self {
+        self.local_leader = Some(leader);
+        self
+    }
+
+    fn mint_runner_name(&self, prefix: &str, drone: &str, lease: &str) -> String {
+        if let Some(leader) = &self.local_leader {
+            crate::lead::runner_name(prefix, drone, leader.epoch, lease)
+        } else {
+            format!("{prefix}{drone}-{lease}")
         }
     }
 
@@ -941,6 +891,7 @@ impl Queen {
             pinned::place(&pinned_groups, &mut runner_input, &unit_reserved, |j| {
                 self.summarize(j, now)
             });
+        let pinned_holds = pinned::hold(&pinned_groups, &mut runner_input, now);
         let mut allocation = allocate_reserved(&runner_input, &unit_reserved);
         // Dry-run: the same pure pass with paid drones costed, for comparison
         // only. Its grants are never minted.
@@ -968,6 +919,7 @@ impl Queen {
         deploy_decisions.append(&mut allocation.decisions);
         allocation.decisions = deploy_decisions;
         allocation.reserved_for.extend(unit_reserved);
+        allocation.reserved_for.extend(pinned_holds);
         // Runner demand this pass could not place, which units make room for.
         let runner_unmet: Vec<Demand> = allocation
             .unmet
@@ -1047,13 +999,14 @@ impl Queen {
             &allocation.admission,
             &runner_input.leases,
         );
-        let (starved_since, starved, deploy_coverage) = self
+        let (starved_since, starved, deploy_coverage, stuck_jobs) = self
             .watch_fleet(
                 now_ts,
                 &drone_rows,
                 &fresh_names,
                 (&idle_after, &preempt_ages, &unmet_placeable),
                 deploy_live,
+                &jobs,
             )
             .await;
         let mut mint_error = None;
@@ -1084,7 +1037,7 @@ impl Queen {
                 continue;
             };
             let lease_id = new_lease_id();
-            let runner_name = format!("{prefix}{}-{lease_id}", grant.drone_id);
+            let runner_name = self.mint_runner_name(&prefix, &grant.drone_id, &lease_id);
             let extra = extra_labels
                 .get(&grant.drone_id)
                 .map_or(&[][..], Vec::as_slice);
@@ -1123,7 +1076,8 @@ impl Queen {
                 reserve_mib: (grant.mem_mib != self.cfg.classes.spec(grant.class).mem_mib)
                     .then_some(grant.mem_mib),
             };
-            if let Err(e) = self.store.insert_lease(&row).await {
+            let minted_at = OffsetDateTime::now_utc().unix_timestamp();
+            if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
                 // Do not leave an unowned registration behind.
                 let _ = self.github.delete_runner(minted.runner_id).await;
                 lease_error = Some(e);
@@ -1349,6 +1303,7 @@ impl Queen {
             s.starved_since = starved_since;
             s.starved = starved;
             s.deploy_coverage = deploy_coverage;
+            s.stuck_jobs = stuck_jobs;
             s.burst = burst;
             s.placement.dry_run = self.cfg.placement.dry_run;
             s.placement.burst_cost_permille = self.cfg.placement.burst_cost_permille;
@@ -1383,7 +1338,7 @@ impl Queen {
         // this pass so unavailable job history cannot stall subsequent ticks.
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            self.collect_job_telemetry(&observed, now_ts),
+            self.collect_job_telemetry(&observed, &jobs, now_ts),
         )
         .await
         {
@@ -1431,7 +1386,7 @@ impl Queen {
                         break;
                     }
                     let lease_id = new_lease_id();
-                    let runner_name = format!("{prefix}{}-{lease_id}", drone.id);
+                    let runner_name = self.mint_runner_name(prefix, &drone.id, &lease_id);
                     let extra = view
                         .extra_labels
                         .get(&drone.id)
@@ -1469,7 +1424,8 @@ impl Queen {
                         expires_at: i64::MAX,
                         reserve_mib: None,
                     };
-                    if let Err(e) = self.store.insert_lease(&row).await {
+                    let minted_at = OffsetDateTime::now_utc().unix_timestamp();
+                    if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
                         let _ = self.github.delete_runner(minted.runner_id).await;
                         return Err(e.into());
                     }
@@ -1480,6 +1436,7 @@ impl Queen {
                         state: LeaseState::Standby,
                         disk_mib: None,
                         mem_mib: None,
+                        mem_floor_mib: None,
                     });
                 }
             }
@@ -1534,6 +1491,7 @@ impl Queen {
                         },
                         disk_mib: None,
                         mem_mib: None,
+                        mem_floor_mib: None,
                     })
                 })
                 .collect(),
@@ -1958,6 +1916,7 @@ impl Queen {
                     state: LeaseState::Held,
                     disk_mib: None,
                     mem_mib: None,
+                    mem_floor_mib: None,
                 };
                 base.push(lease.clone());
                 placed.leases.push(lease);
@@ -2019,9 +1978,17 @@ impl Queen {
     async fn collect_job_telemetry(
         &self,
         observed: &[(&str, WorkflowJob)],
+        queued: &[QueuedJob],
         now: i64,
     ) -> Result<(), QueenError> {
         let prefix = self.runner_prefix();
+        if let Err(e) = self
+            .store
+            .observe_job_queue(queued, &self.cfg.classes)
+            .await
+        {
+            tracing::warn!("could not store queued job timestamps: {e}");
+        }
         let by_job: HashMap<_, _> = observed
             .iter()
             .map(|(repo, job)| ((*repo, job.id), job))
@@ -2038,6 +2005,7 @@ impl Queen {
             if let (Some(id), Some(name)) = (job.runner_id, job.runner_name.as_deref())
                 && let Some(lease) = self.store.lease_for_runner(id, name).await?
             {
+                self.note_job_queue(&lease, repo, job).await;
                 self.store.remember_job(&lease, repo, job.id, now).await?;
                 self.store
                     .bind_lease_host_job(&lease, repo, job.run_id, job.id, &job.name)
@@ -2092,6 +2060,7 @@ impl Queen {
             {
                 continue;
             }
+            self.note_job_queue(&lease, &repo, &job).await;
             self.store
                 .bind_lease_host_job(&lease, &repo, job.run_id, job.id, &job.name)
                 .await?;
@@ -2111,6 +2080,23 @@ impl Queen {
         }
         self.resolve_killed_jobs(now).await;
         Ok(())
+    }
+
+    async fn note_job_queue(&self, lease: &LeaseRow, repo: &str, job: &WorkflowJob) {
+        let Some((class, scope)) = job
+            .labels
+            .as_deref()
+            .and_then(|labels| self.cfg.classes.labels_scope(labels))
+        else {
+            return;
+        };
+        if let Err(e) = self
+            .store
+            .bind_job_queue(lease, repo, job, (class, scope))
+            .await
+        {
+            tracing::warn!("could not store queue timings for {repo}/{}: {e}", job.id);
+        }
     }
 
     /// Learned drone profiles, recomputed from telemetry at most every
@@ -2415,9 +2401,25 @@ impl Queen {
         fresh: &BTreeSet<String>,
         (idle, queue_ages, unmet): (&[ClassIdle], &[QueueAge], &[Unmet]),
         deploy_live: Vec<String>,
-    ) -> (BTreeMap<Class, i64>, BTreeSet<Class>, DeployCoverage) {
+        jobs: &[QueuedJob],
+    ) -> (
+        BTreeMap<Class, i64>,
+        BTreeSet<Class>,
+        DeployCoverage,
+        Vec<StuckJob>,
+    ) {
         let alarm = &self.cfg.capacity_alarm;
-        let stale = capacity_alarm::stale_drones(rows, fresh, now);
+        let mut stale = capacity_alarm::stale_drones(rows, fresh, now);
+        // A starved class whose burst relief is held by the enrollment
+        // breaker says so, so the alarm names the lever.
+        match crate::control::breaker_view(self).await {
+            Ok(view) => {
+                if let Some(line) = view.and_then(|b| b.tripped_line()) {
+                    stale = format!("{stale}; {line}");
+                }
+            }
+            Err(e) => tracing::warn!("capacity alarm: read burst breaker failed: {e}"),
+        }
         let mut events: Vec<(String, &'static str, String)> = Vec::new();
         let state = {
             let mut w = self.watch.lock().expect("fleet watch lock");
@@ -2452,7 +2454,20 @@ impl Queen {
                 deploy_live,
                 unmet,
             ));
-            (w.starved_since.clone(), w.raised.clone(), w.deploy.clone())
+            let stuck = stuck_jobs::stuck_pass(
+                &mut w.stuck,
+                alarm,
+                &self.cfg.classes,
+                now,
+                jobs,
+                &mut events,
+            );
+            (
+                w.starved_since.clone(),
+                w.raised.clone(),
+                w.deploy.clone(),
+                stuck,
+            )
         };
         for (drone, event, reason) in events {
             tracing::warn!("{event} {drone}: {reason}");
@@ -2501,10 +2516,11 @@ impl Queen {
         let cfg = &effective;
         let max_run = cfg.gce.max_run_secs;
         let live = cfg.provisions();
+        let pools = cfg.pools();
         // Without the breaker's state the rule cannot know whether creates
         // are allowed, so it does nothing this pass.
-        let (mut breaker, breaker_version) = if live {
-            match self.store.burst_breaker().await {
+        let (breakers, breaker_version) = if live {
+            match self.store.burst_breaker(&pools).await {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!("burst: read circuit breaker failed: {e}");
@@ -2512,7 +2528,7 @@ impl Queen {
                 }
             }
         } else {
-            (crate::burst::Breaker::default(), 0)
+            (crate::burst::Breakers::new(), 0)
         };
         if live && !self.lock_burst().loaded {
             match self.store.burst_vms().await {
@@ -2531,7 +2547,6 @@ impl Queen {
             (true, Some(gce)) => self.discover_burst_vms(cfg, gce, rows, now).await,
             _ => Vec::new(),
         };
-        let pools = cfg.pools();
         let mut drones: Vec<ObservedDrone> = rows
             .iter()
             .filter(|d| crate::burst::pool_of(&pools, &d.name).is_some())
@@ -2554,7 +2569,7 @@ impl Queen {
                 .unwrap_or(u32::MAX),
             })
             .collect();
-        let (plan, mut vms) = {
+        let (plan, before, mut vms) = {
             let mut sim = self.lock_burst();
             let BurstSim { state, vms, .. } = &mut *sim;
             crate::burst::prune(vms, max_run, now);
@@ -2562,6 +2577,18 @@ impl Queen {
             let held =
                 held.filter_map(|r| Some((r.name.as_str(), r.quarantine_reason.as_deref()?)));
             crate::burst::adopt_interrupted_drains(vms, held, now);
+            let before = vms.clone();
+            if live {
+                for vm in vms
+                    .iter_mut()
+                    .filter(|v| v.ended_at.is_none() && v.enrolled_at.is_none())
+                {
+                    vm.enrolled_at = rows
+                        .iter()
+                        .find(|r| r.name == vm.drone)
+                        .and_then(|r| r.first_heartbeat.or(r.last_heartbeat));
+                }
+            }
             if !live {
                 // Simulated drones enroll after a typical provisioning time
                 // and never hold a lease: they serve no demand, so dry-run
@@ -2588,17 +2615,11 @@ impl Queen {
                     scope_idle,
                     drones: &drones,
                     vms,
-                    breaker_tripped: breaker.tripped(),
-                    breaker_room: if live {
-                        cfg.breaker_failures.saturating_sub(breaker.failures)
-                    } else {
-                        u32::MAX
-                    },
+                    breakers: live.then_some(&breakers),
                 },
             );
-            (plan, vms.clone())
+            (plan, before, vms.clone())
         };
-        let before = vms.clone();
         let (decisions, failed_zones) = if live {
             let (applied, failed) = self
                 .apply_burst_live(cfg, &mut vms, &plan.actions, rows, now)
@@ -2622,11 +2643,8 @@ impl Queen {
             sim.vms.clone_from(&vms);
             crate::burst::view(cfg, &sim.state, &vms, &plan, now)
         };
-        if live && let Err(e) = self.store.save_burst_vms(&vms).await {
-            tracing::warn!("burst: persist VM records failed: {e}");
-        }
         if live {
-            self.burst_breaker_pass(cfg, (&mut breaker, breaker_version), &before, &vms, now)
+            self.burst_breaker_pass(cfg, (breakers, breaker_version), &before, &vms, now)
                 .await;
         }
         let (prefix, mode) = if live {
@@ -2661,45 +2679,6 @@ impl Queen {
             }
         }
         Some(view)
-    }
-
-    /// Count this pass's enrollment failures and successes into the circuit
-    /// breaker, persist it when it changed, and log a trip.
-    async fn burst_breaker_pass(
-        &self,
-        cfg: &crate::burst::BurstSettings,
-        (breaker, version): (&mut crate::burst::Breaker, i64),
-        before: &[BurstVm],
-        after: &[BurstVm],
-        now: i64,
-    ) {
-        let old = breaker.clone();
-        let tripped =
-            crate::burst::update_breaker(breaker, cfg.breaker_failures, before, after, now);
-        if *breaker == old {
-            return;
-        }
-        match self.store.save_burst_breaker(breaker, version, now).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(
-                    "burst: circuit breaker was reset during this pass; keeping the reset"
-                );
-                return;
-            }
-            Err(e) => tracing::warn!("burst: persist circuit breaker failed: {e}"),
-        }
-        if tripped {
-            let reason = breaker.reason.clone().unwrap_or_default();
-            tracing::warn!("burst_breaker_tripped: {reason}");
-            if let Err(e) = self
-                .store
-                .record_health_event(now, "burst", "burst_breaker_tripped", &reason)
-                .await
-            {
-                tracing::warn!("record burst_breaker_tripped failed: {e}");
-            }
-        }
     }
 
     fn lock_burst(&self) -> std::sync::MutexGuard<'_, BurstSim> {
@@ -2805,16 +2784,53 @@ impl Queen {
                     }
                 }
                 BurstAction::Delete { drone, why } => {
-                    let Some((zone, vm)) = vms
-                        .iter()
-                        .find(|v| &v.drone == drone)
-                        .map(|v| (v.zone.clone(), v.vm.clone()))
-                    else {
+                    let Some(record) = vms.iter_mut().find(|v| &v.drone == drone) else {
                         continue;
                     };
-                    match gce.delete_instance(&zone, &vm).await {
+                    if record.enrolled_at.is_none() && record.draining_at.is_none() {
+                        let stage = gce.bootstrap_stage(&record.zone, &record.vm).await;
+                        match stage {
+                            Ok(Some(stage)) => record.bootstrap_stage = Some(stage),
+                            Ok(None) => {
+                                record
+                                    .bootstrap_stage
+                                    .get_or_insert_with(|| "no startup marker".to_owned());
+                            }
+                            Err(GceError::Status { status, .. }) => {
+                                record.bootstrap_stage.get_or_insert_with(|| {
+                                    format!("serial read returned HTTP {status}")
+                                });
+                            }
+                            Err(_) => {
+                                record
+                                    .bootstrap_stage
+                                    .get_or_insert_with(|| "serial read unavailable".to_owned());
+                            }
+                        }
+                        if let Err(e) = self.store.save_bootstrap_stage(record).await {
+                            tracing::warn!("burst: persist bootstrap stage for {drone}: {e}");
+                        }
+                    }
+                    if record.draining_at.is_none() {
+                        match self.store.burst_heartbeat(drone).await {
+                            Ok(Some((first, last))) => {
+                                record.enrolled_at.get_or_insert(first);
+                                if now - last <= self.cfg.drone_stale_secs {
+                                    continue;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    "burst: recheck heartbeat before deleting {drone}: {e}"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    match gce.delete_instance(&record.zone, &record.vm).await {
                         Ok(existed) => {
-                            crate::burst::set(vms, drone, |v| v.ended_at = Some(now));
+                            record.ended_at = Some(now);
                             crate::tskey::remove_device(cfg.gce(), drone).await;
                             if let Err(e) = self.store.remove_drone(drone).await {
                                 tracing::warn!("burst: remove drone {drone}: {e}");
@@ -2887,7 +2903,11 @@ impl Queen {
         };
         // The calls above took time and the insert may refresh its token: it
         // asks a fresh clock once authenticated, right before it is sent.
-        let admit = || cfg.create_refusal_on_wall_clock(now);
+        let mut requested_at = now;
+        let admit = || {
+            requested_at = OffsetDateTime::now_utc().unix_timestamp().max(now);
+            cfg.create_refusal_on_wall_clock(now)
+        };
         let op = match gce.insert_instance(zone, &template_ref, &body, admit).await {
             Ok(op) => op,
             Err(e) => {
@@ -2896,22 +2916,23 @@ impl Queen {
             }
         };
         // formal: end burst_allowance/check_allowance.create_site_guard
-        vms.push(crate::burst::new_vm(
+        let record = crate::burst::new_vm(
             drone.to_owned(),
             vm.to_owned(),
             zone.to_owned(),
-            now,
-        ));
-        if let Err(e) = self.store.save_burst_vms(vms).await {
+            requested_at,
+        );
+        if let Err(e) = self.store.record_burst_launch(&record).await {
             tracing::warn!("burst: persist VM record of {vm}: {e}");
         }
+        vms.push(record);
         let Some(op) = op else {
             return Ok(None);
         };
         match gce.wait_operation(zone, &op).await {
             Ok(()) => Ok(None),
             Err(e @ GceError::Operation(_)) => {
-                crate::burst::set(vms, drone, |v| v.ended_at = Some(now));
+                crate::burst::set(vms, drone, |v| v.ended_at = Some(requested_at));
                 undo().await;
                 Err(short(&e))
             }
@@ -2943,6 +2964,7 @@ impl Queen {
 mod admission;
 mod build;
 mod burst_discover;
+mod burst_enrollment;
 mod capacity_alarm;
 mod coverage;
 mod families;
@@ -2951,6 +2973,8 @@ mod idle_pending;
 mod job_memory;
 mod pinned;
 mod rollout_pass;
+mod static_runners;
+mod stuck_jobs;
 #[cfg(test)]
 use admission::pressure_window_mean;
 pub use build::QueenBuild;
@@ -2959,6 +2983,9 @@ pub(crate) use coverage::as_active;
 use coverage::{less_freed, placed, promotions, served_ages, standby_hosts, standbys_to_yield};
 use families::{families_by_class, placement_profiles};
 pub use pinned::jit_labels;
+pub use static_runners::{OfflineRunner, StaticRunners};
+use static_runners::{offline_static_runners, static_runners};
+pub use stuck_jobs::StuckJob;
 
 #[cfg(test)]
 mod tests;

@@ -9,7 +9,7 @@ use borg::drone::exec::{Exec, SystemExec};
 /// Cargo supplies the binary path at compile time for `cargo test`; an
 /// all-target check can compile this file without it, so fall back to the
 /// binary beside the test's deps directory.
-fn borg_bin() -> String {
+pub(crate) fn borg_bin() -> String {
     option_env!("CARGO_BIN_EXE_borg")
         .map(str::to_owned)
         .unwrap_or_else(|| {

@@ -339,7 +339,11 @@ async fn live_burst_creates_scrubs_drains_and_deletes_a_real_drone() {
 
 #[tokio::test]
 async fn a_vm_whose_drone_never_heartbeats_is_deleted_and_listed_as_never_enrolled() {
-    let h = Harness::start(live_config()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("queen.db");
+    let h = Harness::start_file(live_config(), &db).await;
+    h.state().gce_serial =
+        "private console output\nstartup: borg-burst-stage v1 toolchain running 0\n".to_owned();
     h.queue_job(1, "borg-ci-heavy", 5);
     h.queue_job(2, "borg-ci-heavy", 5);
     let t0 = OffsetDateTime::now_utc().replace_time(time::Time::from_hms(12, 0, 0).unwrap());
@@ -370,10 +374,20 @@ async fn a_vm_whose_drone_never_heartbeats_is_deleted_and_listed_as_never_enroll
     assert_eq!(listed[0]["vm"], vm_name);
     assert_eq!(listed[0]["zone"], "us-central1-b");
     assert_eq!(listed[0]["ended_at"], at(2100).unix_timestamp());
+    assert_eq!(listed[0]["bootstrap_stage"], "toolchain running after 0s");
+    assert!(!s.to_string().contains("private console output"));
     assert!(h.metrics().await.contains(&format!(
-        "borg_burst_never_enrolled_timestamp_seconds{{drone=\"{drone_name}\",vm=\"{vm_name}\",zone=\"us-central1-b\"}} {}",
+        "borg_burst_never_enrolled_timestamp_seconds{{drone=\"{drone_name}\",vm=\"{vm_name}\",zone=\"us-central1-b\",bootstrap_stage=\"toolchain running after 0s\"}} {}",
         at(2100).unix_timestamp()
     )));
+
+    drop(h);
+    let again = Harness::start_file(live_config(), &db).await;
+    again.queen.tick(at(2160)).await.unwrap();
+    assert_eq!(
+        status_at(&again, at(2160)).await["burst"]["never_enrolled"][0]["bootstrap_stage"],
+        "toolchain running after 0s"
+    );
 }
 
 #[tokio::test]

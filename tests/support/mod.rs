@@ -121,6 +121,8 @@ pub struct MockState {
     pub gce_instances: Vec<Value>,
     /// Instance names deleted, in order.
     pub gce_deleted: Vec<String>,
+    /// Console contents returned while the instance still exists.
+    pub gce_serial: String,
     /// `setMetadata` request bodies, in order.
     pub gce_set_metadata: Vec<Value>,
     /// The next instance insert fails with this operation error code.
@@ -822,6 +824,10 @@ impl Harness {
                 "/compute/v1/projects/{project}/zones/{zone}/instances/{name}/setMetadata",
                 post(gce_set_metadata),
             )
+            .route(
+                "/compute/v1/projects/{project}/zones/{zone}/instances/{name}/serialPort",
+                get(gce_serial),
+            )
             .with_state(Arc::clone(&mock));
         let gce_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gce_url = format!("http://{}", gce_listener.local_addr().unwrap());
@@ -1330,6 +1336,24 @@ async fn gce_aggregated(
         json!({"warning": {"code": "NO_RESULTS_ON_PAGE"}}),
     );
     Ok(Json(json!({"items": items})))
+}
+
+async fn gce_serial(
+    State(st): State<Shared>,
+    h: HeaderMap,
+    Path((_, _, name)): Path<(String, String, String)>,
+) -> Result<Json<Value>, StatusCode> {
+    gce_check(&h)?;
+    let st = lock(&st);
+    if st
+        .gce_instances
+        .iter()
+        .any(|instance| instance["name"] == name)
+    {
+        Ok(Json(json!({"contents": st.gce_serial})))
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
 }
 
 async fn gce_get(

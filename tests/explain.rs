@@ -150,6 +150,7 @@ fn records_reservation_and_whether_backfill_preserves_the_reserved_job() {
             state: LeaseState::Running,
             disk_mib: None,
             mem_mib: None,
+            mem_floor_mib: None,
         });
         i.queue_ages.push(QueueAge {
             class: Class::Heavy,
@@ -239,6 +240,7 @@ fn starvation_never_reserves_a_host_that_declines_the_demand() {
         state: LeaseState::Running,
         disk_mib: None,
         mem_mib: None,
+        mem_floor_mib: None,
     });
     i.queue_ages.push(QueueAge {
         class: Class::Heavy,

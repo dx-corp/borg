@@ -53,6 +53,48 @@ pub fn disk_label(gib: u64) -> String {
     format!("{DISK_LABEL_PREFIX}{gib}g")
 }
 
+/// A job label declaring the least memory the job needs on top of its class:
+/// `borg-mem-<N>g` reserves at least N GiB, whatever the queen learned the job
+/// uses ([`crate::jobmem`]). Like a disk label no drone carries it: the queen
+/// places the job only where that much memory is free and mints its runner
+/// with the label, so GitHub hands that runner the job.
+const MEM_LABEL_PREFIX: &str = "borg-mem-";
+/// The largest memory label the queen honors, GiB.
+const MAX_MEM_LABEL_GIB: u64 = 1024;
+
+/// The memory a `borg-mem-<N>g` label declares, GiB.
+pub fn parse_mem_label(label: &str) -> Option<u64> {
+    let lower = label.to_ascii_lowercase();
+    let gib = lower.strip_prefix(MEM_LABEL_PREFIX)?.strip_suffix('g')?;
+    if gib.is_empty() || !gib.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    gib.parse()
+        .ok()
+        .filter(|&g| g > 0 && g <= MAX_MEM_LABEL_GIB)
+}
+
+/// The memory a job's or runner's labels declare, MiB: the largest
+/// `borg-mem-<N>g` among them.
+pub fn mem_labels_mib(labels: &[String]) -> Option<u64> {
+    labels
+        .iter()
+        .filter_map(|l| parse_mem_label(l))
+        .max()
+        .map(|gib| gib << 10)
+}
+
+/// The label that declares `gib` GiB of memory.
+pub fn mem_label(gib: u64) -> String {
+    format!("{MEM_LABEL_PREFIX}{gib}g")
+}
+
+/// Whether `label` asks the queen for resources (`borg-disk-<N>g`,
+/// `borg-mem-<N>g`) rather than naming a drone: no drone may add it.
+pub fn is_resource_label(label: &str) -> bool {
+    parse_disk_label(label).is_some() || parse_mem_label(label).is_some()
+}
+
 /// A runner size class. Ordered smallest to largest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -320,7 +362,7 @@ impl Classes {
         for label in labels {
             if valid_extra_label(label)
                 && self.parse_label(label).is_none()
-                && parse_disk_label(label).is_none()
+                && !is_resource_label(label)
                 && !out.contains(label)
             {
                 out.push(label.clone());

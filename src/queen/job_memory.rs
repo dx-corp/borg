@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use super::Queen;
 use crate::allocator::{ClassIdle, DroneState, MintFits, MintMem};
-use crate::classes::Class;
+use crate::classes::{Class, mem_labels_mib};
 use crate::github::{QueuedJob, WorkflowJob};
 use crate::jobmem::{
     ClassReserved, JobMemoryProfiles, JobMemoryView, JobRef, QueuedFit, bound_reserve,
-    build_job_memory, mint_fits, mint_mem,
+    build_job_memory, floored_reserve, mint_fits, mint_mem,
 };
 use crate::store::{LeaseRow, LeaseStatus};
 use crate::telemetry::MAX_REPORT_ROWS;
@@ -421,9 +421,12 @@ impl Queen {
     ) -> PassMemory {
         let settings = &self.cfg.job_memory;
         let Some(profiles) = self.job_memory(now, active, observed).await else {
-            // Off: a lease sized while it was on goes back to its class.
-            for lease in active.iter_mut().filter(|l| l.reserve_mib.is_some()) {
-                self.reserve(lease, None, None).await;
+            // Off: a lease sized while it was on goes back to its class, or
+            // to the memory its labels declare when that is more.
+            for lease in active.iter_mut() {
+                let class_mem = self.cfg.classes.spec(lease.class).mem_mib;
+                let held = floored_reserve(None, class_mem, mem_labels_mib(&lease.labels));
+                self.reserve(lease, held, None).await;
             }
             return PassMemory::default();
         };
@@ -512,8 +515,13 @@ impl Queen {
                 }
                 (None, _) => lease.reserve_mib,
             };
-            // Dry-run holds class sizes, like off.
-            self.reserve(lease, wanted.filter(|_| applied), job).await;
+            // The memory its runner's labels declare is the least it holds,
+            // whatever was learned.
+            let floor = mem_labels_mib(&lease.labels);
+            let wanted = floored_reserve(wanted, class_mem, floor);
+            // Dry-run holds class sizes, like off, never under the floor.
+            let held = floored_reserve(wanted.filter(|_| applied), class_mem, floor);
+            self.reserve(lease, held, job).await;
             let e = by_class.entry(lease.class).or_insert(ClassReserved {
                 class: lease.class,
                 leases: 0,

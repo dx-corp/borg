@@ -16,7 +16,7 @@
 //!   drone a minute of leases, not a whole interval; it takes none meanwhile.
 //!   A probe that did not finish says why in its detail: timed out or the
 //!   exit code (125 is docker itself: an image pull or daemon error) and the
-//!   first lines of stderr, within [`MAX_DETAIL_CHARS`]. The image is pulled
+//!   first lines of stderr, within `MAX_DETAIL_CHARS`. The image is pulled
 //!   with `--pull missing` from wherever `probe_image` names. The default
 //!   `busybox:1.37` is Docker Hub, unless the daemon has a registry mirror;
 //!   a host that cannot reach Docker Hub, or shares a rate-limited egress

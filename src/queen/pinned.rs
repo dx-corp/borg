@@ -19,7 +19,7 @@ use crate::allocator::{
     Reservation, allocate_reserved,
 };
 use crate::burst::PinnedUnmet;
-use crate::classes::{Class, Classes, parse_disk_label};
+use crate::classes::{Class, Classes, Scope, is_resource_label, parse_disk_label, parse_mem_label};
 use crate::github::QueuedJob;
 
 use super::coverage::PinnedPromotion;
@@ -90,21 +90,41 @@ pub(super) fn place<Q, F>(
         let (_, demand, ages, _) = summarize(&group.jobs);
         let mut sub = input.clone();
         sub.drones.retain(|d| group.drones.contains(&d.id));
-        // A disk label raises every class's floor on these drones for this
-        // group; the allocator charges it per grant.
-        if let Some(gib) = group.disk_gib {
-            let need = gib << 10;
-            // Only an idle runner minted for this disk floor carries the
-            // label these jobs ask for. Any other pending runner, and every
-            // deploy standby, cannot take them: it holds its room and disk
-            // without covering them, so they get a runner of their own.
+        let disk_need = group.disk_gib.map(|gib| gib << 10);
+        let mem_need = group.mem_gib.map(|gib| gib << 10);
+        // Only an idle runner minted for this disk and memory floor carries
+        // the labels these jobs ask for. Any other pending runner, and every
+        // deploy standby, cannot take them: it holds its room and disk
+        // without covering them, so they get a runner of their own.
+        if disk_need.is_some() || mem_need.is_some() {
             for l in &mut sub.leases {
                 if matches!(l.state, LeaseState::Pending | LeaseState::Standby)
-                    && l.disk_mib != Some(need)
+                    && ((disk_need.is_some() && l.disk_mib != disk_need)
+                        || (mem_need.is_some() && l.mem_floor_mib != mem_need))
                 {
                     l.state = LeaseState::Held;
                 }
             }
+        }
+        // A memory label is the least a grant for these jobs reserves,
+        // whatever the queen learned they use: every grant of the group is
+        // sized at least that, so the allocator places it only on a drone
+        // with that much room.
+        if let Some(need) = mem_need {
+            // A grant is never sized over its drone's whole budget
+            // (`DroneState::sized`), so a drone whose budget is under the
+            // floor could only take it short: it is no candidate. Nor is one
+            // whose cgroups leave less than the floor: a slice the drone
+            // shares with other work fills without the queen's leases, and
+            // the job's own memory probe measures the slice.
+            sub.drones.retain(|d| {
+                d.mem_mib >= need && d.live.mem_headroom_mib.is_none_or(|room| room >= need)
+            });
+            raise_mint_floor(&mut sub, need);
+        }
+        // A disk label raises every class's floor on these drones for this
+        // group; the allocator charges it per grant.
+        if let Some(need) = disk_need {
             for d in &mut sub.drones {
                 for class in Class::ALL {
                     let floor = d.disk_floor_mib.entry(class).or_default();
@@ -127,6 +147,7 @@ pub(super) fn place<Q, F>(
         // hands it the job.
         for g in &mut placed.grants {
             g.labels.extend(group.disk_labels.iter().cloned());
+            g.labels.extend(group.mem_labels.iter().cloned());
         }
         let held: Vec<ActiveLease> = placed
             .grants
@@ -148,6 +169,102 @@ pub(super) fn place<Q, F>(
         }));
     }
     (grants, decisions, unmet, promote)
+}
+
+/// How long a main job pinned to labelled drones may wait before one of
+/// those drones is held for it.
+pub(super) const HOLD_AFTER_SECS: i64 = 30 * 60;
+
+/// Hold a drone for each pinned group whose main job has waited
+/// [`HOLD_AFTER_SECS`] with no runner minted for it. Run after [`place`] and
+/// before class demand: the held drone takes no class this pass (its
+/// `blocked_classes` is every class), so its room is not refilled with other
+/// work as its leases finish, and the next pinned pass places the job on it
+/// once it fits. Without this, the rust Hawk partition (`cgroup-host-ns`,
+/// `borg-mem-18g`) queued for over three hours on 2026-12-08 behind smaller
+/// leases on its three carriers, and held the main platform-ci run with it.
+///
+/// The drone held is the largest the group's jobs can run on (by memory
+/// budget, then vCPU, then name, so the choice is stable across passes): it
+/// frees the room soonest. A group a pending or held lease already covers,
+/// such as one [`place`] granted this pass, is not held for. Returns the
+/// holds as reservations, for `/status` and unit placement.
+pub(super) fn hold(
+    groups: &BTreeMap<PinKey, PinnedGroup>,
+    input: &mut AllocatorInput,
+    now: OffsetDateTime,
+) -> Vec<Reservation> {
+    let mut holds: Vec<Reservation> = Vec::new();
+    for group in groups.values() {
+        let Some(class) = group
+            .jobs
+            .iter()
+            .filter(|j| (now - j.created_at).whole_seconds() >= HOLD_AFTER_SECS)
+            .filter_map(|j| j.labels.iter().find_map(|l| input.classes.parse_label(l)))
+            .filter(|&(_, scope)| scope == Scope::Main)
+            .map(|(class, _)| class)
+            .max()
+        else {
+            continue;
+        };
+        let mem_need = group.mem_gib.map(|gib| gib << 10);
+        let covered = input.leases.iter().any(|l| {
+            group.drones.contains(&l.drone_id)
+                && matches!(l.state, LeaseState::Pending | LeaseState::Held)
+                && l.scope == Scope::Main
+                && l.class == class
+                && (mem_need.is_none() || l.mem_floor_mib == mem_need)
+        });
+        if covered {
+            continue;
+        }
+        let spec = input.classes.spec(class);
+        let target = input
+            .drones
+            .iter()
+            .filter(|d| {
+                group.drones.contains(&d.id)
+                    && d.accepting
+                    && d.trust.admits(Scope::Main)
+                    && !d.blocked_classes.contains(&class)
+                    && d.vcpu >= spec.vcpu
+                    && d.mem_mib >= mem_need.unwrap_or(spec.mem_mib)
+            })
+            .max_by(|a, b| {
+                (a.mem_mib, a.vcpu)
+                    .cmp(&(b.mem_mib, b.vcpu))
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .map(|d| d.id.clone());
+        let Some(id) = target else { continue };
+        if let Some(d) = input.drones.iter_mut().find(|d| d.id == id) {
+            d.blocked_classes = Class::ALL.to_vec();
+        }
+        tracing::info!(
+            "pinned hold: {id} held for {} ({class:?} main, waited over {HOLD_AFTER_SECS}s)",
+            describe_key(&group.wants, &group.mem_labels, &group.disk_labels),
+        );
+        holds.push(Reservation {
+            drone_id: id,
+            class,
+            scope: Scope::Main,
+        });
+    }
+    holds
+}
+
+fn describe_key(
+    wants: &BTreeSet<String>,
+    mem: &BTreeSet<String>,
+    disk: &BTreeSet<String>,
+) -> String {
+    let all: Vec<&str> = wants
+        .iter()
+        .chain(mem)
+        .chain(disk)
+        .map(String::as_str)
+        .collect();
+    format!("[{}]", all.join(","))
 }
 
 /// What [`place`] grants, decides, leaves unmet and promotes.
@@ -200,7 +317,7 @@ pub(super) fn split(
         let wants: PinKey = job
             .labels
             .iter()
-            .filter(|l| classes.parse_label(l).is_none() && parse_disk_label(l).is_none())
+            .filter(|l| classes.parse_label(l).is_none() && !is_resource_label(l))
             .map(|l| l.to_ascii_lowercase())
             .filter(|l| offered.contains(l))
             .collect();
@@ -213,12 +330,22 @@ pub(super) fn split(
             .map(|l| l.to_ascii_lowercase())
             .collect();
         let disk_gib = disk_labels.iter().filter_map(|l| parse_disk_label(l)).max();
-        if wants.is_empty() && disk_gib.is_none() {
+        // A memory label is never offered either: it sets the least the
+        // job's runner reserves, wherever it runs.
+        let mem_labels: BTreeSet<String> = job
+            .labels
+            .iter()
+            .filter(|l| parse_mem_label(l).is_some())
+            .map(|l| l.to_ascii_lowercase())
+            .collect();
+        let mem_gib = mem_labels.iter().filter_map(|l| parse_mem_label(l)).max();
+        if wants.is_empty() && disk_gib.is_none() && mem_gib.is_none() {
             unpinned.push(job.clone());
             continue;
         }
         let mut key = wants.clone();
         key.extend(disk_labels.iter().cloned());
+        key.extend(mem_labels.iter().cloned());
         let group = groups.entry(key).or_insert_with(|| PinnedGroup {
             drones: carried
                 .iter()
@@ -228,6 +355,8 @@ pub(super) fn split(
             wants: wants.clone(),
             disk_gib,
             disk_labels: disk_labels.clone(),
+            mem_gib,
+            mem_labels: mem_labels.clone(),
             jobs: Vec::new(),
         });
         group.jobs.push(job.clone());
@@ -249,7 +378,32 @@ pub(super) struct PinnedGroup {
     /// The disk labels the group's jobs carry, lower case. Their runners
     /// carry every one, since GitHub requires each label a job names.
     pub(super) disk_labels: BTreeSet<String>,
+    /// Memory the group's jobs declare (`borg-mem-<N>g`), GiB: the largest
+    /// of their memory labels. Each grant reserves at least this.
+    pub(super) mem_gib: Option<u64>,
+    /// The memory labels the group's jobs carry, lower case; their runners
+    /// carry every one.
+    pub(super) mem_labels: BTreeSet<String>,
     pub(super) jobs: Vec<QueuedJob>,
+}
+
+/// Size every grant of `input` at least `need_mib`: the mint size of each
+/// class and scope, and the least each sized grant may be
+/// ([`crate::allocator::MintFit::floor_mib`]).
+pub(super) fn raise_mint_floor(input: &mut AllocatorInput, need_mib: u64) {
+    for class in Class::ALL {
+        let class_mem = input.classes.spec(class).mem_mib;
+        for scope in crate::classes::Scope::ALL {
+            let mint = input
+                .mint_mem_mib
+                .entry((class, scope))
+                .or_insert(class_mem);
+            *mint = (*mint).max(need_mib);
+        }
+    }
+    for fit in input.mint_fit.values_mut() {
+        fit.floor_mib = fit.floor_mib.max(need_mib);
+    }
 }
 
 /// One line per group for the tick log: labels, drones, queued jobs.
@@ -281,9 +435,11 @@ mod tests {
 
     fn job(id: u64, labels: &[&str]) -> QueuedJob {
         QueuedJob {
+            listed_at: None,
             workflow_id: None,
             id,
             repo: "dx-corp/mono".to_owned(),
+            run_id: 0,
             name: format!("job {id}"),
             labels: labels.iter().map(|l| (*l).to_owned()).collect(),
             created_at: OffsetDateTime::UNIX_EPOCH,
@@ -389,6 +545,18 @@ mod tests {
         extra: &HashMap<String, Vec<String>>,
         pool_labels: &[String],
     ) -> (Vec<Grant>, Vec<PinnedUnmet>) {
+        placed_minted(jobs, drones, leases, extra, pool_labels, Default::default())
+    }
+
+    /// [`placed_full`] with runners minted at `mint` (learned job memory).
+    fn placed_minted(
+        jobs: &[QueuedJob],
+        drones: Vec<crate::allocator::DroneState>,
+        leases: Vec<ActiveLease>,
+        extra: &HashMap<String, Vec<String>>,
+        pool_labels: &[String],
+        mint: crate::allocator::MintMem,
+    ) -> (Vec<Grant>, Vec<PinnedUnmet>) {
         let classes = Classes::default();
         let (unpinned, groups) = split(jobs, &classes, extra, pool_labels);
         let summarize = |jobs: &[QueuedJob]| {
@@ -416,12 +584,128 @@ mod tests {
             admission: None,
             pr_turn: crate::allocator::PrTurn::default(),
             larger_hold: crate::allocator::LargerHold::default(),
-            mint_mem_mib: Default::default(),
+            mint_mem_mib: mint,
             mint_fit: Default::default(),
         };
         let (mut grants, _, unmet, _) = place(&groups, &mut input, &[], summarize);
         grants.extend(allocate_reserved(&input, &[]).grants);
         (grants, unmet)
+    }
+
+    fn hold_input(
+        drones: Vec<crate::allocator::DroneState>,
+        leases: Vec<ActiveLease>,
+    ) -> AllocatorInput {
+        AllocatorInput {
+            classes: Classes::default(),
+            demand: Vec::new(),
+            drones,
+            leases,
+            warm_floors: Vec::new(),
+            queue_ages: Vec::new(),
+            served: Vec::new(),
+            starvation_after_secs: None,
+            weights: crate::bid::ScoreWeights::default(),
+            admission: None,
+            pr_turn: crate::allocator::PrTurn::default(),
+            larger_hold: crate::allocator::LargerHold::default(),
+            mint_mem_mib: Default::default(),
+            mint_fit: Default::default(),
+        }
+    }
+
+    /// The 2026-12-08 shape: the rust Hawk partition asks for
+    /// `cgroup-host-ns` and `borg-mem-18g`, carried by a small and a large
+    /// drone, and has waited past the hold threshold.
+    fn hawk_fleet() -> (
+        Vec<QueuedJob>,
+        BTreeMap<PinKey, PinnedGroup>,
+        Vec<crate::allocator::DroneState>,
+    ) {
+        let jobs = vec![job(1, &["borg-ci-heavy", "cgroup-host-ns", "borg-mem-18g"])];
+        let extra: HashMap<String, Vec<String>> = [
+            ("small".to_owned(), vec!["cgroup-host-ns".to_owned()]),
+            ("big".to_owned(), vec!["cgroup-host-ns".to_owned()]),
+            ("plain".to_owned(), Vec::new()),
+        ]
+        .into();
+        let (_, groups) = split(&jobs, &Classes::default(), &extra, &[]);
+        let mut big = drone("big", 200);
+        big.mem_mib = 122_880;
+        let drones = vec![drone("small", 200), big, drone("plain", 200)];
+        (jobs, groups, drones)
+    }
+
+    fn after(secs: i64) -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(secs)
+    }
+
+    #[test]
+    fn a_main_job_pinned_past_the_threshold_holds_the_largest_carrier_from_class_work() {
+        let (_, groups, drones) = hawk_fleet();
+        let mut input = hold_input(drones, Vec::new());
+        let holds = hold(&groups, &mut input, after(HOLD_AFTER_SECS));
+        assert_eq!(
+            holds,
+            [Reservation {
+                drone_id: "big".into(),
+                class: Class::Heavy,
+                scope: Scope::Main,
+            }]
+        );
+        let blocked = |id: &str| {
+            input
+                .drones
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap()
+                .blocked_classes
+                .clone()
+        };
+        assert_eq!(blocked("big"), Class::ALL.to_vec());
+        assert!(blocked("small").is_empty());
+        assert!(blocked("plain").is_empty());
+        // The class pass hands the held drone no smaller work: light main
+        // demand lands only on the other drones.
+        input.demand = vec![Demand {
+            class: Class::Light,
+            scope: Scope::Main,
+            count: 6,
+        }];
+        let grants = allocate_reserved(&input, &[]).grants;
+        assert!(!grants.is_empty());
+        assert!(grants.iter().all(|g| g.drone_id != "big"), "{grants:?}");
+    }
+
+    #[test]
+    fn no_hold_before_the_threshold_for_pull_requests_or_when_a_runner_covers_the_job() {
+        let (_, groups, drones) = hawk_fleet();
+        // Younger than the threshold.
+        let mut input = hold_input(drones.clone(), Vec::new());
+        assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS - 1)).is_empty());
+        assert!(input.drones.iter().all(|d| d.blocked_classes.is_empty()));
+        // A runner minted for it (pending, with its memory floor) covers it.
+        let pending = ActiveLease {
+            drone_id: "small".into(),
+            class: Class::Heavy,
+            scope: Scope::Main,
+            state: LeaseState::Pending,
+            disk_mib: None,
+            mem_mib: Some(18 << 10),
+            mem_floor_mib: Some(18 << 10),
+        };
+        let mut input = hold_input(drones.clone(), vec![pending]);
+        assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS)).is_empty());
+        // Pull-request work never holds a drone.
+        let pr = [job(
+            2,
+            &["borg-ci-heavy-pr", "cgroup-host-ns", "borg-mem-18g"],
+        )];
+        let extra: HashMap<String, Vec<String>> =
+            [("big".to_owned(), vec!["cgroup-host-ns".to_owned()])].into();
+        let (_, pr_groups) = split(&pr, &Classes::default(), &extra, &[]);
+        let mut input = hold_input(drones, Vec::new());
+        assert!(hold(&pr_groups, &mut input, after(10 * HOLD_AFTER_SECS)).is_empty());
     }
 
     #[test]
@@ -485,6 +769,7 @@ mod tests {
                 state: LeaseState::Standby,
                 disk_mib: None,
                 mem_mib: None,
+                mem_floor_mib: None,
             }],
             warm_floors: Vec::new(),
             queue_ages: Vec::new(),
@@ -562,6 +847,151 @@ mod tests {
         assert!(grants[0].labels.contains(&"borg-ci-medium-pr".to_owned()));
     }
 
+    #[test]
+    fn a_memory_label_is_never_offered_and_groups_the_job_on_every_drone() {
+        let jobs = [
+            job(1, &["borg-ci-medium-pr", "BORG-MEM-18G"]),
+            job(2, &["borg-ci-medium-pr"]),
+        ];
+        let (unpinned, groups) = split(&jobs, &Classes::default(), &fleet(), &[]);
+        assert_eq!(unpinned, [jobs[1].clone()]);
+        let g = &groups[&PinKey::from(["borg-mem-18g".to_owned()])];
+        assert_eq!(g.mem_gib, Some(18));
+        assert!(g.wants.is_empty());
+        assert_eq!(g.drones.len(), fleet().len());
+        // A drone cannot advertise it as one of its own labels.
+        let labels = Classes::default()
+            .sanitize_extra_labels(&["borg-mem-18g".to_owned(), "highmem".to_owned()]);
+        assert_eq!(labels, ["highmem"]);
+        assert_eq!(parse_mem_label("borg-mem-18g"), Some(18));
+        for bad in ["borg-mem-0g", "borg-mem-g", "borg-mem-18", "borg-mem-9999g"] {
+            assert_eq!(parse_mem_label(bad), None, "{bad}");
+        }
+        assert_eq!(crate::classes::mem_label(18), "borg-mem-18g");
+    }
+
+    #[test]
+    fn a_memory_label_sizes_the_grant_over_its_learned_need_and_skips_a_drone_without_room() {
+        // The queen learned the job needs 6 GiB, so runners of its key are
+        // minted at 6 GiB. Its job declares 18 GiB.
+        let mint: crate::allocator::MintMem =
+            [((Class::Medium, crate::classes::Scope::Pr), 6 << 10)].into();
+        let busy_lease = ActiveLease {
+            drone_id: "busy".into(),
+            class: Class::Medium,
+            scope: crate::classes::Scope::Main,
+            state: LeaseState::Running,
+            disk_mib: None,
+            mem_mib: Some(12 << 10),
+            mem_floor_mib: None,
+        };
+        let extra = |ids: &[&str]| -> HashMap<String, Vec<String>> {
+            ids.iter()
+                .map(|id| ((*id).to_owned(), Vec::new()))
+                .collect()
+        };
+        // Without the label the learned 6 GiB fits the busy drone's 16 GiB.
+        let plain = [job(1, &["borg-ci-medium-pr"])];
+        let (grants, _) = placed_minted(
+            &plain,
+            vec![drone("busy", 69)],
+            vec![busy_lease.clone()],
+            &extra(&["busy"]),
+            &[],
+            mint.clone(),
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        // With it, 16 GiB free is not enough: the busy drone is rejected.
+        let floored = [job(1, &["borg-ci-medium-pr", "borg-mem-18g"])];
+        let (grants, unmet) = placed_minted(
+            &floored,
+            vec![drone("busy", 69)],
+            vec![busy_lease.clone()],
+            &extra(&["busy"]),
+            &[],
+            mint.clone(),
+        );
+        assert!(grants.is_empty(), "{grants:?}");
+        assert!(unmet.is_empty(), "{unmet:?}");
+        // A drone with room takes it, at the declared 18 GiB, not the learned 6.
+        let (grants, _) = placed_minted(
+            &floored,
+            vec![drone("busy", 69), drone("roomy", 69)],
+            vec![busy_lease],
+            &extra(&["busy", "roomy"]),
+            &[],
+            mint,
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert_eq!(grants[0].drone_id, "roomy");
+        assert!(grants[0].mem_mib >= 18 << 10, "{}", grants[0].mem_mib);
+        assert!(grants[0].labels.contains(&"borg-mem-18g".to_owned()));
+        // The runner's labels declare the floor, so its lease keeps it.
+        let held = ActiveLease::of_grant(&grants[0], LeaseState::Pending);
+        assert_eq!(held.mem_floor_mib, Some(18 << 10));
+    }
+
+    #[test]
+    fn a_memory_label_skips_a_drone_whose_cgroups_leave_less_than_the_floor() {
+        // `shared` has the budget and no queen leases, but the slice it
+        // shares with other work leaves 11 GiB: the job's own probe would
+        // fail there. `roomy` reports 30 GiB of cgroup headroom; `unknown`
+        // reports none (no limited ancestor) and stays a candidate.
+        let floored = [job(1, &["borg-ci-medium-pr", "borg-mem-18g"])];
+        let extra = |ids: &[&str]| -> HashMap<String, Vec<String>> {
+            ids.iter()
+                .map(|id| ((*id).to_owned(), Vec::new()))
+                .collect()
+        };
+        let with_headroom = |name: &str, mib: Option<u64>| {
+            let mut d = drone(name, 69);
+            d.live.mem_headroom_mib = mib;
+            d
+        };
+        let (grants, _) = placed_minted(
+            &floored,
+            vec![with_headroom("shared", Some(11 << 10))],
+            Vec::new(),
+            &extra(&["shared"]),
+            &[],
+            crate::allocator::MintMem::default(),
+        );
+        assert!(grants.is_empty(), "{grants:?}");
+        let (grants, _) = placed_minted(
+            &floored,
+            vec![
+                with_headroom("shared", Some(11 << 10)),
+                with_headroom("roomy", Some(30 << 10)),
+            ],
+            Vec::new(),
+            &extra(&["shared", "roomy"]),
+            &[],
+            crate::allocator::MintMem::default(),
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert_eq!(grants[0].drone_id, "roomy");
+        let (grants, _) = placed_minted(
+            &floored,
+            vec![with_headroom("unknown", None)],
+            Vec::new(),
+            &extra(&["unknown"]),
+            &[],
+            crate::allocator::MintMem::default(),
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        // An unlabelled job ignores headroom: general admission is unchanged.
+        let plain = [job(1, &["borg-ci-medium-pr"])];
+        let (grants, _) = placed_minted(
+            &plain,
+            vec![with_headroom("shared", Some(2 << 10))],
+            Vec::new(),
+            &extra(&["shared"]),
+            &[],
+            crate::allocator::MintMem::default(),
+        );
+        assert_eq!(grants.len(), 1, "{grants:?}");
+    }
+
     fn active(drone: &str, labels: &[&str], state: LeaseState) -> ActiveLease {
         let labels: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
         let (class, scope) = labels
@@ -575,6 +1005,7 @@ mod tests {
             state,
             disk_mib: crate::classes::disk_labels_mib(&labels),
             mem_mib: None,
+            mem_floor_mib: crate::classes::mem_labels_mib(&labels),
         }
     }
 

@@ -74,6 +74,7 @@ fn lease(drone: &str, class: Class, scope: Scope, state: LeaseState) -> ActiveLe
         state,
         disk_mib: None,
         mem_mib: None,
+        mem_floor_mib: None,
     }
 }
 

@@ -48,9 +48,10 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite, sqlite::SqliteRow};
 
-use crate::classes::{Class, Scope};
+use crate::classes::{Class, Classes, Scope};
+use crate::github::{QueuedJob, WorkflowJob};
 use crate::hostlost::{HostLostRow, Outcome};
 use crate::store::{LeaseRow, Store, StoreError};
 
@@ -148,6 +149,62 @@ pub struct TelemetryRow {
     pub duration_secs: u64,
     pub finished_at: i64,
     pub telemetry: JobTelemetry,
+    pub queue_timing: Option<QueueTiming>,
+}
+
+/// Only intervals supported by both endpoint timestamps are reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueTiming {
+    pub class: Option<Class>,
+    pub scope: Option<Scope>,
+    pub queued_at: i64,
+    pub first_seen_at: Option<i64>,
+    pub runner_minted_at: Option<i64>,
+    pub started_at: Option<i64>,
+    pub burst_enrollment_secs: Option<u64>,
+}
+
+impl QueueTiming {
+    fn from_row(row: &SqliteRow) -> Result<Option<Self>, StoreError> {
+        let Some(queued_at) = row.get::<Option<i64>, _>("queued_at") else {
+            return Ok(None);
+        };
+        let parse_column = |column| row.get::<Option<String>, _>(column);
+        Ok(Some(Self {
+            class: parse_column("queue_class")
+                .as_deref()
+                .map(parse)
+                .transpose()?,
+            scope: parse_column("queue_scope")
+                .as_deref()
+                .map(parse)
+                .transpose()?,
+            queued_at,
+            first_seen_at: row.get("first_seen_at"),
+            runner_minted_at: row.get("placement_at"),
+            started_at: row.get("started_at"),
+            burst_enrollment_secs: row.get::<Option<i64>, _>("vm_boot_secs").map(to_u64),
+        }))
+    }
+
+    pub fn intervals(&self) -> [(&'static str, Option<u64>); 5] {
+        let started = self.started_at;
+        let seen = self.first_seen_at;
+        let minted = self.runner_minted_at;
+        let elapsed = |start: Option<i64>, end: Option<i64>| {
+            let (start, end) = start.zip(end)?;
+            let delta = (self.queued_at <= start && started.is_none_or(|s| end <= s))
+                .then_some(end.saturating_sub(start))?;
+            u64::try_from(delta).ok()
+        };
+        [
+            ("total", elapsed(Some(self.queued_at), started)),
+            ("discovery", elapsed(Some(self.queued_at), seen)),
+            ("placement", elapsed(seen, minted)),
+            ("runner_pickup", elapsed(minted, started)),
+            ("burst_enrollment", self.burst_enrollment_secs),
+        ]
+    }
 }
 
 /// How long one finished job of a class ran.
@@ -177,6 +234,74 @@ fn to_u64(v: i64) -> u64 {
 }
 
 impl Store {
+    pub(crate) async fn observe_job_queue(
+        &self,
+        queued: &[QueuedJob],
+        classes: &Classes,
+    ) -> Result<(), StoreError> {
+        let queued: Vec<_> = queued
+            .iter()
+            .filter(|job| classes.labels_scope(&job.labels).is_some())
+            .collect();
+        for chunk in queued.chunks(200) {
+            // A variable number of observations are bound into each SQLite statement.
+            let mut query = QueryBuilder::<Sqlite>::new(
+                "INSERT OR IGNORE INTO github_job_queue (repo, job_id, created_at, first_seen_at) ",
+            );
+            query.push_values(chunk, |mut values, job| {
+                values
+                    .push_bind(&job.repo)
+                    .push_bind(to_i64(job.id))
+                    .push_bind(job.created_at.unix_timestamp())
+                    .push_bind(job.listed_at);
+            });
+            query.build().execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn bind_job_queue(
+        &self,
+        lease: &LeaseRow,
+        repo: &str,
+        job: &WorkflowJob,
+        (class, scope): (Class, Scope),
+    ) -> Result<(), StoreError> {
+        let Some((created, started)) = job.queue_timestamps() else {
+            return Ok(());
+        };
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        sqlx::query(
+            "INSERT INTO github_job_queue
+                 (repo, job_id, created_at, lease_id, placement_at, started_at, vm_boot_secs, class, scope)
+             VALUES (?1, ?2, ?3, ?4, (SELECT minted_at FROM leases WHERE id=?4), ?5,
+                     (SELECT d.first_heartbeat - b.created_at FROM burst_vms b
+                      JOIN drones d ON d.name=b.drone WHERE b.drone=?6
+                      AND b.created_at >= ?3 AND d.first_heartbeat BETWEEN b.created_at AND ?5), ?7, ?8)
+             ON CONFLICT(repo, job_id) DO UPDATE SET
+                lease_id=excluded.lease_id, placement_at=excluded.placement_at, started_at=excluded.started_at,
+                vm_boot_secs=excluded.vm_boot_secs, class=excluded.class, scope=excluded.scope
+             WHERE github_job_queue.created_at=excluded.created_at AND github_job_queue.lease_id IS NULL",
+        )
+        .bind(repo).bind(to_i64(job.id)).bind(created).bind(&lease.id)
+        .bind(started).bind(&lease.drone).bind(text(&class)?).bind(text(&scope)?)
+        .execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn github_job_queue(
+        &self,
+        repo: &str,
+        job_id: u64,
+    ) -> Result<Option<QueueTiming>, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let row = sqlx::query(
+            "SELECT created_at AS queued_at, first_seen_at, placement_at, started_at, vm_boot_secs,
+                class AS queue_class, scope AS queue_scope FROM github_job_queue WHERE repo=? AND job_id=?",
+        ).bind(repo).bind(to_i64(job_id)).fetch_optional(&self.pool).await?;
+        row.as_ref().map_or(Ok(None), QueueTiming::from_row)
+    }
+
     /// Match both GitHub runner coordinates; never attribute a static or reused name.
     pub async fn lease_for_runner(
         &self,
@@ -320,7 +445,10 @@ impl Store {
     ) -> Result<Vec<TelemetryRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT * FROM job_telemetry WHERE finished_at >= ? ORDER BY finished_at DESC LIMIT ?",
+            "SELECT t.*, q.created_at AS queued_at, q.first_seen_at, q.placement_at,
+                    q.started_at, q.vm_boot_secs, q.class AS queue_class, q.scope AS queue_scope
+             FROM job_telemetry t LEFT JOIN github_job_queue q ON q.lease_id=t.lease_id
+             WHERE t.finished_at >= ? ORDER BY t.finished_at DESC LIMIT ?",
         )
         .bind(since)
         .bind(limit)
@@ -334,6 +462,7 @@ impl Store {
                     drone: r.get("drone"),
                     class: parse(&r.get::<String, _>("class"))?,
                     scope: parse(&r.get::<String, _>("scope"))?,
+                    queue_timing: QueueTiming::from_row(r)?,
                     duration_secs: to_u64(r.get("duration_secs")),
                     finished_at: r.get("finished_at"),
                     telemetry: JobTelemetry {
@@ -524,6 +653,20 @@ impl Store {
     pub async fn prune_telemetry(&self, before: i64) -> Result<u64, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
+            "DELETE FROM github_job_queue AS q WHERE q.created_at < ?1
+             AND NOT EXISTS (
+                SELECT 1 FROM job_telemetry t WHERE t.lease_id = q.lease_id AND t.finished_at >= ?1
+             )
+             AND NOT EXISTS (
+                SELECT 1 FROM leases l WHERE l.id = q.lease_id
+                AND (l.finished_at IS NULL OR l.finished_at >= ?1)
+             )",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        sqlx::query(
             "DELETE FROM lease_jobs WHERE observed_at < ? OR EXISTS
             (SELECT 1 FROM job_telemetry WHERE job_telemetry.lease_id = lease_jobs.lease_id)",
         )
@@ -567,6 +710,16 @@ pub struct QueueWait {
     pub avg_secs: u64,
     pub p95_secs: u64,
     pub max_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStage {
+    pub class: Class,
+    pub scope: Scope,
+    pub stage: String,
+    pub samples: u32,
+    pub p50_secs: u64,
+    pub p95_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -617,6 +770,8 @@ pub struct Report {
     pub by_job: Vec<JobTime>,
     pub by_step: Vec<StepTime>,
     pub queue_wait: Vec<QueueWait>,
+    #[serde(default)]
+    pub queue_stages: Vec<QueueStage>,
     pub cancellation: Cancellation,
     pub drones: Vec<DroneHealth>,
     #[serde(default)]
@@ -670,6 +825,7 @@ pub fn build_report(
     let mut jobs: BTreeMap<(&str, &str), Sum> = BTreeMap::new();
     let mut steps: BTreeMap<(&str, &str), Sum> = BTreeMap::new();
     let mut waits: BTreeMap<Class, Vec<u64>> = BTreeMap::new();
+    let mut stages: BTreeMap<(Class, Scope, &str), Vec<u64>> = BTreeMap::new();
     let mut drones: BTreeMap<&str, DroneHealth> = BTreeMap::new();
     let mut cancelled = 0u32;
 
@@ -686,6 +842,15 @@ pub fn build_report(
         }
         if let Some(w) = t.queue_wait_secs {
             waits.entry(r.class).or_default().push(w);
+        }
+        if let Some(timing) = &r.queue_timing
+            && let (Some(class), Some(scope)) = (timing.class, timing.scope)
+        {
+            for (stage, secs) in timing.intervals() {
+                if let Some(secs) = secs {
+                    stages.entry((class, scope, stage)).or_default().push(secs);
+                }
+            }
         }
         let d = drones
             .entry(r.drone.as_str())
@@ -776,6 +941,21 @@ pub fn build_report(
         .collect();
 
     let total = count(rows.len());
+    let queue_stages = stages
+        .into_iter()
+        .map(|((class, scope, stage), mut values)| {
+            values.sort_unstable();
+            let n = values.len();
+            QueueStage {
+                class,
+                scope,
+                stage: stage.to_owned(),
+                samples: count(n),
+                p50_secs: values[(n * 50).div_ceil(100) - 1],
+                p95_secs: values[(n * 95).div_ceil(100) - 1],
+            }
+        })
+        .collect();
     let share = if total == 0 {
         0.0
     } else {
@@ -794,6 +974,7 @@ pub fn build_report(
         by_job,
         by_step,
         queue_wait,
+        queue_stages,
         cancellation: Cancellation {
             jobs: total,
             cancelled,
@@ -870,6 +1051,21 @@ pub fn render_text(r: &Report) -> String {
             dur(q.max_secs)
         );
     }
+    if !r.queue_stages.is_empty() {
+        let _ = writeln!(o, "\nQueue stages by job class and scope");
+        for q in &r.queue_stages {
+            let _ = writeln!(
+                o,
+                "  {:<8} {:<6} {:<17} {:>5} samples  p50 {:>7}  p95 {:>7}",
+                q.class,
+                q.scope.as_str(),
+                q.stage,
+                q.samples,
+                dur(q.p50_secs),
+                dur(q.p95_secs)
+            );
+        }
+    }
     let c = &r.cancellation;
     let _ = writeln!(
         o,
@@ -945,6 +1141,7 @@ mod tests {
             scope: Scope::Pr,
             duration_secs: 100,
             finished_at: 1000,
+            queue_timing: None,
             telemetry: JobTelemetry {
                 job_name: job.to_owned(),
                 repo: "o/r".to_owned(),

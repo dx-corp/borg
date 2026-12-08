@@ -1,6 +1,7 @@
 //! The burst enrollment circuit breaker: two consecutive burst VMs that
-//! never enroll stop all creates until an operator resets the breaker
-//! through the audited control API; an enrollment in between resets the count.
+//! never enroll stop all creates until a probe VM enrolls (one per
+//! `breaker_retry_secs`) or an operator resets the breaker through the
+//! audited control API; an enrollment in between resets the count.
 
 use crate::support;
 
@@ -10,6 +11,9 @@ use time::OffsetDateTime;
 
 const TOKEN: &str = "borg_control_token_for_breaker_tests_0123456789";
 const GRACE: i64 = 1500;
+/// `burst.breaker_retry_secs` default: the breaker below trips at t=3600, so
+/// its first probe is due at t=7200.
+const RETRY: i64 = 3600;
 
 fn config(token_path: &std::path::Path) -> Value {
     json!({
@@ -115,6 +119,7 @@ async fn two_vms_that_never_enroll_trip_the_breaker_and_it_holds_across_a_restar
     let b = &s["burst_breaker"];
     assert_eq!(b["tripped"], true, "{b}");
     assert_eq!(b["failures"], 2);
+    assert_eq!(b["pools"]["default"]["failures"], 2);
     assert_eq!(b["threshold"], 2);
     assert_eq!(b["tripped_at"], at(600 + 2 * GRACE).unix_timestamp());
     assert!(
@@ -138,11 +143,16 @@ async fn two_vms_that_never_enroll_trip_the_breaker_and_it_holds_across_a_restar
     assert!(m.contains("borg_burst_breaker_tripped 1"), "{m}");
     assert!(m.contains("borg_burst_breaker_failures 2"), "{m}");
 
-    // Held: demand persists for hours and nothing more is created.
-    for t in [4000, 5000, 8000] {
+    assert_eq!(
+        b["next_probe_at"],
+        at(600 + 2 * GRACE + RETRY).unix_timestamp()
+    );
+
+    // Held until the probe is due: demand persists and nothing is created.
+    for t in [4000, 5000, 7000] {
         h.queen.tick(at(t)).await.unwrap();
     }
-    let s = status_at(&h, at(8000)).await;
+    let s = status_at(&h, at(7000)).await;
     assert_eq!(s["burst"]["outcome"], "breaker_tripped", "{}", s["burst"]);
     assert_eq!(creates(&h), 2);
     drop(h);
@@ -151,9 +161,10 @@ async fn two_vms_that_never_enroll_trip_the_breaker_and_it_holds_across_a_restar
     let again = Harness::start_file(cfg, &db).await;
     again.queue_job(1, "borg-ci-heavy", 5);
     again.queue_job(2, "borg-ci-heavy", 5);
-    again.queen.tick(at(9000)).await.unwrap();
-    let s = status_at(&again, at(9000)).await;
+    again.queen.tick(at(7100)).await.unwrap();
+    let s = status_at(&again, at(7100)).await;
     assert_eq!(s["burst_breaker"]["tripped"], true);
+    assert_eq!(s["burst_breaker"]["pools"]["default"]["tripped"], true);
     assert_eq!(s["burst"]["outcome"], "breaker_tripped");
     assert!(again.state().gce_instances.is_empty());
 }
@@ -252,4 +263,87 @@ async fn an_enrollment_between_failures_resets_the_count() {
     let s = status_at(&h, OffsetDateTime::from_unix_timestamp(deleted_at).unwrap()).await;
     assert_eq!(s["burst_breaker"]["failures"], 1, "{}", s["burst_breaker"]);
     assert_eq!(s["burst_breaker"]["tripped"], false);
+}
+
+async fn explain_heavy(h: &Harness) -> Value {
+    h.http
+        .get(format!("{}/explain?key=borg-ci-heavy", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_tripped_breaker_probes_one_vm_per_retry_and_an_enrollment_closes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(config(&token_file(&dir))).await;
+    let at = clock();
+    first_create(&h, &at).await;
+    h.queen.tick(at(600 + GRACE)).await.unwrap();
+    let tripped = 600 + 2 * GRACE;
+    h.queen.tick(at(tripped)).await.unwrap();
+    assert_eq!(creates(&h), 2);
+
+    // Tripped, /explain for the starved label says so and when it probes.
+    let e = explain_heavy(&h).await;
+    let line = e["burst_breaker"].as_str().unwrap_or_default();
+    assert!(line.contains("TRIPPED"), "{e}");
+    assert!(line.contains("probe"), "{e}");
+
+    // The probe is due: exactly one VM, then nothing while it provisions.
+    h.queen.tick(at(tripped + RETRY)).await.unwrap();
+    assert_eq!(
+        creates(&h),
+        3,
+        "{}",
+        status_at(&h, at(tripped + RETRY)).await["burst"]
+    );
+    h.queen.tick(at(tripped + RETRY + 60)).await.unwrap();
+    let s = status_at(&h, at(tripped + RETRY + 60)).await;
+    assert_eq!(s["burst"]["outcome"], "breaker_probing", "{}", s["burst"]);
+    assert_eq!(creates(&h), 3);
+
+    // The probe never enrolls: the wait restarts and the event fires again.
+    let failed = tripped + RETRY + GRACE;
+    h.queen.tick(at(failed)).await.unwrap();
+    let s = status_at(&h, at(failed)).await;
+    assert_eq!(s["burst_breaker"]["tripped"], true);
+    assert_eq!(
+        s["burst_breaker"]["tripped_at"],
+        at(failed).unix_timestamp()
+    );
+    assert_eq!(
+        s["health_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == "burst_breaker_tripped")
+            .count(),
+        2,
+        "{}",
+        s["health_events"]
+    );
+    h.queen.tick(at(failed + 600)).await.unwrap();
+    assert_eq!(creates(&h), 3);
+
+    // The next probe enrolls: its first heartbeat closes the breaker.
+    for id in 3..=10 {
+        h.queue_job(id, "borg-ci-heavy", 5);
+    }
+    h.queen.tick(at(failed + RETRY)).await.unwrap();
+    assert_eq!(creates(&h), 4);
+    let token = newest_token(&h);
+    assert!(h.heartbeat(&token, &[]).await.status().is_success());
+    h.queen.tick(at(failed + RETRY + 60)).await.unwrap();
+    let s = status_at(&h, at(failed + RETRY + 60)).await;
+    assert_eq!(
+        s["burst_breaker"]["tripped"], false,
+        "{}",
+        s["burst_breaker"]
+    );
+    assert_eq!(s["burst_breaker"]["failures"], 0);
+    assert!(explain_heavy(&h).await.get("burst_breaker").is_none());
 }

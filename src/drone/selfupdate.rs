@@ -33,15 +33,22 @@ pub(crate) fn build_version(package: &str, binary: &[u8]) -> String {
 /// running image even after the file was replaced on disk). The first
 /// successful call reads and hashes the executable for the whole process.
 pub(crate) fn running_build_version() -> Option<String> {
-    static VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let mut cached = VERSION
+    let sha = running_binary_sha256()?;
+    Some(format!("{}+{}", env!("CARGO_PKG_VERSION"), &sha[..12]))
+}
+
+/// Hex SHA-256 of the running binary, read and hashed once per process.
+pub(crate) fn running_binary_sha256() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    static SHA: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut cached = SHA
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cached.is_none() {
         let bytes = fs::read("/proc/self/exe")
             .or_else(|_| std::env::current_exe().and_then(fs::read))
             .ok()?;
-        *cached = Some(build_version(env!("CARGO_PKG_VERSION"), &bytes));
+        *cached = Some(hex::encode(Sha256::digest(&bytes)));
     }
     cached.clone()
 }

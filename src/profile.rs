@@ -302,6 +302,7 @@ mod tests {
             scope: Scope::Pr,
             duration_secs: secs,
             finished_at: 0,
+            queue_timing: None,
             telemetry: JobTelemetry {
                 job_name: job.into(),
                 repo: "o/r".into(),
