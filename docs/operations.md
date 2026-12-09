@@ -700,9 +700,16 @@ passes a request ahead of it) when all of these hold:
 * the load per CPU is at most `max_load_per_cpu_pm`, unless nothing is
   admitted (load from builds outside the gate does not hold every build back).
 
-An unmeasured fact blocks nothing. Each holder is told how many compiler jobs
-to run (`CARGO_BUILD_JOBS`): what is left of `jobs_budget`, within its class's
-range. To keep waiting grants rare, the drone sends the queen a memory cap
+An unmeasured fact blocks nothing. In a container, the host's memory and
+pressure are the container's own (lxcfs reports its cap as the total), so a
+drone with `host_metrics_url` set also reads the node: local admission then
+uses the lower of the container's and the node's available memory and the
+higher of their memory pressures. On 2026-12-08 dev-desktop's 48 GiB LXC
+showed room while hephaestus-2 ran out of memory and was reset. Without
+`host_metrics_url`, only the container's figures are used.
+
+Each holder is told how many compiler jobs to run (`CARGO_BUILD_JOBS`): what
+is left of `jobs_budget`, within its class's range. To keep waiting grants rare, the drone sends the queen a memory cap
 of the budget less what local tokens hold, and per-class caps
 (`max_class_leases`) of how many of each class the budget holds, each never
 above the owner's own cap.

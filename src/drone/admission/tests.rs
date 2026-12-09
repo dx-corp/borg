@@ -156,6 +156,90 @@ fn memory_pressure_admits_light_work_only_and_then_nothing() {
     );
 }
 
+/// dev-desktop on 2026-12-08: a 48 GiB LXC with a 36 GiB budget, on a
+/// 93 GiB node its other guests had nearly filled.
+fn dev_desktop() -> Budget {
+    LocalAdmissionSettings {
+        enabled: true,
+        mem_budget_mib: Some(36_864),
+        min_free_mem_mib: Some(3072),
+        ..LocalAdmissionSettings::default()
+    }
+    .resolve(49_152, 16)
+}
+
+fn node(available_mib: u64, mem_psi_pm: Option<u16>) -> HostReading {
+    HostReading {
+        key: "hephaestus-2-1".to_owned(),
+        available_mib,
+        mem_psi_pm,
+    }
+}
+
+#[test]
+fn a_container_with_room_waits_when_its_node_is_short() {
+    let ledger = Ledger::new(dev_desktop());
+    // lxcfs shows the container 40 GiB available of its own 48 GiB cap and
+    // no pressure; the node has 2 GiB left and is stalling.
+    let container = Live {
+        mem_available_mib: Some(40_960),
+        load_per_cpu_pm: Some(500),
+        mem_pressure_pm: Some(0),
+    };
+    grant(&ledger, Class::Medium, &container, 0).unwrap();
+
+    let ledger = Ledger::new(dev_desktop());
+    let short = container.with_node(Some(&node(2048, Some(40))));
+    assert_eq!(
+        short,
+        Live {
+            mem_available_mib: Some(2048),
+            load_per_cpu_pm: Some(500),
+            mem_pressure_pm: Some(40),
+        }
+    );
+    assert_eq!(
+        grant(&ledger, Class::Medium, &short, 0).unwrap_err(),
+        Blocked::MemoryAvailable {
+            available_mib: 2048,
+            need_mib: 12_288 + 3072,
+        }
+    );
+    // A node thrashing in reclaim blocks even a light build, whatever the
+    // container's own pressure says.
+    let thrashing = container.with_node(Some(&node(60_000, Some(400))));
+    assert_eq!(
+        thrashing.mem_available_mib,
+        Some(40_960),
+        "the lower of the two"
+    );
+    assert_eq!(
+        grant(&ledger, Class::Light, &thrashing, 0).unwrap_err(),
+        Blocked::MemoryPressure { pressure_pm: 400 }
+    );
+    // What only one side measured is used as is.
+    assert_eq!(
+        Live::default().with_node(Some(&node(2048, None))),
+        Live {
+            mem_available_mib: Some(2048),
+            ..Live::default()
+        }
+    );
+}
+
+#[test]
+fn without_a_host_view_admission_reads_the_container_alone() {
+    let ledger = Ledger::new(dev_desktop());
+    let container = Live {
+        mem_available_mib: Some(40_960),
+        load_per_cpu_pm: Some(500),
+        mem_pressure_pm: Some(0),
+    };
+    assert_eq!(container.with_node(None), container);
+    assert_eq!(Live::default().with_node(None), Live::default());
+    grant(&ledger, Class::Medium, &container.with_node(None), 0).unwrap();
+}
+
 #[test]
 fn unmeasured_facts_block_nothing_and_the_budget_still_decides() {
     let ledger = Ledger::new(mac());
@@ -499,9 +583,15 @@ impl Host for FixedHost {
 async fn served(ledger: &Arc<Ledger>, max_hold: Duration) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("admission.sock");
-    serve(Arc::clone(ledger), &path, Arc::new(FixedHost), max_hold)
-        .await
-        .unwrap();
+    serve(
+        Arc::clone(ledger),
+        &path,
+        Arc::new(FixedHost),
+        None,
+        max_hold,
+    )
+    .await
+    .unwrap();
     (dir, path)
 }
 
@@ -681,10 +771,47 @@ async fn no_drone_and_a_garbled_request_are_told_apart_from_a_wait() {
         Arc::clone(&ledger),
         &path,
         Arc::new(FixedHost),
+        None,
         Duration::from_secs(1),
     )
     .await;
     assert_eq!(second.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[tokio::test]
+async fn the_socket_reports_the_node_view_when_the_drone_has_one() {
+    let exposition = "node_memory_MemAvailable_bytes 2147483648\n\
+        node_boot_time_seconds 1793925029\n\
+        node_pressure_memory_waiting_seconds_total 10\n\
+        node_uname_info{nodename=\"hephaestus-2\"} 1\n";
+    let app = axum::Router::new().route(
+        "/metrics",
+        axum::routing::get(move || async move { exposition }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let view = Arc::new(HostView::new(&format!("http://{addr}/metrics")).unwrap());
+
+    let ledger = Ledger::new(dev_desktop());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("admission.sock");
+    let server = serve(
+        Arc::clone(&ledger),
+        &path,
+        Arc::new(FixedHost),
+        Some(view),
+        Duration::from_secs(600),
+    )
+    .await
+    .unwrap();
+    // The container measured nothing (FixedHost); the node's 2 GiB is what
+    // tokens wait on.
+    assert_eq!(
+        status(&path).await.unwrap().live.mem_available_mib,
+        Some(2048)
+    );
+    server.abort();
 }
 
 #[tokio::test]
@@ -696,7 +823,7 @@ async fn a_stale_socket_is_replaced_and_any_other_file_at_the_path_is_kept() {
     drop(UnixListener::bind(&path).unwrap());
     assert!(path.exists());
     let hold = Duration::from_secs(600);
-    let server = serve(Arc::clone(&ledger), &path, Arc::new(FixedHost), hold)
+    let server = serve(Arc::clone(&ledger), &path, Arc::new(FixedHost), None, hold)
         .await
         .unwrap();
     assert!(status(&path).await.unwrap().running.is_empty());
@@ -705,7 +832,7 @@ async fn a_stale_socket_is_replaced_and_any_other_file_at_the_path_is_kept() {
     // A misconfigured path naming a real file: refused, and the file stays.
     let file = dir.path().join("drone.json");
     std::fs::write(&file, "{}").unwrap();
-    let refused = serve(Arc::clone(&ledger), &file, Arc::new(FixedHost), hold).await;
+    let refused = serve(Arc::clone(&ledger), &file, Arc::new(FixedHost), None, hold).await;
     assert_eq!(
         refused.unwrap_err().kind(),
         std::io::ErrorKind::AlreadyExists

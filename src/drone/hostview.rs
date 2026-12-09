@@ -10,6 +10,11 @@
 //!
 //! A failed or partial read reports nothing: the drone then sizes itself by
 //! what it sees, as without a host view.
+//!
+//! The heartbeat and local admission share one view, so readings can come
+//! close together; a reading less than [`MIN_SAMPLE_GAP_MS`] after the last
+//! sample keeps that sample and repeats its pressure instead of measuring it
+//! over a few milliseconds.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,6 +23,8 @@ use std::time::Duration;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Two readings further apart than this give no pressure figure.
 const MAX_SAMPLE_GAP_MS: i64 = 120_000;
+/// Two readings closer than this share the earlier pressure figure.
+const MIN_SAMPLE_GAP_MS: i64 = 1_000;
 /// Longest node key reported.
 const MAX_KEY_LEN: usize = 64;
 
@@ -47,6 +54,9 @@ struct Sample {
     at_ms: i64,
     key: String,
     mem_waiting_secs: f64,
+    /// The pressure this sample reported, repeated by a reading too soon
+    /// after it.
+    mem_psi_pm: Option<u16>,
 }
 
 pub(crate) struct HostView {
@@ -98,6 +108,18 @@ fn reading(
     now_ms: i64,
     slot: &mut Option<Sample>,
 ) -> HostReading {
+    let available_mib = (exp.available_bytes / 1_048_576.0).floor() as u64;
+    if let Some(p) = prev
+        && p.key == exp.key
+        && (0..MIN_SAMPLE_GAP_MS).contains(&(now_ms - p.at_ms))
+    {
+        *slot = Some(p.clone());
+        return HostReading {
+            key: exp.key.clone(),
+            available_mib,
+            mem_psi_pm: p.mem_psi_pm,
+        };
+    }
     let mem_psi_pm = exp.mem_waiting_secs.zip(prev).and_then(|(waiting, p)| {
         let dt_ms = now_ms - p.at_ms;
         if p.key != exp.key || !(1..=MAX_SAMPLE_GAP_MS).contains(&dt_ms) {
@@ -114,10 +136,11 @@ fn reading(
         at_ms: now_ms,
         key: exp.key.clone(),
         mem_waiting_secs: w,
+        mem_psi_pm,
     });
     HostReading {
         key: exp.key.clone(),
-        available_mib: (exp.available_bytes / 1_048_576.0).floor() as u64,
+        available_mib,
         mem_psi_pm,
     }
 }
@@ -205,6 +228,17 @@ mod tests {
         };
         let r = reading(&later, prev.as_ref(), 20_000, &mut slot);
         assert_eq!(r.mem_psi_pm, Some(62));
+        // Admission reading 300 ms after the heartbeat: fresh memory, the
+        // same pressure, and the heartbeat's sample is kept.
+        let soon = Exposition {
+            available_bytes: 1_048_576.0,
+            mem_waiting_secs: later.mem_waiting_secs.map(|w| w + 0.3),
+            ..later.clone()
+        };
+        let kept = slot.clone();
+        let r = reading(&soon, kept.as_ref(), 20_300, &mut slot);
+        assert_eq!((r.available_mib, r.mem_psi_pm), (1, Some(62)));
+        assert_eq!(slot, kept);
         // A reboot (new key), a counter reset or a long gap gives no rate.
         let rebooted = Exposition {
             key: format!("node-a-{}", 1),

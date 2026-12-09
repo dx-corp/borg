@@ -48,6 +48,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::classes::{Class, Scope};
+use crate::drone::hostview::{HostReading, HostView};
 use crate::probe::Host;
 
 /// Longest request line a client may send.
@@ -293,6 +294,23 @@ impl Live {
             mem_available_mib: facts.mem_available_mib,
             load_per_cpu_pm: facts.load_per_cpu_pm,
             mem_pressure_pm: facts.mem_psi_some_avg10_pm,
+        }
+    }
+
+    /// The tighter of this reading and the node's, for a drone in a
+    /// container (see [`crate::drone::hostview`]): lxcfs shows the container
+    /// its own cap as total, so it can look roomy while the node it shares
+    /// with other guests runs out. Available memory is the lower of the two,
+    /// pressure the higher; a figure only one side measured is used as is.
+    pub(crate) fn with_node(self, node: Option<&HostReading>) -> Self {
+        let Some(node) = node else { return self };
+        Self {
+            mem_available_mib: Some(
+                self.mem_available_mib
+                    .map_or(node.available_mib, |own| own.min(node.available_mib)),
+            ),
+            mem_pressure_pm: self.mem_pressure_pm.max(node.mem_psi_pm),
+            ..self
         }
     }
 }
@@ -924,9 +942,11 @@ pub enum Reply {
 }
 
 /// The host's memory and load, read at most once per [`LIVE_TTL`] however
-/// many requests wait.
+/// many requests wait. With a host view, the node's figures tighten it
+/// ([`Live::with_node`]).
 struct Sampler {
     host: Arc<dyn Host + Send + Sync>,
+    host_view: Option<Arc<HostView>>,
     last: Mutex<Option<(Instant, Live)>>,
 }
 
@@ -939,9 +959,15 @@ impl Sampler {
             return live;
         }
         let host = Arc::clone(&self.host);
-        let live = tokio::task::spawn_blocking(move || Live::read(host.as_ref()))
+        let mut live = tokio::task::spawn_blocking(move || Live::read(host.as_ref()))
             .await
             .unwrap_or_default();
+        if let Some(view) = &self.host_view {
+            let now_ms =
+                i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+                    .unwrap_or(i64::MAX);
+            live = live.with_node(view.read(now_ms).await.as_ref());
+        }
         if let Ok(mut last) = self.last.lock() {
             *last = Some((Instant::now(), live));
         }
@@ -954,7 +980,8 @@ fn unix_now() -> i64 {
 }
 
 /// Listen on `path` and serve tokens from `ledger` until aborted. A token is
-/// taken back after `max_hold` even if its client never closes.
+/// taken back after `max_hold` even if its client never closes. `host_view`,
+/// when the drone has one, adds the node's memory to what tokens wait for.
 ///
 /// A socket file left by a drone that is gone is replaced; one a live drone
 /// still answers on is an error, so two drones never serve one host's budget.
@@ -963,6 +990,7 @@ pub async fn serve(
     ledger: Arc<Ledger>,
     path: &Path,
     host: Arc<dyn Host + Send + Sync>,
+    host_view: Option<Arc<HostView>>,
     max_hold: Duration,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     match tokio::fs::symlink_metadata(path).await {
@@ -1008,6 +1036,7 @@ pub async fn serve(
     }
     let sampler = Arc::new(Sampler {
         host,
+        host_view,
         last: Mutex::new(None),
     });
     Ok(tokio::spawn(async move {
