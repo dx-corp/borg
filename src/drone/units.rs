@@ -1116,12 +1116,13 @@ mod tests {
         ) -> std::io::Result<crate::drone::exec::Output> {
             use std::io::Write;
             use std::os::fd::OwnedFd;
+            assert_eq!(program, "git", "socket-stdin fixture only runs git");
             let (mut ours, theirs) = std::os::unix::net::UnixStream::pair()?;
             #[allow(
                 clippy::disallowed_methods,
                 reason = "test executor: runs the fixed git commands of the test with a socket as standard input"
             )]
-            let child = std::process::Command::new(program)
+            let child = std::process::Command::new("git")
                 .args(args)
                 .stdin(Stdio::from(OwnedFd::from(theirs)))
                 .stdout(Stdio::piped())
