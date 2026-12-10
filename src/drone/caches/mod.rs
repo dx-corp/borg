@@ -481,13 +481,34 @@ mod tests {
                "caches":{caches_json}}}"#,
             root.display()
         );
-        let cfg = Arc::new(DroneConfig::from_json(&json).unwrap());
+        let mut cfg = DroneConfig::from_json(&json).unwrap();
+        // Bazel caching is on by default and its rc defaults to `$HOME/.bazelrc`:
+        // a test must never rewrite the real user's rc. One did on dev-desktop
+        // and pointed its Bazel repository cache at a deleted tempdir under
+        // /tmp, which Bazel's sandbox hides, so every rules_rust action failed.
+        cfg.caches
+            .bazel
+            .bazelrc
+            .get_or_insert_with(|| root.join("home/.bazelrc"));
+        let cfg = Arc::new(cfg);
         Arc::new(Caches::new(
             cfg,
             Arc::new(FakeExec::default()),
             Arc::new(crate::drone::fsops::LocalFs),
             Arc::new(NoHost),
         ))
+    }
+
+    #[tokio::test]
+    async fn a_test_without_a_bazelrc_writes_under_its_root_never_home() {
+        let root = tempfile::tempdir().unwrap();
+        let c = caches(root.path(), r#"{"cargo":{"max_size":"1M"}}"#);
+        assert_eq!(
+            c.cfg.caches.bazel.bazelrc.as_deref(),
+            Some(root.path().join("home/.bazelrc").as_path())
+        );
+        c.prepare_lease(Path::new("/work/a")).await;
+        assert!(root.path().join("home/.bazelrc").is_file());
     }
 
     fn rc(root: &Path) -> String {
