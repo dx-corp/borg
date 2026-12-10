@@ -2365,3 +2365,50 @@ fn shared_pools_leave_the_deploy_reserve_of_the_day_to_deploy() {
         );
     }
 }
+
+/// The committed `config/borg/queen.json` carries the founder's 2026-12-10
+/// raise (300 USD/day, 9,000 USD/month, 15 drones, shared pool 6) only
+/// through 2026-12-31 Pacific; from 2027-01-01T08:00Z the base 140 USD/day
+/// and 3,500 USD/month applies on its own, with the 25 USD/day deploy
+/// reserve in both.
+#[cfg(borg_mono)]
+#[test]
+fn the_committed_year_end_raise_expires_on_its_own() {
+    let text = include_str!("../../../../../config/borg/queen.json");
+    let c = crate::config::QueenConfig::from_json(text)
+        .unwrap()
+        .burst
+        .expect("burst settings");
+    let end = rfc3339_unix("2027-01-01T08:00:00Z").unwrap();
+    let shared = |s: &BurstSettings| {
+        s.pools
+            .iter()
+            .flatten()
+            .find(|p| p.name == "shared")
+            .map(|p| p.max_drones)
+    };
+
+    let during = c.at(end - 1);
+    let b = &during.budget;
+    assert_eq!(
+        (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
+        (Some(300.0), Some(9000.0))
+    );
+    assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
+    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
+    assert_eq!((during.max_drones, shared(&during)), (15, Some(6)));
+
+    for now in [end, end + 1, end + 30 * 86_400] {
+        let after = c.at(now);
+        let b = &after.budget;
+        assert!(b.temporary.is_none(), "at {now}");
+        assert_eq!(
+            (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
+            (Some(140.0), Some(3500.0)),
+            "at {now}"
+        );
+        assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0), "at {now}");
+        assert_eq!(b.usd_per_day_for(Trust::Shared), Some(115.0), "at {now}");
+        assert_eq!((after.max_drones, shared(&after)), (8, Some(3)), "at {now}");
+    }
+}
