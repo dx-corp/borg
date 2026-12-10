@@ -256,6 +256,14 @@ pub struct BudgetSettings {
     /// Headroom required per drone, old and new, before creating one.
     #[serde(default = "default_reserve")]
     reserve_hours: f64,
+    /// Dollars of `max_estimated_usd_per_day` only deploy-only pools may
+    /// spend. Shared pools stop at the cap less this, so CI cannot spend the
+    /// day's budget and drain the drone a production publish is waiting for.
+    /// On 2026-12-09 shared pools spent the day by 08:51Z and the
+    /// platform-api publish queued for 6 h 11 min. It moves the line inside
+    /// the cap and never raises it. Needs `max_estimated_usd_per_day`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) deploy_reserve_usd_per_day: Option<f64>,
     /// A founder-approved raise (or cut) that ends on its own: before its
     /// `expires_at` the values it sets replace these, after it the queen
     /// runs on these again with no restart and no config edit. See
@@ -326,6 +334,7 @@ impl TemporaryBudget {
                 .max_estimated_usd_per_month
                 .or(base.max_estimated_usd_per_month),
             reserve_hours: self.reserve_hours.unwrap_or(base.reserve_hours),
+            deploy_reserve_usd_per_day: base.deploy_reserve_usd_per_day,
             temporary: None,
         }
     }
@@ -366,10 +375,29 @@ impl BudgetSettings {
             self.max_estimated_usd_per_day,
             self.max_estimated_usd_per_month,
         ) {
-            (None, None) => None,
-            (Some(day), Some(month)) if positive(day) && positive(month) && day <= month => None,
-            _ => Some("needs both positive estimated USD limits, day <= month, or neither"),
+            (None, None) => {}
+            (Some(day), Some(month)) if positive(day) && positive(month) && day <= month => {}
+            _ => return Some("needs both positive estimated USD limits, day <= month, or neither"),
         }
+        match (
+            self.deploy_reserve_usd_per_day,
+            self.max_estimated_usd_per_day,
+        ) {
+            (None, _) => None,
+            (Some(reserve), Some(day)) if positive(reserve) && reserve < day => None,
+            _ => Some(
+                "deploy_reserve_usd_per_day needs max_estimated_usd_per_day and 0 < reserve < it",
+            ),
+        }
+    }
+
+    /// The day's dollar cap for a pool: deploy-only pools get all of it,
+    /// shared pools all of it less `deploy_reserve_usd_per_day`.
+    fn usd_per_day_for(&self, trust: Trust) -> Option<f64> {
+        self.max_estimated_usd_per_day.map(|cap| match trust {
+            Trust::DeployOnly => cap,
+            _ => cap - self.deploy_reserve_usd_per_day.unwrap_or(0.0),
+        })
     }
 }
 
@@ -1495,6 +1523,17 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             .budget
             .max_estimated_usd_per_month
             .is_some_and(|cap| spent_usd.month >= cap);
+    // Shared pools also stop at the cap less the deploy reserve; deploy-only
+    // pools keep the whole day (see `deploy_reserve_usd_per_day`).
+    let shared_over_budget = over_budget
+        || cfg
+            .budget
+            .usd_per_day_for(Trust::Shared)
+            .is_some_and(|cap| spent_usd.day >= cap);
+    let over_budget_for = |trust: Trust| match trust {
+        Trust::DeployOnly => over_budget,
+        _ => shared_over_budget,
+    };
 
     let drone = |name: &str| obs.drones.iter().find(|d| d.name == name);
     let live_vms: Vec<&BurstVm> = obs.vms.iter().filter(|v| live(v, max_run, now)).collect();
@@ -1544,6 +1583,7 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
     let mut pool_provisioning = vec![0u32; n_pools];
     for vm in &live_vms {
         let pool = pool_of(&pools, &vm.drone).map(|(i, _)| i);
+        let vm_over_budget = pool.map_or(shared_over_budget, |i| over_budget_for(pools[i].trust));
         // A VM of no configured pool (its pool was removed) has no demand.
         let holds = pool.is_some_and(|i| demand[i].holds);
         let seen = drone(&vm.drone);
@@ -1584,7 +1624,7 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             Some(_)
                 if holds
                     && !disabled
-                    && !over_budget
+                    && !vm_over_budget
                     && !retiring
                     && alive
                     && pool.is_some_and(|i| pool_active[i] < pool_cap[i]) =>
@@ -1611,7 +1651,7 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 drone: vm.drone.clone(),
                 why: "burst disabled",
             }),
-            None if over_budget => actions.push(Action::Drain {
+            None if vm_over_budget => actions.push(Action::Drain {
                 drone: vm.drone.clone(),
                 why: "budget spent",
             }),
@@ -1725,7 +1765,7 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                     d.weighted_unmet, up.min_weighted_unmet
                 ),
             )
-        } else if over_budget {
+        } else if over_budget_for(p.trust) {
             ("over_budget", "budget spent".to_owned())
         } else if probe_limit == Some(0) {
             (
@@ -1788,7 +1828,7 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 );
                 let within_usd = cfg
                     .budget
-                    .max_estimated_usd_per_day
+                    .usd_per_day_for(p.trust)
                     .is_none_or(|cap| spent_usd.day + reserved_usd <= cap)
                     && cfg
                         .budget
