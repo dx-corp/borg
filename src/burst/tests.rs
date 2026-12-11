@@ -2366,6 +2366,89 @@ fn shared_pools_leave_the_deploy_reserve_of_the_day_to_deploy() {
     }
 }
 
+#[test]
+fn a_pool_reserve_keeps_light_gates_running_after_the_shared_pool_spends_its_line() {
+    use serde_json::json;
+
+    // 2026-12-10: the shared pool's large drones spent the shared line by
+    // 20:30Z and the light pool was drained with them, so every pull
+    // request's light gate queued until the next UTC day.
+    let cfg = |cap: f64, reserve: Option<f64>| {
+        pools_with(|v| {
+            v["budget"]["max_estimated_usd_per_day"] = json!(cap);
+            if let Some(r) = reserve {
+                v["pools"][1]["reserve_usd_per_day"] = json!(r);
+            }
+        })
+        .unwrap()
+    };
+    let day_start = T0 - T0.rem_euclid(86_400);
+    let demand = [
+        unmet(Class::Heavy, Scope::Pr, 30),
+        unmet(Class::Light, Scope::Pr, 30),
+    ];
+    // About 5.55 USD today: one shared drone since midnight.
+    let vms = [vm("gcp-burst-a", "us-central1-a", day_start)];
+    let drones = [drone("gcp-burst-a", true, 1)];
+    let plan_at = |c: &BurstSettings, vms: &[BurstVm], drones: &[ObservedDrone]| {
+        let mut st = BurstState::default();
+        run(c, &mut st, T0, &demand, drones, vms);
+        run(c, &mut st, T0 + 600, &demand, drones, vms)
+    };
+
+    // A 3 USD light reserve moves the shared pool's line to 5 USD: it drains,
+    // while the light pool keeps the rest of the day and still scales up.
+    let p = plan_at(&cfg(8.0, Some(3.0)), &vms, &drones);
+    assert!(!p.over_budget, "the day's cap is not spent");
+    assert!(p.actions.contains(&Action::Drain {
+        drone: "gcp-burst-a".to_owned(),
+        why: "budget spent"
+    }));
+    assert_eq!(p.pools[0].outcome, "over_budget");
+    assert_ne!(p.pools[1].outcome, "over_budget");
+    assert!(
+        created(&p).iter().any(|(pool, _)| *pool == "light"),
+        "{:?}",
+        p.actions
+    );
+
+    // Without the reserve the same spend leaves the shared pool running.
+    let p = plan_at(&cfg(8.0, None), &vms, &drones);
+    assert!(!p.actions.contains(&Action::Drain {
+        drone: "gcp-burst-a".to_owned(),
+        why: "budget spent"
+    }));
+
+    // A reserve the light pool has already spent today holds nothing back.
+    let vms = [
+        vm("gcp-burst-a", "us-central1-a", day_start),
+        vm("gcp-light-a", "us-central1-a", T0 - 4 * 3600),
+    ];
+    let drones = [drone("gcp-burst-a", true, 1), drone("gcp-light-a", true, 1)];
+    let p = plan_at(&cfg(8.0, Some(0.5)), &vms, &drones);
+    assert!(!p.actions.contains(&Action::Drain {
+        drone: "gcp-burst-a".to_owned(),
+        why: "budget spent"
+    }));
+
+    // Reserves fit inside the shared line and belong to shared pools.
+    assert!(
+        pools_with(|v| {
+            v["budget"]["max_estimated_usd_per_day"] = json!(8.0);
+            v["pools"][1]["reserve_usd_per_day"] = json!(8.0);
+        })
+        .is_err()
+    );
+    assert!(
+        pools_with(|v| {
+            v["budget"]["max_estimated_usd_per_day"] = json!(8.0);
+            v["pools"][2]["reserve_usd_per_day"] = json!(1.0);
+        })
+        .is_err()
+    );
+    assert!(pools_with(|v| v["pools"][1]["reserve_usd_per_day"] = json!(-1.0)).is_err());
+}
+
 /// The committed `config/borg/queen.json` carries the founder's 2026-12-10
 /// raise (300 USD/day, 9,000 USD/month, 16 drones, shared pool 6) only
 /// through 2026-12-31 Pacific; from 2027-01-01T08:00Z the base 140 USD/day
@@ -2397,6 +2480,12 @@ fn the_committed_year_end_raise_expires_on_its_own() {
     assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
     assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
     assert_eq!((during.max_drones, shared(&during)), (16, Some(6)));
+    let light = during
+        .pools()
+        .into_iter()
+        .find(|p| p.name == "light")
+        .expect("light pool");
+    assert_eq!(light.reserve_usd_per_day, 40.0, "light gates keep a floor");
 
     for now in [end, end + 1, end + 30 * 86_400] {
         let after = c.at(now);
