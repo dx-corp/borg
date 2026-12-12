@@ -121,7 +121,7 @@ pub struct Drone {
     /// Self-update hand-off; present when `state_dir` is configured.
     selfupdate: Option<SelfUpdate>,
     /// The node's own figures, for a drone in a container; see [`hostview`].
-    host_view: Option<hostview::HostView>,
+    host_view: Option<Arc<hostview::HostView>>,
     /// The queen wants another version: stop taking leases until idle.
     update_wanted: AtomicBool,
     /// Consecutive heartbeats whose `docker info` probe missed.
@@ -257,6 +257,7 @@ impl Drone {
         });
         let host_view = cfg.host_metrics_url.as_deref().and_then(|url| {
             hostview::HostView::new(url)
+                .map(Arc::new)
                 .map_err(|e| tracing::warn!("host view {url}: {e}"))
                 .ok()
         });
@@ -1150,6 +1151,7 @@ impl Drone {
             Arc::clone(ledger),
             path,
             Arc::clone(&self.host),
+            self.host_view.clone(),
             Duration::from_secs(self.cfg.max_job_secs),
         )
         .await;

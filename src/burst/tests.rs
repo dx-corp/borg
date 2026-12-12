@@ -2299,3 +2299,205 @@ fn a_temporary_pool_cap_that_expires_drains_the_drones_above_the_base_cap() {
     let after = run(&c.at(expires), &mut st, expires, &light, &drones, &vms);
     assert_eq!(drained(&after), ["gcp-light-qa", "gcp-light-qb"]);
 }
+
+#[test]
+fn shared_pools_leave_the_deploy_reserve_of_the_day_to_deploy() {
+    use serde_json::json;
+
+    // 2026-12-09: shared pools spent the day's dollars by 08:51Z, every
+    // drone drained, and the platform-api publish waited 6 h 11 min for one.
+    let cfg = pools_with(|v| {
+        v["budget"]["max_estimated_usd_per_day"] = json!(12.0);
+        v["budget"]["deploy_reserve_usd_per_day"] = json!(6.0);
+    })
+    .unwrap();
+    let day_start = T0 - T0.rem_euclid(86_400);
+    // About 6.12 USD today: shared since midnight, deploy for the last hour.
+    let vms = [
+        vm("gcp-burst-a", "us-central1-a", day_start),
+        vm("gcp-deploy-a", "us-central1-a", T0 - 3600),
+    ];
+    let drones = [
+        drone("gcp-burst-a", true, 1),
+        drone("gcp-deploy-a", true, 1),
+    ];
+    let demand = [
+        unmet(Class::Heavy, Scope::Main, 9),
+        unmet(Class::Heavy, Scope::Deploy, 9),
+    ];
+    let mut st = BurstState::default();
+    run(&cfg, &mut st, T0, &demand, &drones, &vms);
+    let p = run(&cfg, &mut st, T0 + 600, &demand, &drones, &vms);
+
+    assert!(!p.over_budget, "the whole day's cap is not spent");
+    assert!(p.actions.contains(&Action::Drain {
+        drone: "gcp-burst-a".to_owned(),
+        why: "budget spent"
+    }));
+    assert!(
+        !p.actions
+            .iter()
+            .any(|a| matches!(a, Action::Drain { drone, .. } if drone == "gcp-deploy-a")),
+        "{:?}",
+        p.actions
+    );
+    assert_eq!(p.pools[0].outcome, "over_budget");
+    assert_eq!(created(&p), [("deploy", "us-central1-a")]);
+
+    // Without the reserve the same spend leaves shared pools running.
+    let open = pools_with(|v| v["budget"]["max_estimated_usd_per_day"] = json!(12.0)).unwrap();
+    let mut st = BurstState::default();
+    run(&open, &mut st, T0, &demand, &drones, &vms);
+    let p = run(&open, &mut st, T0 + 600, &demand, &drones, &vms);
+    assert!(!p.actions.contains(&Action::Drain {
+        drone: "gcp-burst-a".to_owned(),
+        why: "budget spent"
+    }));
+
+    // The reserve has to fit inside the day's cap.
+    for bad in [json!(12.0), json!(0.0)] {
+        assert!(
+            pools_with(|v| {
+                v["budget"]["max_estimated_usd_per_day"] = json!(12.0);
+                v["budget"]["deploy_reserve_usd_per_day"] = bad;
+            })
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_pool_reserve_keeps_light_gates_running_after_the_shared_pool_spends_its_line() {
+    use serde_json::json;
+
+    // 2026-12-10: the shared pool's large drones spent the shared line by
+    // 20:30Z and the light pool was drained with them, so every pull
+    // request's light gate queued until the next UTC day.
+    let cfg = |cap: f64, reserve: Option<f64>| {
+        pools_with(|v| {
+            v["budget"]["max_estimated_usd_per_day"] = json!(cap);
+            if let Some(r) = reserve {
+                v["pools"][1]["reserve_usd_per_day"] = json!(r);
+            }
+        })
+        .unwrap()
+    };
+    let day_start = T0 - T0.rem_euclid(86_400);
+    let demand = [
+        unmet(Class::Heavy, Scope::Pr, 30),
+        unmet(Class::Light, Scope::Pr, 30),
+    ];
+    // About 5.55 USD today: one shared drone since midnight.
+    let vms = [vm("gcp-burst-a", "us-central1-a", day_start)];
+    let drones = [drone("gcp-burst-a", true, 1)];
+    let plan_at = |c: &BurstSettings, vms: &[BurstVm], drones: &[ObservedDrone]| {
+        let mut st = BurstState::default();
+        run(c, &mut st, T0, &demand, drones, vms);
+        run(c, &mut st, T0 + 600, &demand, drones, vms)
+    };
+
+    // A 3 USD light reserve moves the shared pool's line to 5 USD: it drains,
+    // while the light pool keeps the rest of the day and still scales up.
+    let p = plan_at(&cfg(8.0, Some(3.0)), &vms, &drones);
+    assert!(!p.over_budget, "the day's cap is not spent");
+    assert!(p.actions.contains(&Action::Drain {
+        drone: "gcp-burst-a".to_owned(),
+        why: "budget spent"
+    }));
+    assert_eq!(p.pools[0].outcome, "over_budget");
+    assert_ne!(p.pools[1].outcome, "over_budget");
+    assert!(
+        created(&p).iter().any(|(pool, _)| *pool == "light"),
+        "{:?}",
+        p.actions
+    );
+
+    // Without the reserve the same spend leaves the shared pool running.
+    let p = plan_at(&cfg(8.0, None), &vms, &drones);
+    assert!(!p.actions.contains(&Action::Drain {
+        drone: "gcp-burst-a".to_owned(),
+        why: "budget spent"
+    }));
+
+    // A reserve the light pool has already spent today holds nothing back.
+    let vms = [
+        vm("gcp-burst-a", "us-central1-a", day_start),
+        vm("gcp-light-a", "us-central1-a", T0 - 4 * 3600),
+    ];
+    let drones = [drone("gcp-burst-a", true, 1), drone("gcp-light-a", true, 1)];
+    let p = plan_at(&cfg(8.0, Some(0.5)), &vms, &drones);
+    assert!(!p.actions.contains(&Action::Drain {
+        drone: "gcp-burst-a".to_owned(),
+        why: "budget spent"
+    }));
+
+    // Reserves fit inside the shared line and belong to shared pools.
+    assert!(
+        pools_with(|v| {
+            v["budget"]["max_estimated_usd_per_day"] = json!(8.0);
+            v["pools"][1]["reserve_usd_per_day"] = json!(8.0);
+        })
+        .is_err()
+    );
+    assert!(
+        pools_with(|v| {
+            v["budget"]["max_estimated_usd_per_day"] = json!(8.0);
+            v["pools"][2]["reserve_usd_per_day"] = json!(1.0);
+        })
+        .is_err()
+    );
+    assert!(pools_with(|v| v["pools"][1]["reserve_usd_per_day"] = json!(-1.0)).is_err());
+}
+
+/// The committed `config/borg/queen.json` carries the founder's 2026-12-10
+/// raise (300 USD/day, 9,000 USD/month, 16 drones, shared pool 6) only
+/// through 2026-12-31 Pacific; from 2027-01-01T08:00Z the base 140 USD/day
+/// and 3,500 USD/month applies on its own, with the 25 USD/day deploy
+/// reserve in both.
+#[cfg(borg_mono)]
+#[test]
+fn the_committed_year_end_raise_expires_on_its_own() {
+    let text = include_str!("../../../../../config/borg/queen.json");
+    let c = crate::config::QueenConfig::from_json(text)
+        .unwrap()
+        .burst
+        .expect("burst settings");
+    let end = rfc3339_unix("2027-01-01T08:00:00Z").unwrap();
+    let shared = |s: &BurstSettings| {
+        s.pools
+            .iter()
+            .flatten()
+            .find(|p| p.name == "shared")
+            .map(|p| p.max_drones)
+    };
+
+    let during = c.at(end - 1);
+    let b = &during.budget;
+    assert_eq!(
+        (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
+        (Some(300.0), Some(9000.0))
+    );
+    assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
+    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
+    assert_eq!((during.max_drones, shared(&during)), (16, Some(6)));
+    let light = during
+        .pools()
+        .into_iter()
+        .find(|p| p.name == "light")
+        .expect("light pool");
+    assert_eq!(light.reserve_usd_per_day, 40.0, "light gates keep a floor");
+
+    for now in [end, end + 1, end + 30 * 86_400] {
+        let after = c.at(now);
+        let b = &after.budget;
+        assert!(b.temporary.is_none(), "at {now}");
+        assert_eq!(
+            (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
+            (Some(140.0), Some(3500.0)),
+            "at {now}"
+        );
+        assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0), "at {now}");
+        assert_eq!(b.usd_per_day_for(Trust::Shared), Some(115.0), "at {now}");
+        assert_eq!((after.max_drones, shared(&after)), (8, Some(3)), "at {now}");
+    }
+}
