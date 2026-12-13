@@ -2450,7 +2450,7 @@ fn a_pool_reserve_keeps_light_gates_running_after_the_shared_pool_spends_its_lin
 }
 
 /// The committed `config/borg/queen.json` carries the founder's 2026-12-10
-/// raise (450 USD/day on 12-13 only, 300 otherwise, 9,000 USD/month, 16 drones, shared pool 6) only
+/// raise (300 USD/day, 9,000 USD/month, 16 drones, shared pool 6) only
 /// through 2026-12-31 Pacific; from 2027-01-01T08:00Z the base 140 USD/day
 /// and 3,500 USD/month applies on its own, with the 25 USD/day deploy
 /// reserve in both.
@@ -2475,10 +2475,10 @@ fn the_committed_year_end_raise_expires_on_its_own() {
     let b = &during.budget;
     assert_eq!(
         (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
-        (Some(450.0), Some(9000.0))
+        (Some(300.0), Some(9000.0))
     );
     assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
-    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(425.0));
+    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
     assert_eq!((during.max_drones, shared(&during)), (16, Some(6)));
     let light = during
         .pools()
