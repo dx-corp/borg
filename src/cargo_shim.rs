@@ -462,16 +462,26 @@ pub fn build_args_for_run(args: &[String], sub_index: usize) -> Option<Vec<Strin
 /// The work unit's command for `cargo <args>` run from `prefix` (the
 /// caller's directory relative to the repository root, `""` at the root):
 /// the gated profile, then cargo in the same directory of the checkout.
-/// Everything that can change the result is in these words, because the
-/// words (with the tree) are what identical invocations are matched by.
+/// Fleet test commands fail closed on missing database URLs. Fleet nextest
+/// also provisions PostgreSQL around the invocation because it does not use
+/// Cargo's configured target runner. These words and the tree identify a unit.
 pub fn unit_argv(
     real_cargo: &Path,
     prefix: &str,
     profile: &[(String, String)],
     args: &[String],
 ) -> Vec<String> {
+    let subcommand = parse(args).subcommand.map(|(_, subcommand)| subcommand);
+    let nextest = subcommand.as_deref() == Some("nextest");
+    let database_test = matches!(subcommand.as_deref(), Some("test" | "nextest"));
     let mut argv = vec!["/usr/bin/env".to_owned()];
     argv.extend(profile.iter().map(|(k, v)| format!("{k}={v}")));
+    if database_test {
+        argv.extend([
+            "BORG_FLEET_TESTS_REQUIRE_DATABASE=1".to_owned(),
+            "PLATFORM_WORKER_TESTS_REQUIRE_POSTGRES=1".to_owned(),
+        ]);
+    }
     argv.extend([
         "/bin/sh".to_owned(),
         "-c".to_owned(),
@@ -482,8 +492,15 @@ pub fn unit_argv(
         } else {
             prefix.trim_end_matches('/').to_owned()
         },
-        real_cargo.to_string_lossy().into_owned(),
     ]);
+    if nextest {
+        let root_from_prefix = "../".repeat(Path::new(prefix).components().count());
+        argv.extend([
+            format!("{root_from_prefix}scripts/ci/run-with-postgres"),
+            "--prefer-native".to_owned(),
+        ]);
+    }
+    argv.push(real_cargo.to_string_lossy().into_owned());
     argv.extend(args.iter().cloned());
     argv
 }

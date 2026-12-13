@@ -49,7 +49,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::classes::{Class, Scope};
 use crate::drone::hostview::{HostReading, HostView};
-use crate::probe::Host;
+use crate::probe::{Host, HostKind};
 
 /// Longest request line a client may send.
 const MAX_REQUEST_BYTES: u64 = 4096;
@@ -66,6 +66,19 @@ const RAMP_SECS: i64 = 120;
 const MAX_SOCKET_PATH: usize = 103;
 /// Longest label kept for a holder or a waiter.
 const MAX_LABEL: usize = 160;
+/// A request blocked only because its reservation is too large may be passed
+/// by smaller ones behind it for this long; after that nothing passes it, so
+/// the next memory that frees up is its.
+const BACKFILL_WINDOW_SECS: i64 = 600;
+/// Time constant of the container's own load average, like the kernel's
+/// 1-minute figure.
+const OWN_LOAD_WINDOW_SECS: f64 = 60.0;
+/// Default for `local_admission.idle_reap_secs`.
+const DEFAULT_IDLE_REAP_SECS: u64 = 1800;
+/// Most often a holder's CPU time is read for the idle check.
+const IDLE_CHECK_MAX_EVERY: Duration = Duration::from_secs(60);
+/// Tokens taken back that `borg status --units` still lists.
+const RELEASED_KEPT: usize = 10;
 
 /// What one class reserves while it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +142,10 @@ pub struct LocalAdmissionSettings {
     /// tasks per CPU). Default 2000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_load_per_cpu_pm: Option<u32>,
+    /// A token whose client process and its descendants used no CPU time for
+    /// this long is taken back (Linux only; 0: never). Default 1800.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_reap_secs: Option<u64>,
     /// Per-class reservations; an omitted class keeps its default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub classes: BTreeMap<Class, ClassReservation>,
@@ -207,6 +224,7 @@ impl LocalAdmissionSettings {
                 .min_free_mem_mib
                 .unwrap_or_else(|| host.map_or(8192, |m| (m / 8).min(8192))),
             max_load_per_cpu_pm: self.max_load_per_cpu_pm.unwrap_or(2000),
+            idle_reap_secs: self.idle_reap_secs.unwrap_or(DEFAULT_IDLE_REAP_SECS),
             classes: Class::ALL
                 .iter()
                 .map(|&class| {
@@ -230,6 +248,10 @@ pub struct Budget {
     pub jobs_budget: u32,
     pub min_free_mem_mib: u64,
     pub max_load_per_cpu_pm: u32,
+    /// See [`LocalAdmissionSettings::idle_reap_secs`]; 0 (also what a drone
+    /// that predates it reports) is off.
+    #[serde(default)]
+    pub idle_reap_secs: u64,
     pub classes: BTreeMap<Class, ClassReservation>,
 }
 
@@ -417,6 +439,17 @@ pub struct Waiting {
     pub reason: Option<Blocked>,
 }
 
+/// A token the drone took back from a holder that did not close it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Released {
+    pub id: String,
+    pub label: String,
+    /// Why it was taken back.
+    pub reason: String,
+    /// Unix time it was taken back.
+    pub at: i64,
+}
+
 /// The ledger as `borg status --units` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerStatus {
@@ -440,6 +473,9 @@ pub struct LedgerStatus {
     /// can find the drone in the queen's status.
     #[serde(default)]
     pub hostname: Option<String>,
+    /// The last tokens taken back (idle holder, hold limit), newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<Released>,
 }
 
 /// A drone heard from the queen within this long can be given a unit.
@@ -470,6 +506,8 @@ struct State {
     /// Ids of placed work waiting for memory; see [`PlacedWaiter`].
     placed_waiting: std::collections::BTreeSet<String>,
     next_seq: u64,
+    /// See [`LedgerStatus::released`].
+    released: std::collections::VecDeque<Released>,
 }
 
 impl State {
@@ -522,11 +560,8 @@ fn decide(
             budget_mib: budget.mem_budget_mib,
         });
     }
-    if let Some(pressure_pm) = live.mem_pressure_pm
-        && (pressure_pm >= PRESSURE_HARD_PM
-            || (pressure_pm >= PRESSURE_LIGHT_ONLY_PM && class != Class::Light))
-    {
-        return Err(Blocked::MemoryPressure { pressure_pm });
+    if let Some(blocked) = pressure_block(class, live) {
+        return Err(blocked);
     }
     if let Some(available_mib) = live.mem_available_mib {
         // Holders still ramping up have not taken their memory yet.
@@ -544,16 +579,61 @@ fn decide(
             });
         }
     }
-    if let Some(load_per_cpu_pm) = live.load_per_cpu_pm
-        && !holdings.is_empty()
-        && load_per_cpu_pm > budget.max_load_per_cpu_pm
-    {
-        return Err(Blocked::Load {
+    match load_block(budget, holdings, live) {
+        Some(blocked) => Err(blocked),
+        None => Ok(()),
+    }
+}
+
+/// Memory pressure: from [`PRESSURE_LIGHT_ONLY_PM`] only light work, from
+/// [`PRESSURE_HARD_PM`] nothing.
+fn pressure_block(class: Class, live: &Live) -> Option<Blocked> {
+    let pressure_pm = live.mem_pressure_pm?;
+    (pressure_pm >= PRESSURE_HARD_PM
+        || (pressure_pm >= PRESSURE_LIGHT_ONLY_PM && class != Class::Light))
+        .then_some(Blocked::MemoryPressure { pressure_pm })
+}
+
+/// Load above the limit while something is admitted.
+fn load_block(
+    budget: &Budget,
+    holdings: &BTreeMap<String, Holding>,
+    live: &Live,
+) -> Option<Blocked> {
+    let load_per_cpu_pm = live.load_per_cpu_pm?;
+    (!holdings.is_empty() && load_per_cpu_pm > budget.max_load_per_cpu_pm).then_some(
+        Blocked::Load {
             load_per_cpu_pm,
             max_pm: budget.max_load_per_cpu_pm,
-        });
-    }
-    Ok(())
+        },
+    )
+}
+
+/// Whether a request of `class` may be granted before `ahead`, which is
+/// ahead of it in the queue (backfill). Only when `ahead` is in the same
+/// scope, has waited less than [`BACKFILL_WINDOW_SECS`], reserves more
+/// memory than `class`, and is held back by nothing but the size of that
+/// reservation (the budget or the host's available memory). Pressure and
+/// load hold every request alike, so a request they hold is never passed;
+/// one that fits now is about to be granted and is not passed either.
+fn may_pass(
+    budget: &Budget,
+    holdings: &BTreeMap<String, Holding>,
+    live: &Live,
+    now: i64,
+    ahead: &Waiter,
+    scope: Scope,
+    class: Class,
+) -> bool {
+    ahead.scope == scope
+        && now.saturating_sub(ahead.since) < BACKFILL_WINDOW_SECS
+        && budget.class(ahead.class).mem_mib > budget.class(class).mem_mib
+        && pressure_block(ahead.class, live).is_none()
+        && load_block(budget, holdings, live).is_none()
+        && matches!(
+            decide(budget, holdings, ahead.class, live, now),
+            Err(Blocked::MemoryBudget { .. } | Blocked::MemoryAvailable { .. })
+        )
 }
 
 fn clip(label: &str) -> String {
@@ -796,8 +876,12 @@ impl Ledger {
     }
 
     /// Grant `ticket` its token if it is first in line and fits. The order is
-    /// `deploy`, `main`, `pr`, then arrival; a request never passes one ahead
-    /// of it, so a heavy request is not starved by smaller ones behind it.
+    /// `deploy`, `main`, `pr`, then arrival. A smaller request may pass one
+    /// of its own scope that only its larger reservation holds back, for
+    /// [`BACKFILL_WINDOW_SECS`] of that request's wait (see [`may_pass`]):
+    /// a 16-core host is not left running one build because the head of the
+    /// queue waits for room only a heavy build needs, and the head is not
+    /// starved by the smaller ones behind it.
     pub fn try_grant(
         self: &Arc<Self>,
         ticket: &Ticket,
@@ -810,18 +894,22 @@ impl Ledger {
         let Some(me) = state.waiting.iter().position(|w| w.seq == ticket.seq) else {
             return Err(Blocked::Behind { ahead: 0 });
         };
-        let mine = (state.waiting[me].scope, state.waiting[me].seq);
-        let ahead = state
+        let (scope, class) = (state.waiting[me].scope, state.waiting[me].class);
+        let mine = (scope, state.waiting[me].seq);
+        let ahead: Vec<&Waiter> = state
             .waiting
             .iter()
             .filter(|w| (w.scope, w.seq) < mine)
-            .count();
-        let class = state.waiting[me].class;
+            .collect();
+        let held_behind = ahead
+            .iter()
+            .any(|w| !may_pass(&self.budget, &state.holdings, live, now, w, scope, class));
+        let ahead = ahead.len();
         let verdict = if !state.placed_waiting.is_empty() {
             Err(Blocked::PlacedAhead {
                 waiting: state.placed_waiting.len(),
             })
-        } else if ahead > 0 {
+        } else if held_behind {
             Err(Blocked::Behind { ahead })
         } else {
             decide(&self.budget, &state.holdings, class, live, now)
@@ -852,6 +940,29 @@ impl Ledger {
         })
     }
 
+    /// Take a token back from a holder that did not close it, and keep the
+    /// reason for `borg status --units`.
+    pub fn take_back(&self, reservation: Reservation, reason: &str, now: i64) {
+        let mut state = self.lock();
+        let label = state
+            .holdings
+            .remove(&reservation.id)
+            .map(|h| h.label)
+            .unwrap_or_default();
+        state.released.push_back(Released {
+            id: reservation.id.clone(),
+            label,
+            reason: clip(reason),
+            at: now,
+        });
+        while state.released.len() > RELEASED_KEPT {
+            state.released.pop_front();
+        }
+        drop(state);
+        // The holding is already gone; dropping finds nothing to remove.
+        drop(reservation);
+    }
+
     /// Memory local tokens hold, MiB: taken off the cap the drone advertises
     /// to the queen, which cannot see them.
     pub fn token_reserved_mib(&self) -> u64 {
@@ -865,7 +976,7 @@ impl Ledger {
     }
 
     pub fn status(&self, live: Live, now: i64) -> LedgerStatus {
-        let (running, waiting, reserved_mem_mib, jobs_in_use, placed_waiting) = {
+        let (running, waiting, reserved_mem_mib, jobs_in_use, placed_waiting, released) = {
             let state = self.lock();
             {
                 let mut running: Vec<Holding> = state.holdings.values().cloned().collect();
@@ -889,6 +1000,7 @@ impl Ledger {
                     state.reserved_mib(),
                     state.jobs_in_use(),
                     state.placed_waiting.iter().cloned().collect(),
+                    state.released.iter().cloned().collect(),
                 )
             }
         };
@@ -908,6 +1020,7 @@ impl Ledger {
                 at => Some(u64::try_from(now.saturating_sub(at)).unwrap_or(0)),
             },
             hostname: self.hostname.lock().ok().and_then(|h| h.clone()),
+            released,
         }
     }
 }
@@ -944,24 +1057,82 @@ pub enum Reply {
 /// The host's memory and load, read at most once per [`LIVE_TTL`] however
 /// many requests wait. With a host view, the node's figures tighten it
 /// ([`Live::with_node`]).
+///
+/// In an LXC on Linux the load is the container's own: its runnable threads
+/// ([`crate::probe::runnable_threads`]) averaged over about a minute, per
+/// usable CPU. `/proc/loadavg` there can be the node's, raised by every
+/// other guest, and would hold this host's builds back for load they did
+/// not make. Elsewhere the load average is the host's own and is used as is.
 struct Sampler {
     host: Arc<dyn Host + Send + Sync>,
     host_view: Option<Arc<HostView>>,
-    last: Mutex<Option<(Instant, Live)>>,
+    /// Read the container's own load instead of the load average.
+    own_load: bool,
+    last: Mutex<Sampled>,
+}
+
+#[derive(Default)]
+struct Sampled {
+    live: Option<(Instant, Live)>,
+    /// The container's smoothed runnable threads and when they were read.
+    own_load: Option<(Instant, f64)>,
+}
+
+/// One more reading of runnable threads, `sample`, folded into a load
+/// average the way the kernel folds its own: `prev` is the average so far
+/// and the seconds since it was taken. The first reading is the average.
+fn smooth_load(prev: Option<(f64, f64)>, sample: f64) -> f64 {
+    match prev {
+        None => sample,
+        Some((load, elapsed_secs)) => {
+            let keep = (-elapsed_secs.max(0.0) / OWN_LOAD_WINDOW_SECS).exp();
+            load * keep + sample * (1.0 - keep)
+        }
+    }
+}
+
+/// A load of `load` runnable threads per usable CPU, in permille.
+fn per_cpu_pm(load: f64, cpus: u32) -> u32 {
+    (load / f64::from(cpus.max(1)) * 1000.0)
+        .round()
+        .clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
 impl Sampler {
     async fn read(self: &Arc<Self>) -> Live {
         if let Ok(last) = self.last.lock()
-            && let Some((at, live)) = *last
+            && let Some((at, live)) = last.live
             && at.elapsed() < LIVE_TTL
         {
             return live;
         }
         let host = Arc::clone(&self.host);
-        let mut live = tokio::task::spawn_blocking(move || Live::read(host.as_ref()))
-            .await
-            .unwrap_or_default();
+        let own_load = self.own_load;
+        let (mut live, own) = tokio::task::spawn_blocking(move || {
+            let live = Live::read(host.as_ref());
+            let own = own_load.then(|| {
+                crate::probe::runnable_threads(Path::new("/proc")).zip(host.available_parallelism())
+            });
+            (live, own)
+        })
+        .await
+        .unwrap_or_default();
+        let read_at = Instant::now();
+        if let Some(own) = own {
+            // Unreadable is unmeasured: the node's load average is no
+            // stand-in for the container's.
+            live.load_per_cpu_pm = None;
+            if let Some((runnable, cpus)) = own
+                && let Ok(mut last) = self.last.lock()
+            {
+                let prev = last
+                    .own_load
+                    .map(|(at, load)| (load, read_at.duration_since(at).as_secs_f64()));
+                let load = smooth_load(prev, f64::from(runnable));
+                last.own_load = Some((read_at, load));
+                live.load_per_cpu_pm = Some(per_cpu_pm(load, cpus));
+            }
+        }
         if let Some(view) = &self.host_view {
             let now_ms =
                 i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
@@ -969,7 +1140,7 @@ impl Sampler {
             live = live.with_node(view.read(now_ms).await.as_ref());
         }
         if let Ok(mut last) = self.last.lock() {
-            *last = Some((Instant::now(), live));
+            last.live = Some((Instant::now(), live));
         }
         live
     }
@@ -986,7 +1157,7 @@ fn unix_now() -> i64 {
 /// A socket file left by a drone that is gone is replaced; one a live drone
 /// still answers on is an error, so two drones never serve one host's budget.
 /// Anything else at `path` is left alone and reported.
-pub async fn serve(
+pub(crate) async fn serve(
     ledger: Arc<Ledger>,
     path: &Path,
     host: Arc<dyn Host + Send + Sync>,
@@ -1034,10 +1205,19 @@ pub async fn serve(
         // go-ahead, but only local builders need one.
         tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).await?;
     }
+    let own_load = {
+        let host = Arc::clone(&host);
+        tokio::task::spawn_blocking(move || {
+            host.os() == "linux" && crate::probe::host_kind(host.as_ref()) == HostKind::Lxc
+        })
+        .await
+        .unwrap_or(false)
+    };
     let sampler = Arc::new(Sampler {
         host,
         host_view,
-        last: Mutex::new(None),
+        own_load,
+        last: Mutex::new(Sampled::default()),
     });
     Ok(tokio::spawn(async move {
         loop {
@@ -1074,6 +1254,13 @@ async fn connection(
     sampler: Arc<Sampler>,
     max_hold: Duration,
 ) -> std::io::Result<()> {
+    // The client process, for the idle check: `SO_PEERCRED` on Linux.
+    let peer_pid = stream
+        .peer_cred()
+        .ok()
+        .and_then(|cred| cred.pid())
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|&pid| pid > 0);
     let (read, mut write) = stream.into_split();
     // The client sends one bounded line; afterwards the read half only tells
     // us when the client is gone.
@@ -1167,15 +1354,132 @@ async fn connection(
             }
         }
     };
-    if tokio::time::timeout(max_hold, held).await.is_err() {
-        tracing::warn!(
-            "local token {} held longer than {}s; taken back",
-            reservation.id(),
+    let idle_reap_secs = if sampler.host.os() == "linux" {
+        ledger.budget().idle_reap_secs
+    } else {
+        0
+    };
+    let taken_back = tokio::select! {
+        () = held => None,
+        () = tokio::time::sleep(max_hold) => Some(format!(
+            "held longer than {}s",
             max_hold.as_secs()
-        );
+        )),
+        (pid, idle_secs) = idle_holder(peer_pid, idle_reap_secs) => Some(format!(
+            "its client (pid {pid}) and the processes it started used no CPU for {idle_secs}s"
+        )),
+    };
+    match taken_back {
+        None => drop(reservation),
+        Some(reason) => {
+            tracing::warn!("local token {} taken back: {reason}", reservation.id());
+            ledger.take_back(reservation, &reason, unix_now());
+        }
     }
-    drop(reservation);
+    // Returning closes the connection, so the client sees the token is gone.
     Ok(())
+}
+
+/// Resolves, with the client's pid and how long it was idle, once the
+/// client process `pid` and its descendants have used no CPU time for
+/// `idle_reap_secs`; never when either is unknown or 0. A liveness check,
+/// not a time limit: any CPU time used starts the count again.
+async fn idle_holder(pid: Option<u32>, idle_reap_secs: u64) -> (u32, u64) {
+    let Some(pid) = pid.filter(|_| idle_reap_secs > 0) else {
+        return std::future::pending().await;
+    };
+    let every = Duration::from_secs((idle_reap_secs / 4).max(1)).min(IDLE_CHECK_MAX_EVERY);
+    let mut watch = IdleWatch::new(unix_now());
+    loop {
+        tokio::time::sleep(every).await;
+        let ticks = tokio::task::spawn_blocking(move || tree_cpu_ticks(Path::new("/proc"), pid))
+            .await
+            .ok()
+            .flatten();
+        if let Some(idle_secs) = watch.observe(ticks, unix_now(), idle_reap_secs) {
+            return (pid, idle_secs);
+        }
+    }
+}
+
+/// Whether a holder has made progress: the CPU time its process tree has
+/// used, and when that last changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdleWatch {
+    cpu_ticks: Option<u64>,
+    progress_at: i64,
+}
+
+impl IdleWatch {
+    fn new(now: i64) -> Self {
+        Self {
+            cpu_ticks: None,
+            progress_at: now,
+        }
+    }
+
+    /// Fold in a reading of the tree's CPU time taken at `now`; returns the
+    /// seconds without progress once they reach `reap_after_secs` (0: never).
+    /// A reading that changed is progress. One that could not be taken
+    /// (`None`) is not evidence of idling and also starts the count again.
+    fn observe(&mut self, cpu_ticks: Option<u64>, now: i64, reap_after_secs: u64) -> Option<u64> {
+        if cpu_ticks.is_none() || cpu_ticks != self.cpu_ticks {
+            self.cpu_ticks = cpu_ticks;
+            self.progress_at = now;
+            return None;
+        }
+        let idle = u64::try_from(now.saturating_sub(self.progress_at)).unwrap_or(0);
+        (reap_after_secs > 0 && idle >= reap_after_secs).then_some(idle)
+    }
+}
+
+/// CPU time (clock ticks: `utime + stime + cutime + cstime`) used by `root`
+/// and every process descended from it, from `<proc_root>/<pid>/stat`;
+/// `None` when `root` is not there. A child that exited and was reaped
+/// still counts, in its parent's `cutime` and `cstime`.
+fn tree_cpu_ticks(proc_root: &Path, root: u32) -> Option<u64> {
+    let mut procs: Vec<(u32, u32, u64)> = Vec::new();
+    for entry in std::fs::read_dir(proc_root).ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // After the parenthesised command: state ppid ... with utime,
+        // stime, cutime and cstime the 12th to 15th fields.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let Some(ppid) = fields.get(1).and_then(|f| f.parse::<u32>().ok()) else {
+            continue;
+        };
+        let ticks = fields
+            .get(11..15)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.parse::<u64>().ok())
+            .fold(0u64, u64::saturating_add);
+        procs.push((pid, ppid, ticks));
+    }
+    let mut tree = vec![root];
+    let mut total = procs.iter().find(|p| p.0 == root)?.2;
+    let mut i = 0;
+    while let Some(&parent) = tree.get(i) {
+        for &(pid, ppid, ticks) in &procs {
+            if ppid == parent && pid != root {
+                tree.push(pid);
+                total = total.saturating_add(ticks);
+            }
+        }
+        i += 1;
+    }
+    Some(total)
 }
 
 /// Why a client did not get a token.

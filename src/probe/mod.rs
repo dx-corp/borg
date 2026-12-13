@@ -148,6 +148,58 @@ pub(crate) fn load_per_cpu_pm(host: &dyn Host) -> Option<u32> {
     Some((load / cpus * 1000.0).round().min(f64::from(u32::MAX)) as u32)
 }
 
+/// Threads in this pid namespace that are runnable now (state `R`), counted
+/// from `<proc_root>/<pid>/task/<tid>/stat`; `None` when `proc_root` cannot
+/// be listed or holds no process.
+///
+/// Inside an LXC this is the container's own CPU demand. `/proc/loadavg`
+/// there is not: where lxcfs does not virtualize it, it is the node's figure,
+/// raised by every other guest on the node. Threads in uninterruptible sleep
+/// (`D`), which the kernel's load average also counts, are left out: they
+/// wait on I/O and use no CPU, and memory and I/O stalls are gated by the
+/// pressure figures. The thread doing the count is itself runnable and is
+/// counted.
+pub fn runnable_threads(proc_root: &Path) -> Option<u32> {
+    fn numeric(name: &std::ffi::OsStr) -> bool {
+        let name = name.as_encoded_bytes();
+        !name.is_empty() && name.iter().all(u8::is_ascii_digit)
+    }
+    let mut processes = 0u32;
+    let mut running = 0u32;
+    for entry in std::fs::read_dir(proc_root).ok()?.flatten() {
+        if !numeric(&entry.file_name()) {
+            continue;
+        }
+        // A process that exits between the listing and the read is skipped.
+        let Ok(tasks) = std::fs::read_dir(entry.path().join("task")) else {
+            continue;
+        };
+        processes = processes.saturating_add(1);
+        for task in tasks.flatten() {
+            if !numeric(&task.file_name()) {
+                continue;
+            }
+            if let Ok(stat) = std::fs::read_to_string(task.path().join("stat"))
+                && task_state(&stat) == Some('R')
+            {
+                running = running.saturating_add(1);
+            }
+        }
+    }
+    (processes > 0).then_some(running)
+}
+
+/// The state letter of a `stat` line: the first field after the command,
+/// which is parenthesised and may itself hold spaces and parentheses.
+pub(crate) fn task_state(stat: &str) -> Option<char> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
 /// How long a tools probe is reused before the tools are looked up again.
 const TOOLS_TTL_SECS: i64 = 60;
 /// Longest version string reported for a tool.
@@ -699,6 +751,33 @@ mod tests {
         assert_eq!(env_facts(&h, 1).load_per_cpu_pm, Some(5838));
         h.files.insert("/proc/loadavg", "garbage");
         assert_eq!(load_per_cpu_pm(&h), None);
+    }
+
+    #[test]
+    fn runnable_threads_counts_r_tasks_of_every_process_and_nothing_else() {
+        let proc_root = tempfile::tempdir().unwrap();
+        let task = |pid: &str, tid: &str, stat: &str| {
+            let dir = proc_root.path().join(pid).join("task").join(tid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("stat"), stat).unwrap();
+        };
+        assert_eq!(runnable_threads(proc_root.path()), None);
+        // A command with spaces and a parenthesis does not shift the state.
+        task("10", "10", "10 (rustc) R 1 10 10 0 -1");
+        task("10", "11", "11 (rustc) R 1 10 10 0 -1");
+        task("10", "12", "12 (rustc) S 1 10 10 0 -1");
+        task("20", "20", "20 (cargo (x) R) S 1 20 20 0 -1");
+        task("30", "30", "30 (ld) D 1 30 30 0 -1");
+        task("40", "40", "40 (sh) R 1 40 40 0 -1");
+        std::fs::create_dir_all(proc_root.path().join("self-not-a-pid")).unwrap();
+        std::fs::write(
+            proc_root.path().join("loadavg"),
+            "70.60 68.38 67.56 44/3159 1",
+        )
+        .unwrap();
+        assert_eq!(runnable_threads(proc_root.path()), Some(3));
+        assert_eq!(task_state("1 (a) b) Z 0"), Some('Z'));
+        assert_eq!(task_state("garbage"), None);
     }
 
     #[test]
