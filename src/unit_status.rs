@@ -310,6 +310,16 @@ fn render_local(out: &mut String, ledger: &LedgerStatus, now: i64) {
             .map_or_else(|| "not looked at yet".to_owned(), ToString::to_string);
         let _ = writeln!(out, "      not admitted: {why}");
     }
+    for released in &ledger.released {
+        let _ = writeln!(
+            out,
+            "  {}  taken back {} ago: {}  {}",
+            printable(&released.id),
+            span(now.saturating_sub(released.at)),
+            printable(&released.reason),
+            printable(&released.label)
+        );
+    }
 }
 
 pub fn render_text(report: &UnitsReport) -> String {

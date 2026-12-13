@@ -149,6 +149,37 @@ async fn runs_of_closed_pull_requests_are_cancelled_for_listed_workflows_only() 
 }
 
 #[tokio::test]
+async fn a_listed_run_whose_pull_request_is_open_at_its_head_is_kept() {
+    let h = Harness::start(with(json!({
+        "cancel_running": true,
+        "closed_pr_workflows": [".github/workflows/pr-gates.yml"]
+    })))
+    .await;
+    let run = |id: u64, branch: &str| {
+        json!({"id": id, "status": "in_progress", "event": "pull_request", "head_sha": "a",
+            "head_branch": branch, "path": ".github/workflows/pr-gates.yml", "name": "pr-gates",
+            "head_repository": {"full_name": "example-org/app"}, "pull_requests": []})
+    };
+    {
+        let mut st = h.state();
+        // GitHub left `pull_requests` empty, but the pull request is open at
+        // this run's head.
+        st.pr_runs.push(run(1, "feat/open"));
+        st.pulls_by_head.insert(
+            "feat/open".into(),
+            vec![json!({"number": 7, "state": "open",
+                "head": {"sha": "a", "repo": {"full_name": "example-org/app"}},
+                "closed_at": null})],
+        );
+        // No open pull request for this branch: still cancelled.
+        st.pr_runs.push(run(2, "feat/gone"));
+    }
+    let r = h.janitor_pass().await;
+    assert_eq!((r.closed_pr, r.cancelled_running), (1, 1), "{r:?}");
+    assert_eq!(h.state().cancelled, [2]);
+}
+
+#[tokio::test]
 async fn older_queued_main_pushes_are_cancelled_and_running_ones_kept() {
     let h = Harness::start(with(json!({"superseded_push_branches": ["main"]}))).await;
     let push = |id: u64, status: &str, sha: &str, branch: &str| {

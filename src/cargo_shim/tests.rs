@@ -298,6 +298,52 @@ fn the_unit_command_carries_the_profile_the_directory_and_the_real_cargo() {
     );
 }
 
+#[test]
+fn fleet_nextest_wraps_postgres_and_fleet_tests_fail_closed_without_a_url() {
+    let nextest_args = args("--config=env.RUST_MIN_STACK=8388608 nextest run -p borg");
+    let argv = unit_argv(Path::new("/nix/bin/cargo"), "rust/", &[], &nextest_args);
+    assert!(argv.contains(&"BORG_FLEET_TESTS_REQUIRE_DATABASE=1".to_owned()));
+    assert!(argv.contains(&"PLATFORM_WORKER_TESTS_REQUIRE_POSTGRES=1".to_owned()));
+    let wrapper = argv
+        .iter()
+        .position(|argument| argument == "../scripts/ci/run-with-postgres")
+        .unwrap();
+    assert_eq!(
+        &argv[wrapper..],
+        [
+            "../scripts/ci/run-with-postgres",
+            "--prefer-native",
+            "/nix/bin/cargo",
+            "--config=env.RUST_MIN_STACK=8388608",
+            "nextest",
+            "run",
+            "-p",
+            "borg",
+        ]
+    );
+
+    let cargo_test = unit_argv(
+        Path::new("/nix/bin/cargo"),
+        "rust/",
+        &[],
+        &args("test -p borg"),
+    );
+    assert!(cargo_test.contains(&"BORG_FLEET_TESTS_REQUIRE_DATABASE=1".to_owned()));
+    assert!(cargo_test.contains(&"PLATFORM_WORKER_TESTS_REQUIRE_POSTGRES=1".to_owned()));
+    assert!(
+        !cargo_test
+            .iter()
+            .any(|argument| argument == "../scripts/ci/run-with-postgres")
+    );
+
+    let root_nextest = unit_argv(Path::new("cargo"), "", &[], &args("nextest run"));
+    assert!(
+        root_nextest
+            .iter()
+            .any(|argument| argument == "scripts/ci/run-with-postgres")
+    );
+}
+
 fn run_build(line: &str) -> Option<Vec<String>> {
     let line = args(line);
     let (index, _) = parse(&line).subcommand.unwrap();

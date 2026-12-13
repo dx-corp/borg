@@ -694,6 +694,22 @@ impl Janitor {
                     {
                         continue;
                     }
+                    // GitHub can return an empty `pull_requests` for a run whose
+                    // pull request is still open at this very head (2026-12-12:
+                    // current heads of open PRs cancelled as "no open pull
+                    // request"). A listed workflow still asks the pulls API when
+                    // it answers; only an unreadable listing trusts the empty
+                    // entry alone.
+                    if self.closed_pr_workflow(run)
+                        && let Some(branch) = run.head_branch.as_deref()
+                        && let Some(pulls) =
+                            self.branch_pulls(repo, branch, &mut branches, report).await
+                        && pulls
+                            .iter()
+                            .any(|p| p.state == "open" && p.head.sha == run.head_sha)
+                    {
+                        continue;
+                    }
                     if self.closed_pr_workflow(run) {
                         report.considered += 1;
                         report.closed_pr += 1;

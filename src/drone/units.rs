@@ -10,9 +10,9 @@
 //!    repository, made on first use when the repository is not configured
 //!    ([`GitMirrors::unit_mirror`](crate::drone::caches::git::GitMirrors::unit_mirror)).
 //!    When the mirror lacks it and the client published a bundle
-//!    (`bundle_bytes > 0`), the drone fetches `GET /v1/units/{id}/bundle` and
-//!    unbundles it into the mirror; a stale mirror is refreshed once and both
-//!    are tried again.
+//!    (`bundle_bytes > 0`), the drone fetches `GET /v1/units/{id}/bundle`,
+//!    checks the mirror has its prerequisite commits and indexes its pack into
+//!    the mirror; a stale mirror is refreshed once and both are tried again.
 //! 2. **Checkout** at `<slot>/_work/<name>/<name>`, the path a CI job's
 //!    checkout has in the same slot, as a repository borrowing the mirror's
 //!    objects whose `HEAD` is a commit of the tree. Compile caches keyed by
@@ -592,6 +592,98 @@ async fn git(
     }
 }
 
+/// The prerequisite commits and the pack of a v2 or v3 git bundle.
+fn split_bundle(data: &[u8]) -> Result<(Vec<String>, &[u8]), String> {
+    let mut rest = data;
+    let mut line = || -> Result<&str, String> {
+        let end = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("the bundle header is cut short")?;
+        let text =
+            std::str::from_utf8(&rest[..end]).map_err(|_| "the bundle header is not text")?;
+        rest = &rest[end + 1..];
+        Ok(text)
+    };
+    let v3 = match line()? {
+        "# v2 git bundle" => false,
+        "# v3 git bundle" => true,
+        _ => return Err("not a v2 or v3 git bundle".to_owned()),
+    };
+    let mut prerequisites = Vec::new();
+    loop {
+        let l = line()?;
+        if l.is_empty() {
+            break;
+        }
+        if let Some(capability) = l.strip_prefix('@').filter(|_| v3) {
+            // A filtered bundle lacks objects the checkout needs.
+            if !capability.starts_with("object-format=") {
+                return Err(format!("unsupported bundle capability {capability:?}"));
+            }
+        } else if let Some(prerequisite) = l.strip_prefix('-') {
+            let oid = prerequisite.split(' ').next().unwrap_or_default();
+            if !valid_object_id(oid) {
+                return Err("a bundle prerequisite is not an object id".to_owned());
+            }
+            prerequisites.push(oid.to_owned());
+        }
+    }
+    if !rest.starts_with(b"PACK") {
+        return Err("the bundle holds no pack".to_owned());
+    }
+    Ok((prerequisites, rest))
+}
+
+/// Store a bundle's objects in `mirror`. The pack goes to `git index-pack`
+/// on its standard input, which the job user inherits. `git bundle unbundle`
+/// cannot take a bundle that way before git 2.36, and reopening the pipe by
+/// path (`/dev/stdin`) is refused: the pipe belongs to the drone's user, not
+/// the job user. Until 2026-12-09 every unbundle failed so, and a unit got its
+/// tree only when the head was still on a branch the forced refresh fetched.
+/// No temporary file another local user could read is written.
+async fn unbundle(
+    exec: &Arc<dyn Exec>,
+    bin: &str,
+    mirror: &str,
+    bundle: &[u8],
+) -> Result<(), String> {
+    let (prerequisites, pack) = split_bundle(bundle)?;
+    for oid in prerequisites {
+        // A stale mirror lacks a newer merge base; the forced refresh gets it.
+        let present = git(
+            exec,
+            bin,
+            vec![
+                "-C".into(),
+                mirror.to_owned(),
+                "cat-file".into(),
+                "-e".into(),
+                format!("{oid}^{{commit}}"),
+            ],
+            None,
+        )
+        .await;
+        if present.is_err() {
+            return Err(format!("the mirror lacks prerequisite {}", short(&oid)));
+        }
+    }
+    git(
+        exec,
+        bin,
+        vec![
+            "-C".into(),
+            mirror.to_owned(),
+            "index-pack".into(),
+            "--stdin".into(),
+            "--fix-thin".into(),
+        ],
+        Some(pack.to_vec()),
+    )
+    .await
+    .map(drop)
+}
+
 /// Get the tree into the mirror and check it out into the slot; see the
 /// module docs. Returns the checkout directory.
 async fn materialize(
@@ -659,22 +751,8 @@ async fn materialize(
             }
         }
         let m = mirror.to_string_lossy().into_owned();
-        // The bundle goes in on standard input: no temporary file another
-        // local user could read.
-        let unbundled = git(
-            exec,
-            &bin,
-            vec![
-                "-C".into(),
-                m,
-                "bundle".into(),
-                "unbundle".into(),
-                "/dev/stdin".into(),
-            ],
-            bundle.clone(),
-        )
-        .await;
-        if let Err(e) = unbundled {
+        let data = bundle.as_deref().unwrap_or_default();
+        if let Err(e) = unbundle(exec, &bin, &m, data).await {
             last_err = format!("unbundle: {e}");
             continue;
         }
@@ -933,6 +1011,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_bundle_splits_into_its_prerequisites_and_its_pack() {
+        let base = "1".repeat(40);
+        let data = format!(
+            "# v3 git bundle\n@object-format=sha1\n-{base} subject\n{} refs/x\n\nPACKdata",
+            "2".repeat(40)
+        );
+        let (prerequisites, pack) = split_bundle(data.as_bytes()).unwrap();
+        assert_eq!(prerequisites, [base]);
+        assert_eq!(pack, b"PACKdata");
+        for bad in [
+            "# v9 git bundle\n\nPACK",
+            "# v2 git bundle\n-nothex x\n\nPACK",
+            "# v3 git bundle\n@filter=blob:none\n\nPACK",
+            "# v2 git bundle\nno blank line",
+            "# v2 git bundle\n\nnot a pack",
+        ] {
+            assert!(split_bundle(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn only_other_weeks_of_the_same_slot_target_are_stale() {
         let root = tempfile::tempdir().unwrap();
         let targets = root.path().join("cargo-target");
@@ -995,5 +1094,123 @@ mod tests {
         assert!(!valid_object_id(&"g".repeat(40)));
         assert!(!valid_object_id("-c"));
         assert!(!valid_object_id(&"a".repeat(41)));
+    }
+
+    /// Feeds standard input through a socket. Like the drone's pipe seen by
+    /// the job user, it cannot be reopened by path: `open("/dev/stdin")`
+    /// fails, as it did with "could not open '/dev/stdin'" on every drone.
+    #[cfg(target_os = "linux")]
+    struct SocketStdin;
+
+    #[cfg(target_os = "linux")]
+    impl Exec for SocketStdin {
+        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<crate::drone::exec::Output> {
+            crate::drone::exec::SystemExec.run(program, args)
+        }
+
+        fn run_input(
+            &self,
+            program: &str,
+            args: &[&str],
+            input: &[u8],
+        ) -> std::io::Result<crate::drone::exec::Output> {
+            use std::io::Write;
+            use std::os::fd::OwnedFd;
+            assert_eq!(program, "git", "socket-stdin fixture only runs git");
+            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test executor: runs the fixed git commands of the test with a socket as standard input"
+            )]
+            let child = std::process::Command::new("git")
+                .args(args)
+                .stdin(Stdio::from(OwnedFd::from(theirs)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let out = std::thread::scope(|s| {
+                let writer = s.spawn(move || {
+                    let _ = ours.write_all(input);
+                    let _ = ours.shutdown(std::net::Shutdown::Write);
+                });
+                let out = child.wait_with_output();
+                let _ = writer.join();
+                out
+            })?;
+            Ok(crate::drone::exec::Output {
+                success: out.status.success(),
+                stdout: String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_bundle_on_standard_input_reaches_the_mirror_without_reopening_it() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+        let (origin, client, mirror, empty) = (
+            path("origin"),
+            path("client"),
+            path("mirror"),
+            path("empty"),
+        );
+        let sys = crate::drone::exec::SystemExec;
+        let git_ok = |args: &[&str]| {
+            let out = sys.run("git", args).unwrap();
+            assert!(out.success, "git {args:?}");
+            out.stdout
+        };
+        let commit = |dir: &str, file: &str, text: &str| {
+            std::fs::write(Path::new(dir).join(file), text).unwrap();
+            git_ok(&["-C", dir, "add", file]);
+            git_ok(&[
+                "-C",
+                dir,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-qm",
+                file,
+            ]);
+        };
+        git_ok(&["init", "-q", "-b", "main", &origin]);
+        commit(&origin, "a.txt", "on main\n");
+        git_ok(&["clone", "-q", "--bare", &origin, &mirror]);
+        git_ok(&["init", "-q", "--bare", &empty]);
+        // The head a lane built: pushed nowhere the mirror fetches.
+        git_ok(&["clone", "-q", &origin, &client]);
+        commit(&client, "b.txt", "unpushed\n");
+        let tree = git_ok(&["-C", &client, "rev-parse", "HEAD^{tree}"]);
+        let bundle = crate::run::build_bundle(Path::new(&client), &tree).unwrap();
+
+        let exec: Arc<dyn Exec> = Arc::new(SocketStdin);
+        // What the drone ran before: git reopens its standard input by path.
+        let reopened = exec
+            .run_input(
+                "git",
+                &["-C", &mirror, "bundle", "unbundle", "/dev/stdin"],
+                &bundle,
+            )
+            .unwrap();
+        assert!(!reopened.success);
+        assert!(
+            !sys.run("git", &["-C", &mirror, "cat-file", "-e", &tree])
+                .unwrap()
+                .success
+        );
+
+        // A mirror without the merge base says so, for the forced refresh.
+        let missing = unbundle(&exec, "git", &empty, &bundle).await.unwrap_err();
+        assert!(missing.contains("lacks prerequisite"), "{missing}");
+
+        unbundle(&exec, "git", &mirror, &bundle).await.unwrap();
+        assert_eq!(git_ok(&["-C", &mirror, "cat-file", "-t", &tree]), "tree");
+        assert_eq!(
+            git_ok(&["-C", &mirror, "show", &format!("{tree}:b.txt")]),
+            "unpushed"
+        );
     }
 }

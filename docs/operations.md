@@ -664,6 +664,7 @@ mem_budget_mib = 102400      # default: 80% of the host's memory
 jobs_budget = 16             # default: the host's CPUs
 min_free_mem_mib = 8192
 max_load_per_cpu_pm = 2000
+idle_reap_secs = 1800        # 0: never take back an idle token
 
 [local_admission.classes]
 heavy = { mem_mib = 28672, min_jobs = 4, max_jobs = 8 }
@@ -688,8 +689,8 @@ reservation fits. While one waits, no local token is granted, so freed memory
 goes to it first. The wait counts against the unit's `timeout_secs`. This
 happens when a local token took the room after the last heartbeat, or when
 the queen's class is smaller than this host's reservation (the queen charges
-`heavy` by its own `classes` table). A local token is granted in order (`deploy`, `main`, `pr`, oldest first; nothing
-passes a request ahead of it) when all of these hold:
+`heavy` by its own `classes` table). A local token is granted in order
+(`deploy`, `main`, `pr`, oldest first) when all of these hold:
 
 * its class's memory fits what is left of `mem_budget_mib` (an empty ledger
   always admits, so a class larger than the budget can run alone);
@@ -700,15 +701,51 @@ passes a request ahead of it) when all of these hold:
 * the load per CPU is at most `max_load_per_cpu_pm`, unless nothing is
   admitted (load from builds outside the gate does not hold every build back).
 
-An unmeasured fact blocks nothing. Each holder is told how many compiler jobs
-to run (`CARGO_BUILD_JOBS`): what is left of `jobs_budget`, within its class's
-range. To keep waiting grants rare, the drone sends the queen a memory cap
+A smaller request may go before a larger one of its own scope that waits
+only because its reservation does not fit (the budget, or the host's
+available memory): a light or medium build starts while a heavy one waits
+for room only it needs. This stops after the larger request has waited 10
+minutes; from then nothing passes it, so the next memory freed is its. A
+request held by memory pressure or load is never passed, because those hold
+every request alike, and work of a later scope never passes work of an
+earlier one.
+
+The load is the host's 1-minute load average, except for a drone in an LXC
+on Linux. There it is the container's own: the threads of its own processes
+that are runnable now (state `R`, read from `/proc/<pid>/task/<tid>/stat`),
+averaged over about a minute the way the kernel averages its load, per
+usable CPU. `/proc/loadavg` in a container is lxcfs's estimate or, where
+lxcfs does not virtualize it, the node's own figure, raised by every other
+guest; on 2026-12-13 dev-desktop read 70.6 (4400 permille on 16 CPUs) while
+its own processes had 12 to 28 threads runnable and used 3.6 cores, and one
+refused request held 29 behind it. Threads in uninterruptible sleep (`D`),
+which the kernel's average counts, are left out: they wait on I/O and use no
+CPU, and the pressure figures cover memory stalls.
+
+An unmeasured fact blocks nothing. In a container, the host's memory and
+pressure are the container's own (lxcfs reports its cap as the total), so a
+drone with `host_metrics_url` set also reads the node: local admission then
+uses the lower of the container's and the node's available memory and the
+higher of their memory pressures. On 2026-12-08 dev-desktop's 48 GiB LXC
+showed room while hephaestus-2 ran out of memory and was reset. Without
+`host_metrics_url`, only the container's figures are used.
+
+Each holder is told how many compiler jobs to run (`CARGO_BUILD_JOBS`): what
+is left of `jobs_budget`, within its class's range. To keep waiting grants rare, the drone sends the queen a memory cap
 of the budget less what local tokens hold, and per-class caps
 (`max_class_leases`) of how many of each class the budget holds, each never
 above the owner's own cap.
 
 A token is the client's open connection to the socket. It is released when
-the client closes it or dies, and taken back after `max_job_secs`. The socket
+the client closes it or dies, and taken back after `max_job_secs`. On Linux
+it is also taken back when the client process (its pid from `SO_PEERCRED`
+when it connected) and every process descended from it have used no CPU
+time (`utime + stime`, with reaped children's time) for `idle_reap_secs`:
+a liveness check, not a time limit, so any CPU used starts the count again.
+A `borg cargo` blocked writing to a terminal whose ssh session is gone held
+a token for almost three hours at 0% CPU before this. The drone logs a token
+it takes back, closes the connection, and `borg status --units` lists the
+last ten with the reason. The socket
 has mode 0660: it grants a go-ahead and nothing else. Its path is at most 103
 bytes, the limit of a Unix socket path on macOS. At startup the drone replaces
 a socket nobody listens on (a refused connection); it refuses to start

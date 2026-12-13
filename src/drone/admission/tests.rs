@@ -156,6 +156,90 @@ fn memory_pressure_admits_light_work_only_and_then_nothing() {
     );
 }
 
+/// dev-desktop on 2026-12-08: a 48 GiB LXC with a 36 GiB budget, on a
+/// 93 GiB node its other guests had nearly filled.
+fn dev_desktop() -> Budget {
+    LocalAdmissionSettings {
+        enabled: true,
+        mem_budget_mib: Some(36_864),
+        min_free_mem_mib: Some(3072),
+        ..LocalAdmissionSettings::default()
+    }
+    .resolve(49_152, 16)
+}
+
+fn node(available_mib: u64, mem_psi_pm: Option<u16>) -> HostReading {
+    HostReading {
+        key: "hephaestus-2-1".to_owned(),
+        available_mib,
+        mem_psi_pm,
+    }
+}
+
+#[test]
+fn a_container_with_room_waits_when_its_node_is_short() {
+    let ledger = Ledger::new(dev_desktop());
+    // lxcfs shows the container 40 GiB available of its own 48 GiB cap and
+    // no pressure; the node has 2 GiB left and is stalling.
+    let container = Live {
+        mem_available_mib: Some(40_960),
+        load_per_cpu_pm: Some(500),
+        mem_pressure_pm: Some(0),
+    };
+    grant(&ledger, Class::Medium, &container, 0).unwrap();
+
+    let ledger = Ledger::new(dev_desktop());
+    let short = container.with_node(Some(&node(2048, Some(40))));
+    assert_eq!(
+        short,
+        Live {
+            mem_available_mib: Some(2048),
+            load_per_cpu_pm: Some(500),
+            mem_pressure_pm: Some(40),
+        }
+    );
+    assert_eq!(
+        grant(&ledger, Class::Medium, &short, 0).unwrap_err(),
+        Blocked::MemoryAvailable {
+            available_mib: 2048,
+            need_mib: 12_288 + 3072,
+        }
+    );
+    // A node thrashing in reclaim blocks even a light build, whatever the
+    // container's own pressure says.
+    let thrashing = container.with_node(Some(&node(60_000, Some(400))));
+    assert_eq!(
+        thrashing.mem_available_mib,
+        Some(40_960),
+        "the lower of the two"
+    );
+    assert_eq!(
+        grant(&ledger, Class::Light, &thrashing, 0).unwrap_err(),
+        Blocked::MemoryPressure { pressure_pm: 400 }
+    );
+    // What only one side measured is used as is.
+    assert_eq!(
+        Live::default().with_node(Some(&node(2048, None))),
+        Live {
+            mem_available_mib: Some(2048),
+            ..Live::default()
+        }
+    );
+}
+
+#[test]
+fn without_a_host_view_admission_reads_the_container_alone() {
+    let ledger = Ledger::new(dev_desktop());
+    let container = Live {
+        mem_available_mib: Some(40_960),
+        load_per_cpu_pm: Some(500),
+        mem_pressure_pm: Some(0),
+    };
+    assert_eq!(container.with_node(None), container);
+    assert_eq!(Live::default().with_node(None), Live::default());
+    grant(&ledger, Class::Medium, &container.with_node(None), 0).unwrap();
+}
+
 #[test]
 fn unmeasured_facts_block_nothing_and_the_budget_still_decides() {
     let ledger = Ledger::new(mac());
@@ -203,6 +287,208 @@ fn main_work_is_granted_before_pull_request_work_and_nothing_passes_the_head() {
     // A request that leaves the queue stops holding the ones behind it.
     drop(pr_heavy);
     ledger.try_grant(&pr_light, &roomy(), 5004).unwrap();
+}
+
+/// Three heavy builds hold 86,016 of 102,400 MiB: another heavy one does not
+/// fit, a light or medium one does.
+fn three_heavy(ledger: &Arc<Ledger>) -> Vec<Reservation> {
+    (0..3)
+        .map(|i| grant(ledger, Class::Heavy, &roomy(), i * 1000).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_small_request_passes_a_heavy_one_that_only_its_size_holds_back() {
+    let ledger = Ledger::new(mac());
+    let _held = three_heavy(&ledger);
+    let heavy = ledger
+        .enqueue(Class::Heavy, Scope::Pr, "pr heavy", 5000)
+        .unwrap();
+    let light = ledger
+        .enqueue(Class::Light, Scope::Pr, "pr light", 5001)
+        .unwrap();
+    let medium = ledger
+        .enqueue(Class::Medium, Scope::Pr, "pr medium", 5002)
+        .unwrap();
+    assert!(matches!(
+        ledger.try_grant(&heavy, &roomy(), 5003).unwrap_err(),
+        Blocked::MemoryBudget { .. }
+    ));
+    // Both smaller requests fit what the heavy one cannot use. The medium
+    // one does not pass the light one, which fits and goes first.
+    assert_eq!(
+        ledger.try_grant(&medium, &roomy(), 5003).unwrap_err(),
+        Blocked::Behind { ahead: 2 }
+    );
+    let _light = ledger.try_grant(&light, &roomy(), 5003).unwrap();
+    let _medium = ledger.try_grant(&medium, &roomy(), 5003).unwrap();
+    assert_eq!(ledger.status(roomy(), 0).reserved_mem_mib, 102_400);
+    // A request no smaller than the head does not pass it.
+    let second_heavy = ledger
+        .enqueue(Class::Heavy, Scope::Pr, "pr heavy 2", 5004)
+        .unwrap();
+    assert_eq!(
+        ledger.try_grant(&second_heavy, &roomy(), 5005).unwrap_err(),
+        Blocked::Behind { ahead: 1 }
+    );
+    // Host memory short for the heavy request (not the budget) is the same.
+    let ledger = Ledger::new(mac());
+    let _one = grant(&ledger, Class::Heavy, &roomy(), 0).unwrap();
+    let short = Live {
+        mem_available_mib: Some(30_000),
+        ..roomy()
+    };
+    let heavy = ledger
+        .enqueue(Class::Heavy, Scope::Pr, "heavy", 1000)
+        .unwrap();
+    let light = ledger
+        .enqueue(Class::Light, Scope::Pr, "light", 1001)
+        .unwrap();
+    assert!(matches!(
+        ledger.try_grant(&heavy, &short, 1002).unwrap_err(),
+        Blocked::MemoryAvailable { .. }
+    ));
+    ledger.try_grant(&light, &short, 1002).unwrap();
+}
+
+#[test]
+fn nothing_passes_a_request_that_has_waited_past_the_backfill_window() {
+    let ledger = Ledger::new(mac());
+    let _held = three_heavy(&ledger);
+    let _heavy = ledger
+        .enqueue(Class::Heavy, Scope::Pr, "pr heavy", 5000)
+        .unwrap();
+    let light = ledger
+        .enqueue(Class::Light, Scope::Pr, "pr light", 5001)
+        .unwrap();
+    let late = 5000 + BACKFILL_WINDOW_SECS;
+    assert_eq!(
+        ledger.try_grant(&light, &roomy(), late).unwrap_err(),
+        Blocked::Behind { ahead: 1 }
+    );
+    // Just inside the window it still would.
+    ledger.try_grant(&light, &roomy(), late - 1).unwrap();
+}
+
+#[test]
+fn load_and_pressure_hold_everyone_so_nothing_passes_a_request_they_hold() {
+    for live in [
+        Live {
+            load_per_cpu_pm: Some(3000),
+            ..roomy()
+        },
+        // Light work alone may start under this pressure, but the heavy
+        // request is held by it too, so the light one does not jump ahead.
+        Live {
+            mem_pressure_pm: Some(150),
+            ..roomy()
+        },
+    ] {
+        let ledger = Ledger::new(mac());
+        let _held = three_heavy(&ledger);
+        let _heavy = ledger
+            .enqueue(Class::Heavy, Scope::Pr, "pr heavy", 5000)
+            .unwrap();
+        let light = ledger
+            .enqueue(Class::Light, Scope::Pr, "pr light", 5001)
+            .unwrap();
+        assert_eq!(
+            ledger.try_grant(&light, &live, 5002).unwrap_err(),
+            Blocked::Behind { ahead: 1 },
+            "{live:?}"
+        );
+    }
+}
+
+#[test]
+fn backfill_never_crosses_scopes() {
+    let ledger = Ledger::new(mac());
+    let _held = three_heavy(&ledger);
+    let main_heavy = ledger
+        .enqueue(Class::Heavy, Scope::Main, "main heavy", 5000)
+        .unwrap();
+    let pr_light = ledger
+        .enqueue(Class::Light, Scope::Pr, "pr light", 4000)
+        .unwrap();
+    assert!(matches!(
+        ledger.try_grant(&main_heavy, &roomy(), 5001).unwrap_err(),
+        Blocked::MemoryBudget { .. }
+    ));
+    // Older, smaller and fitting, but pull-request work never goes before
+    // main work.
+    assert_eq!(
+        ledger.try_grant(&pr_light, &roomy(), 5001).unwrap_err(),
+        Blocked::Behind { ahead: 1 }
+    );
+    // A main request of its own scope may.
+    let main_light = ledger
+        .enqueue(Class::Light, Scope::Main, "main light", 5002)
+        .unwrap();
+    ledger.try_grant(&main_light, &roomy(), 5003).unwrap();
+}
+
+#[test]
+fn the_containers_own_load_is_averaged_like_a_load_average() {
+    assert_eq!(smooth_load(None, 28.0), 28.0);
+    // After one time constant the old figure keeps e^-1 of its weight.
+    let after = smooth_load(Some((0.0, OWN_LOAD_WINDOW_SECS)), 16.0);
+    assert!(
+        (after - 16.0 * (1.0 - (-1.0f64).exp())).abs() < 1e-9,
+        "{after}"
+    );
+    // A reading moments later barely moves it.
+    let soon = smooth_load(Some((10.0, 2.0)), 40.0);
+    assert!(soon > 10.0 && soon < 12.0, "{soon}");
+    // dev-desktop at 2026-12-13 03:17Z: 12 to 28 of its own threads runnable
+    // on 16 CPUs, under the 2500 limit; the node's load near 72 was over.
+    assert_eq!(per_cpu_pm(28.0, 16), 1750);
+    assert_eq!(per_cpu_pm(72.0, 16), 4500);
+    assert_eq!(per_cpu_pm(3.0, 0), 3000);
+}
+
+#[test]
+fn an_idle_holder_is_reaped_only_after_a_full_window_without_cpu_progress() {
+    let mut watch = IdleWatch::new(0);
+    assert_eq!(watch.observe(Some(500), 60, 1800), None);
+    assert_eq!(watch.observe(Some(500), 1800, 1800), None);
+    // Any progress starts the count again.
+    assert_eq!(watch.observe(Some(501), 1850, 1800), None);
+    assert_eq!(watch.observe(Some(501), 3649, 1800), None);
+    assert_eq!(watch.observe(Some(501), 3650, 1800), Some(1800));
+    // A reading that could not be taken is not evidence of idling.
+    let mut watch = IdleWatch::new(0);
+    assert_eq!(watch.observe(Some(7), 0, 60), None);
+    assert_eq!(watch.observe(None, 59, 60), None);
+    assert_eq!(watch.observe(None, 200, 60), None);
+    // 0 is off.
+    let mut watch = IdleWatch::new(0);
+    assert_eq!(watch.observe(Some(7), 0, 0), None);
+    assert_eq!(watch.observe(Some(7), 1_000_000, 0), None);
+}
+
+#[test]
+fn a_holders_cpu_time_is_summed_over_its_process_tree() {
+    let proc_root = tempfile::tempdir().unwrap();
+    let stat = |pid: u32, ppid: u32, ticks: [u64; 4]| {
+        let dir = proc_root.path().join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let [ut, st, cut, cst] = ticks;
+        std::fs::write(
+            dir.join("stat"),
+            format!("{pid} (borg cargo) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 {ut} {st} {cut} {cst} 20 0 1 0"),
+        )
+        .unwrap();
+    };
+    stat(100, 1, [5, 1, 40, 2]); // borg cargo, with a reaped child's time
+    stat(101, 100, [900, 100, 0, 0]); // cargo
+    stat(102, 101, [3000, 50, 0, 0]); // rustc
+    stat(200, 1, [77, 0, 0, 0]); // someone else's
+    assert_eq!(
+        tree_cpu_ticks(proc_root.path(), 100),
+        Some(48 + 1000 + 3050)
+    );
+    assert_eq!(tree_cpu_ticks(proc_root.path(), 102), Some(3050));
+    assert_eq!(tree_cpu_ticks(proc_root.path(), 999), None);
 }
 
 #[test]
@@ -499,9 +785,15 @@ impl Host for FixedHost {
 async fn served(ledger: &Arc<Ledger>, max_hold: Duration) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("admission.sock");
-    serve(Arc::clone(ledger), &path, Arc::new(FixedHost), max_hold)
-        .await
-        .unwrap();
+    serve(
+        Arc::clone(ledger),
+        &path,
+        Arc::new(FixedHost),
+        None,
+        max_hold,
+    )
+    .await
+    .unwrap();
     (dir, path)
 }
 
@@ -639,6 +931,13 @@ async fn a_token_never_closed_is_taken_back_after_the_hold_limit() {
         ledger.token_reserved_mib() == 0
     })
     .await;
+    let released = ledger.status(Live::default(), 0).released;
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].label, "stuck");
+    assert!(
+        released[0].reason.starts_with("held longer than"),
+        "{released:?}"
+    );
     drop(token);
 }
 
@@ -681,10 +980,47 @@ async fn no_drone_and_a_garbled_request_are_told_apart_from_a_wait() {
         Arc::clone(&ledger),
         &path,
         Arc::new(FixedHost),
+        None,
         Duration::from_secs(1),
     )
     .await;
     assert_eq!(second.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[tokio::test]
+async fn the_socket_reports_the_node_view_when_the_drone_has_one() {
+    let exposition = "node_memory_MemAvailable_bytes 2147483648\n\
+        node_boot_time_seconds 1793925029\n\
+        node_pressure_memory_waiting_seconds_total 10\n\
+        node_uname_info{nodename=\"hephaestus-2\"} 1\n";
+    let app = axum::Router::new().route(
+        "/metrics",
+        axum::routing::get(move || async move { exposition }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let view = Arc::new(HostView::new(&format!("http://{addr}/metrics")).unwrap());
+
+    let ledger = Ledger::new(dev_desktop());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("admission.sock");
+    let server = serve(
+        Arc::clone(&ledger),
+        &path,
+        Arc::new(FixedHost),
+        Some(view),
+        Duration::from_secs(600),
+    )
+    .await
+    .unwrap();
+    // The container measured nothing (FixedHost); the node's 2 GiB is what
+    // tokens wait on.
+    assert_eq!(
+        status(&path).await.unwrap().live.mem_available_mib,
+        Some(2048)
+    );
+    server.abort();
 }
 
 #[tokio::test]
@@ -696,7 +1032,7 @@ async fn a_stale_socket_is_replaced_and_any_other_file_at_the_path_is_kept() {
     drop(UnixListener::bind(&path).unwrap());
     assert!(path.exists());
     let hold = Duration::from_secs(600);
-    let server = serve(Arc::clone(&ledger), &path, Arc::new(FixedHost), hold)
+    let server = serve(Arc::clone(&ledger), &path, Arc::new(FixedHost), None, hold)
         .await
         .unwrap();
     assert!(status(&path).await.unwrap().running.is_empty());
@@ -705,7 +1041,7 @@ async fn a_stale_socket_is_replaced_and_any_other_file_at_the_path_is_kept() {
     // A misconfigured path naming a real file: refused, and the file stays.
     let file = dir.path().join("drone.json");
     std::fs::write(&file, "{}").unwrap();
-    let refused = serve(Arc::clone(&ledger), &file, Arc::new(FixedHost), hold).await;
+    let refused = serve(Arc::clone(&ledger), &file, Arc::new(FixedHost), None, hold).await;
     assert_eq!(
         refused.unwrap_err().kind(),
         std::io::ErrorKind::AlreadyExists

@@ -1451,6 +1451,45 @@ dedupe_same_sha = true
         }
     }
 
+    /// Delivery jobs (publish queue sweeps, UI catch-up, repository
+    /// projections, release dispatch) took the GKE ARC delivery lane until
+    /// dx-corp/k8s#2404 retired it. On borg they must schedule ahead of main
+    /// CI, on deploy capacity, so a jammed main queue never holds a publish.
+    /// The labels come from the projections workflow itself, so a renamed
+    /// lane fails here rather than queueing behind main CI.
+    #[cfg(borg_mono)]
+    #[test]
+    fn the_committed_delivery_lane_is_deploy_scoped() {
+        let text = include_str!("../../../../config/borg/queen.json");
+        let cfg = QueenConfig::from_json(text).expect("config/borg/queen.json validates");
+        let workflow = include_str!("../../../../.github/workflows/repository-projections.yml");
+        let delivery: std::collections::BTreeSet<&str> = workflow
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("runs-on:"))
+            .map(str::trim)
+            .filter(|label| label.contains("delivery"))
+            .collect();
+        assert!(
+            !delivery.is_empty(),
+            "the projections workflow names no delivery lane"
+        );
+        let deploy_labels = cfg
+            .classes
+            .runner_labels(Class::Light, crate::classes::Scope::Deploy);
+        let main_labels = cfg
+            .classes
+            .runner_labels(Class::Light, crate::classes::Scope::Main);
+        for label in delivery {
+            assert_eq!(
+                cfg.classes.parse_label(label),
+                Some((Class::Light, crate::classes::Scope::Deploy)),
+                "{label}"
+            );
+            assert!(deploy_labels.iter().any(|l| l == label), "{label}");
+            assert!(!main_labels.iter().any(|l| l == label), "{label}");
+        }
+    }
+
     #[test]
     fn load_picks_the_format_and_validates() {
         let dir = tempfile::tempdir().unwrap();

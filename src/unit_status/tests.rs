@@ -72,6 +72,7 @@ fn local() -> LedgerStatus {
         placed_waiting: vec!["u-heavy".into()],
         fleet_ready_age_secs: Some(4),
         hostname: Some("mac-studio".into()),
+        released: vec![],
     }
 }
 
