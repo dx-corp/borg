@@ -695,8 +695,15 @@ pub fn render_status(v: &Value) -> Vec<String> {
                 ""
             },
         ));
+        let mut temporary_layers = Vec::new();
         let temporary = &b["budget"]["temporary"];
         if !temporary.is_null() {
+            temporary_layers.push(temporary);
+        }
+        if let Some(overrides) = b["budget"]["temporary_overrides"].as_array() {
+            temporary_layers.extend(overrides.iter());
+        }
+        for temporary in temporary_layers {
             out.push(format!(
                 "budget: temporary until {} (approved by {}: {})",
                 plain(&temporary["expires_at"]),
@@ -1017,7 +1024,11 @@ mod tests {
             "burst": {"outcome": "no_demand", "reason": "weighted unmet 0 below 6", "dry_run": false,
                       "drones": {"managed": 0, "provisioning": 0, "unmanaged": 0},
                       "spend": {"day_hours": 1.25, "month_hours": 40.0},
-                      "budget": {"drone_hours_per_day": 32.0, "drone_hours_per_month": 150.0},
+                      "budget": {
+                          "drone_hours_per_day": 32.0, "drone_hours_per_month": 150.0,
+                          "temporary": {"expires_at": "2027-01-01T08:00:00Z", "approved_by": "haasonsaas", "reason": "year-end raise"},
+                          "temporary_overrides": [{"expires_at": "2026-12-14T08:00:00Z", "approved_by": "haasonsaas", "reason": "one-day raise"}]
+                      },
                       "over_budget": false},
             "capacity": {"heavy": {"schedulable_slots": 4, "free_slots": 1, "unmet_main": 0,
                                    "unmet_pr": 2, "unmet_deploy": 0, "alarm": false}},
@@ -1034,6 +1045,14 @@ mod tests {
         );
         assert!(
             text.contains("spend: 1.2/32.0 drone-hours today, 40.0/150.0 this month"),
+            "{text}"
+        );
+        assert!(
+            text.contains("budget: temporary until 2027-01-01T08:00:00Z (approved by haasonsaas: year-end raise)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("budget: temporary until 2026-12-14T08:00:00Z (approved by haasonsaas: one-day raise)"),
             "{text}"
         );
         assert!(
