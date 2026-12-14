@@ -641,10 +641,6 @@ impl Queen {
         }
     }
 
-    pub fn store(&self) -> &Store {
-        &self.store
-    }
-
     pub(crate) fn github_rate_limit(&self) -> crate::github::RateLimitView {
         self.github.rate_limit().view()
     }
@@ -672,6 +668,9 @@ impl Queen {
 
     /// One reconciliation pass.
     pub async fn tick(&self, now: OffsetDateTime) -> Result<(), QueenError> {
+        if authority::record_unready_tick(self, now) {
+            return Ok(());
+        }
         let _serial = self.tick_lock.lock().await;
         let now_ts = now.unix_timestamp();
         *self.tick_started.lock().expect("tick start lock") =
@@ -2969,6 +2968,7 @@ impl Queen {
 }
 
 mod admission;
+mod authority;
 mod build;
 mod burst_discover;
 mod burst_enrollment;

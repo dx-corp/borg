@@ -12,8 +12,10 @@ use borg::drone::install::{self, InstallOptions, Platform};
 use borg::drone::{Drone, pins};
 use borg::enroll;
 use borg::gce::GceClient;
+use borg::gcs_store::{GcsLeaseStore, GcsObjectStore, GcsTokenProvider, MetadataTokenProvider};
 use borg::github::{GithubClient, TokenSource};
 use borg::janitor::Janitor;
+use borg::lead::LeaseStore;
 use borg::mirror_auth::MirrorAuth;
 use borg::probe::{self, system::SystemHost};
 use borg::queen::Queen;
@@ -538,6 +540,12 @@ struct ConfigArg {
 enum QueenCommand {
     /// Poll the queue, mint runners and serve the drone API.
     Run(ConfigArg),
+    /// Initialize the hash-only shared authority object exactly once from this
+    /// Queen's existing SQLite authority records.
+    Authority {
+        #[command(subcommand)]
+        command: QueenAuthorityCommand,
+    },
     /// Enroll a drone. Prints only the one-time token on stdout (messages go
     /// to stderr), so `TOKEN=$(borg queen enroll ...)` is safe.
     Enroll {
@@ -598,6 +606,12 @@ enum QueenCommand {
         #[command(subcommand)]
         command: QueenDroneCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum QueenAuthorityCommand {
+    /// Create the shared authority object only if it is still absent.
+    Bootstrap(ConfigArg),
 }
 
 #[derive(Subcommand)]
@@ -806,9 +820,37 @@ fn janitor_token(
 }
 
 async fn open_store(cfg: &QueenConfig) -> Result<Store> {
-    Store::open(&cfg.db_path)
+    let store = Store::open(&cfg.db_path)
         .await
-        .with_context(|| format!("open {}", cfg.db_path.display()))
+        .with_context(|| format!("open {}", cfg.db_path.display()))?;
+    if cfg
+        .leadership
+        .as_ref()
+        .is_some_and(|settings| settings.enabled)
+    {
+        store.set_authority_ready(false);
+    }
+    Ok(store)
+}
+
+fn gcs_object_store(settings: &borg::config::LeadershipSettings) -> Result<Arc<GcsObjectStore>> {
+    let metadata_auth = std::env::var("BORG_GCS_USE_METADATA")
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
+    let env_path = std::env::var_os("BORG_GCS_CREDENTIALS_PATH").map(PathBuf::from);
+    let credentials_path = env_path.as_deref().or(settings.credentials_path.as_deref());
+    let token: Arc<dyn GcsTokenProvider> = match credentials_path {
+        Some(path) if !metadata_auth => {
+            Arc::new(borg::gce::GoogleAccessTokenProvider::from_key_file(
+                path,
+                borg::gce::CLOUD_PLATFORM_SCOPE,
+            )?)
+        }
+        _ => Arc::new(MetadataTokenProvider::new()?),
+    };
+    Ok(Arc::new(
+        GcsObjectStore::new(settings.bucket.clone(), token)
+            .context("configure shared Queen GCS store")?,
+    ))
 }
 
 async fn wait_for_shutdown() {
@@ -826,6 +868,24 @@ async fn wait_for_shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+async fn bootstrap_shared_authority(path: &Path) -> Result<()> {
+    let cfg = QueenConfig::load(path)?;
+    let settings = cfg
+        .leadership
+        .as_ref()
+        .context("leadership config is required to bootstrap shared authority")?;
+    let store = Store::open_bootstrap_source(&cfg.db_path)
+        .await
+        .with_context(|| format!("open existing Queen database {}", cfg.db_path.display()))?;
+    let objects = gcs_object_store(settings)?;
+    let authority = borg::authority::GcsAuthorityObjectStore::new(objects);
+    let generation = borg::authority::bootstrap(&authority, &store)
+        .await
+        .context("create shared Queen authority object")?;
+    println!("Created shared authority object at generation {generation:?}");
+    Ok(())
+}
+
 async fn run_queen(path: &Path) -> Result<()> {
     let cfg = QueenConfig::load(path)?;
     let github = GithubClient::new(
@@ -835,6 +895,17 @@ async fn run_queen(path: &Path) -> Result<()> {
         &private_key(&cfg)?,
     )?;
     let store = open_store(&cfg).await?;
+    let shared_leadership =
+        if let Some(settings) = cfg.leadership.as_ref().filter(|settings| settings.enabled) {
+            store.set_authority_ready(false);
+            let objects = gcs_object_store(settings)?;
+            let lease_store: Arc<dyn LeaseStore> = Arc::new(GcsLeaseStore::new(objects.clone()));
+            let authority_store: Arc<dyn borg::authority::AuthorityObjectStore> =
+                Arc::new(borg::authority::GcsAuthorityObjectStore::new(objects));
+            Some((settings.lease_settings(), lease_store, authority_store))
+        } else {
+            None
+        };
     let mut gce = None;
     if let Some(b) = cfg.burst.as_ref() {
         if b.provisions() {
@@ -1009,17 +1080,39 @@ async fn run_queen(path: &Path) -> Result<()> {
         queen = queen.with_mirror_auth(mirror);
     }
     let mut shutdown = Box::pin(wait_for_shutdown());
-    let leadership = if let Some(settings) = &queen.config().local_leader {
+    let leadership = if let Some((settings, lease_store, authority_store)) = shared_leadership {
         let db_path = &queen.config().db_path;
         let (guard, leader) = tokio::select! {
             () = &mut shutdown => return Ok(()),
-            result = borg::local_lead::LocalLeader::acquire(db_path, queen.store(), settings) =>
+            result = borg::local_lead::LocalLeader::acquire(
+                db_path,
+                lease_store.as_ref(),
+                &settings,
+            ) => result.context("acquire shared Queen leadership")?,
+        };
+        let epoch = guard.epoch;
+        match borg::authority::take_over(authority_store, queen.store(), epoch).await {
+            Ok(()) => {
+                queen = queen.with_local_leader(guard);
+                Some((lease_store, leader, epoch))
+            }
+            Err(error) => {
+                tracing::error!(%error, epoch, "shared authority unavailable; Queen remains a follower");
+                drop(guard);
+                None
+            }
+        }
+    } else if let Some(settings) = &queen.config().local_leader {
+        let db_path = &queen.config().db_path;
+        let lease_store: Arc<dyn LeaseStore> = Arc::new(queen.store().clone());
+        let (guard, leader) = tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            result = borg::local_lead::LocalLeader::acquire(db_path, lease_store.as_ref(), settings) =>
                 result.context("acquire local Queen leadership")?,
         };
         let epoch = guard.epoch;
-        let store = queen.store().clone();
         queen = queen.with_local_leader(guard);
-        Some((store, leader, epoch))
+        Some((lease_store, leader, epoch))
     } else {
         None
     };
@@ -1028,10 +1121,10 @@ async fn run_queen(path: &Path) -> Result<()> {
         .with_context(|| format!("bind {}", queen.config().listen))?;
     tracing::info!("queen listening on {}", queen.config().listen);
     api::serve(Arc::new(queen), listener, async move {
-        if let Some((store, leader, epoch)) = leadership {
+        if let Some((lease_store, leader, epoch)) = leadership {
             tokio::select! {
                 () = shutdown => {}
-                () = borg::local_lead::leadership_lost(store, leader, epoch) => {}
+                () = borg::local_lead::leadership_lost(lease_store, leader, epoch) => {}
             }
         } else {
             shutdown.await;
@@ -1508,6 +1601,9 @@ async fn dispatch(command: Command) -> Result<()> {
                 .init();
             match command {
                 QueenCommand::Run(c) => run_queen(&c.config).await,
+                QueenCommand::Authority {
+                    command: QueenAuthorityCommand::Bootstrap(config),
+                } => bootstrap_shared_authority(&config.config).await,
                 QueenCommand::Enroll { config, name } => enroll_drone(&config.config, &name).await,
                 QueenCommand::Quarantine {
                     config,

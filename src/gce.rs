@@ -23,6 +23,7 @@ pub(crate) const SECRET_METADATA_KEYS: [&str; 2] = ["borg-ts-authkey", "borg-enr
 /// Where the drone's startup script lives in instance metadata.
 const STARTUP_SCRIPT_KEY: &str = "startup-script";
 const TOKEN_SCOPE: &str = "https://www.googleapis.com/auth/compute";
+pub const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// Refresh the access token this long before it expires.
 const TOKEN_SLACK_SECS: i64 = 60;
 /// How long one `operations.wait` call may block (the API caps it at 2 min).
@@ -71,7 +72,7 @@ fn default_token_uri() -> String {
 #[derive(serde::Serialize)]
 struct Claims<'a> {
     iss: &'a str,
-    scope: &'static str,
+    scope: &'a str,
     aud: &'a str,
     iat: i64,
     exp: i64,
@@ -83,15 +84,120 @@ struct AuthState {
     expires_at: i64,
 }
 
+/// Cached service-account OAuth credentials shared by GCP API clients.
+pub struct GoogleAccessTokenProvider {
+    http: reqwest::Client,
+    client_email: String,
+    token_uri: String,
+    key: EncodingKey,
+    scope: String,
+    auth: tokio::sync::Mutex<AuthState>,
+}
+
+impl GoogleAccessTokenProvider {
+    pub fn from_key_file(path: &Path, scope: &str) -> Result<Self, GceError> {
+        let raw = std::fs::read(path)
+            .map_err(|e| GceError::Key(format!("read {}: {e}", path.display())))?;
+        let key: KeyFile = serde_json::from_slice(&raw)
+            .map_err(|e| GceError::Key(format!("parse {}: {e}", path.display())))?;
+        let http = reqwest::Client::builder()
+            .user_agent("borg-queen")
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        Self::new(
+            http,
+            &key.client_email,
+            &key.token_uri,
+            key.private_key.as_bytes(),
+            scope,
+        )
+    }
+
+    fn new(
+        http: reqwest::Client,
+        client_email: &str,
+        token_uri: &str,
+        private_key_pem: &[u8],
+        scope: &str,
+    ) -> Result<Self, GceError> {
+        let key =
+            EncodingKey::from_rsa_pem(private_key_pem).map_err(|e| GceError::Key(e.to_string()))?;
+        Ok(Self {
+            http,
+            client_email: client_email.to_owned(),
+            token_uri: token_uri.to_owned(),
+            key,
+            scope: scope.to_owned(),
+            auth: tokio::sync::Mutex::new(AuthState::default()),
+        })
+    }
+
+    fn assertion(&self) -> Result<String, GceError> {
+        let now = unix_now();
+        let claims = Claims {
+            iss: &self.client_email,
+            scope: &self.scope,
+            aud: &self.token_uri,
+            iat: now - 10,
+            exp: now + 3600,
+        };
+        Ok(jsonwebtoken::encode(
+            &Header::new(Algorithm::RS256),
+            &claims,
+            &self.key,
+        )?)
+    }
+
+    pub async fn access_token(&self) -> Result<Secret, GceError> {
+        let mut auth = self.auth.lock().await;
+        if let Some(token) = &auth.token
+            && unix_now() + TOKEN_SLACK_SECS < auth.expires_at
+        {
+            return Ok(token.clone());
+        }
+        #[derive(Deserialize)]
+        struct TokenReply {
+            access_token: String,
+            expires_in: i64,
+        }
+        let body = format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={}",
+            self.assertion()?
+        );
+        let resp = self
+            .http
+            .post(&self.token_uri)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(GceError::Status {
+                method: "POST",
+                path: "token".to_owned(),
+                status: status.as_u16(),
+                body: body.chars().take(200).collect(),
+            });
+        }
+        let reply: TokenReply = resp
+            .json()
+            .await
+            .map_err(|e| GceError::Decode(format!("token: {e}")))?;
+        let token = Secret::new(reply.access_token);
+        auth.token = Some(token.clone());
+        auth.expires_at = unix_now() + reply.expires_in;
+        Ok(token)
+    }
+}
+
 /// A Compute Engine API client for one project.
 pub struct GceClient {
     http: reqwest::Client,
     api_base: String,
     project: String,
-    client_email: String,
-    token_uri: String,
-    key: EncodingKey,
-    auth: tokio::sync::Mutex<AuthState>,
+    auth: GoogleAccessTokenProvider,
 }
 
 impl std::fmt::Debug for GceClient {
@@ -99,7 +205,7 @@ impl std::fmt::Debug for GceClient {
         f.debug_struct("GceClient")
             .field("api_base", &self.api_base)
             .field("project", &self.project)
-            .field("client_email", &self.client_email)
+            .field("client_email", &self.auth.client_email)
             .finish_non_exhaustive()
     }
 }
@@ -137,75 +243,20 @@ impl GceClient {
             .user_agent("borg-queen")
             .timeout(Duration::from_secs(30))
             .build()?;
+        let auth = GoogleAccessTokenProvider {
+            http: http.clone(),
+            client_email: client_email.to_owned(),
+            token_uri: token_uri.to_owned(),
+            key,
+            scope: TOKEN_SCOPE.to_owned(),
+            auth: tokio::sync::Mutex::new(AuthState::default()),
+        };
         Ok(Self {
             http,
             api_base: api_base.trim_end_matches('/').to_owned(),
             project: project.to_owned(),
-            client_email: client_email.to_owned(),
-            token_uri: token_uri.to_owned(),
-            key,
-            auth: tokio::sync::Mutex::new(AuthState::default()),
+            auth,
         })
-    }
-
-    fn assertion(&self) -> Result<String, GceError> {
-        let now = unix_now();
-        let claims = Claims {
-            iss: &self.client_email,
-            scope: TOKEN_SCOPE,
-            aud: &self.token_uri,
-            iat: now - 10,
-            exp: now + 3600,
-        };
-        Ok(jsonwebtoken::encode(
-            &Header::new(Algorithm::RS256),
-            &claims,
-            &self.key,
-        )?)
-    }
-
-    async fn bearer(&self) -> Result<Secret, GceError> {
-        let mut auth = self.auth.lock().await;
-        if let Some(t) = &auth.token
-            && unix_now() + TOKEN_SLACK_SECS < auth.expires_at
-        {
-            return Ok(t.clone());
-        }
-        #[derive(Deserialize)]
-        struct TokenReply {
-            access_token: String,
-            expires_in: i64,
-        }
-        // The assertion is base64url, which needs no form encoding.
-        let body = format!(
-            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={}",
-            self.assertion()?
-        );
-        let resp = self
-            .http
-            .post(&self.token_uri)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(GceError::Status {
-                method: "POST",
-                path: "token".to_owned(),
-                status: status.as_u16(),
-                body: body.chars().take(200).collect(),
-            });
-        }
-        let reply: TokenReply = resp
-            .json()
-            .await
-            .map_err(|e| GceError::Decode(format!("token: {e}")))?;
-        let token = Secret::new(reply.access_token);
-        auth.token = Some(token.clone());
-        auth.expires_at = unix_now() + reply.expires_in;
-        Ok(token)
     }
 
     fn zone_path(&self, zone: &str, rest: &str) -> String {
@@ -213,7 +264,7 @@ impl GceClient {
     }
 
     async fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, GceError> {
-        let token = self.bearer().await?;
+        let token = self.auth.access_token().await?;
         Ok(self
             .http
             .request(method, format!("{}{path}", self.api_base))

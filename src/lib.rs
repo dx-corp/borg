@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod allocator;
 pub mod api;
+pub mod authority;
 pub mod bid;
 pub mod burst;
 pub mod cargo_shim;
@@ -25,6 +26,7 @@ pub mod enroll;
 pub mod envcontract;
 pub mod explain;
 pub mod gce;
+pub mod gcs_store;
 pub mod github;
 pub mod health;
 pub mod homeostasis;

@@ -515,6 +515,8 @@ impl Store {
         max_scope: Scope,
         now: i64,
     ) -> Result<(), StoreError> {
+        let mut authority_change = self.begin_authority_change().await?;
+        let mut tx = self.pool.begin().await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let r = sqlx::query(
             "INSERT INTO clients (name, token_hash, created_at, max_scope) VALUES (?, ?, ?, ?)",
@@ -523,15 +525,18 @@ impl Store {
         .bind(token_hash)
         .bind(now)
         .bind(max_scope.as_str())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await;
         match r {
-            Ok(_) => Ok(()),
+            Ok(_) => {}
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-                Err(StoreError::AlreadyEnrolled(name.to_owned()))
+                return Err(StoreError::AlreadyEnrolled(name.to_owned()));
             }
-            Err(e) => Err(e.into()),
+            Err(e) => return Err(e.into()),
         }
+        authority_change.mark_committed();
+        tx.commit().await?;
+        authority_change.finish().await
     }
 
     pub async fn client_for_token_hash(
@@ -1460,6 +1465,23 @@ mod tests {
             Some("agent")
         );
         assert!(s.client_for_token_hash("nope").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn client_enrollment_fails_closed_before_authority_load() {
+        let s = store().await;
+        s.set_authority_ready(false);
+        assert!(matches!(
+            s.enroll_client_scoped("agent", "hash", Scope::Deploy, 1)
+                .await,
+            Err(StoreError::AuthorityNotReady)
+        ));
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        let clients: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(clients, 0);
     }
 
     #[tokio::test]

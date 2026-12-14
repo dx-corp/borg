@@ -580,7 +580,11 @@ pub struct QueenConfig {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
     pub db_path: PathBuf,
+    /// Cross-host GCS lease and authority snapshot used by the Queen armada.
+    #[serde(default)]
+    pub leadership: Option<LeadershipSettings>,
     /// Let two processes on this host take turns serving the same SQLite file.
+    /// Kept for development and the local single-host failover harness only.
     #[serde(default)]
     pub local_leader: Option<crate::lead::LeadSettings>,
     #[serde(default = "default_runner_prefix")]
@@ -706,6 +710,54 @@ pub struct QueenConfig {
     /// [`crate::control`].
     #[serde(default)]
     pub control: Option<ControlSettings>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadershipSettings {
+    /// Set false while provisioning the shared store and seeding its first
+    /// authority object. An omitted value enables shared leadership.
+    #[serde(default = "leadership_enabled_by_default")]
+    pub enabled: bool,
+    pub bucket: String,
+    pub renew_secs: u64,
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub credentials_path: Option<PathBuf>,
+}
+
+fn leadership_enabled_by_default() -> bool {
+    true
+}
+
+impl LeadershipSettings {
+    pub fn lease_settings(&self) -> crate::lead::LeadSettings {
+        crate::lead::LeadSettings {
+            renew_secs: self.renew_secs,
+            ttl_secs: self.ttl_secs,
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let lease = self.lease_settings();
+        lease.validate().map_err(|e| e.to_string())?;
+        if !(3..=63).contains(&self.bucket.len())
+            || !self
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        {
+            return Err("leadership.bucket must be a valid lowercase GCS bucket name".into());
+        }
+        if self
+            .credentials_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err("leadership.credentials_path must not be empty".into());
+        }
+        Ok(())
+    }
 }
 
 /// The authenticated control API (`/v1/control/*`).
@@ -847,9 +899,20 @@ impl QueenConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         self.classes.validate()?;
         let bad = |msg: &str| Err(ConfigError::Invalid(msg.to_owned()));
+        if let Some(leadership) = &self.leadership {
+            leadership.validate().map_err(ConfigError::Invalid)?;
+        }
         if let Some(lead) = &self.local_leader {
             lead.validate()
                 .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        }
+        if self
+            .leadership
+            .as_ref()
+            .is_some_and(|settings| settings.enabled)
+            && self.local_leader.is_some()
+        {
+            return bad("leadership and local_leader cannot both be configured");
         }
         if let Some(m) = &self.mirror_auth {
             m.validate()?;
@@ -985,6 +1048,32 @@ mod tests {
         assert_eq!(c.github.api_base, "https://api.github.com");
         assert_eq!(c.warm_floors, default_warm_floors());
         assert_eq!(c.listen.ip().to_string(), "127.0.0.1");
+    }
+
+    #[test]
+    fn shared_leadership_defaults_enabled_and_can_be_staged_off() {
+        let leadership = r#"{"bucket":"borg-leadership","renew_secs":10,"ttl_secs":30}"#;
+        let enabled = MIN.replace(
+            "\"repos\"",
+            &format!("\"leadership\":{leadership},\"repos\""),
+        );
+        assert!(
+            QueenConfig::from_json(&enabled)
+                .unwrap()
+                .leadership
+                .unwrap()
+                .enabled
+        );
+
+        let staged = leadership.replace("{", "{\"enabled\":false,");
+        let staged = MIN.replace("\"repos\"", &format!("\"leadership\":{staged},\"repos\""));
+        assert!(
+            !QueenConfig::from_json(&staged)
+                .unwrap()
+                .leadership
+                .unwrap()
+                .enabled
+        );
     }
 
     fn with_mirror(block: &str) -> String {
@@ -1446,9 +1535,10 @@ dedupe_same_sha = true
     #[test]
     fn the_committed_queen_config_validates() {
         let text = include_str!("../../../../config/borg/queen.json");
-        if let Err(e) = QueenConfig::from_json(text) {
+        let cfg = QueenConfig::from_json(text).unwrap_or_else(|e| {
             panic!("config/borg/queen.json: {e}");
-        }
+        });
+        assert!(!cfg.leadership.expect("leadership is configured").enabled);
     }
 
     /// Delivery jobs (publish queue sweeps, UI catch-up, repository

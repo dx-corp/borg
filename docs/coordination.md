@@ -116,9 +116,11 @@ carries a lower epoch and that no lease it knows owns.
   capacity and held leases from heartbeats (drones list their active lease
   ids and slots). The takeover tick runs the existing reconcile step against
   GitHub, adopts registrations that heartbeats claim, deletes the rest, and
-  only then allocates. SQLite stays per queen; what cannot be rebuilt
-  (telemetry history, rollout state, health decay) is best-effort and is
-  mirrored to the store on a timer.
+  only then allocates. Operational SQLite stays per queen. A separate,
+  versioned authority object holds only drone/client token hashes, operator
+  control overrides and the burst-breaker latch; each leader write uses the
+  object's current GCS generation. Telemetry history, rollout state and
+  health decay remain best-effort and are not part of that object.
 * **Tests.** Two leaders with the same store never both mint (the loser's
   CAS fails); a deposed leader's grant with a stale epoch is refused by the
   drone and by the store; failover completes within one lease TTL and the
@@ -127,6 +129,35 @@ carries a lower epoch and that no lease it knows owns.
 The design keeps the single-authority property the allocator relies on and
 adds nothing a follower has to agree on. The fence is the store's generation
 check, which is why the store must offer one.
+
+#### Shared-store rollout
+
+The shared lease and authority records are `queen-lead.json` and
+`queen-authority.json` in the same GCS bucket. Grant only Queen service
+accounts object `get`, `create` and `delete`; the implementation does not need
+bucket listing or project-wide storage access.
+
+After provisioning the bucket and IAM, migrate the current authoritative
+Queen database with the current binary in local mode. Stop changes to
+enrollments and operator controls for cutover. Revoke temporary clients or
+wait for them to expire before seeding. During the interval before the first
+shared writer starts, a seed cannot observe local revocations. Bootstrap opens
+the existing database read-only and rejects an empty enrollment set. The
+first takeover also rejects an old seed that still grants temporary access.
+Permanent clients and expired or revoked replay records are preserved.
+
+Seed the authority object once from that database.
+
+```sh
+borg queen authority bootstrap --config /etc/borg/queen.json
+```
+
+Bootstrap creates the object only when it is absent; normal startup never
+silently initializes authority from a local database. In `config/borg/queen.json`,
+keep `leadership.enabled` false until the bucket and seed are verified, then
+enable shared leadership. A new leader loads and validates the object before
+it accepts heartbeats or allocates. If the object is missing, unreadable or
+invalid, the Queen remains unready and fails closed.
 
 ## Merge-queue side
 
