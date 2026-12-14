@@ -2051,6 +2051,43 @@ fn an_invalid_temporary_budget_fails_validation() {
 }
 
 #[test]
+fn an_overlapping_monthly_limit_must_cover_the_entire_daily_raise() {
+    let expiry = T0 + 3600;
+    let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+    block["ceilings"] = serde_json::json!({
+        "max_drones": 3, "drone_hours_per_day": 48, "drone_hours_per_month": 150,
+    });
+    block["budget"]["drone_hours_per_month"] = serde_json::json!(36);
+    block["budget"]["temporary"] = serde_json::json!([{
+        "drone_hours_per_day": 48,
+        "expires_at": rfc3339(expiry),
+        "approved_by": "test",
+        "reason": "short daily increase",
+    }]);
+    for offset in [1, 0, -1] {
+        block["budget"]["temporary_overrides"] = serde_json::json!([{
+            "drone_hours_per_month": 72,
+            "expires_at": rfc3339(expiry + offset),
+            "approved_by": "test",
+            "reason": "monthly increase",
+        }]);
+        let settings: BurstSettings = serde_json::from_value(block.clone()).unwrap();
+        if offset < 0 {
+            assert!(
+                settings
+                    .validate()
+                    .unwrap_err()
+                    .contains("drone_hours_per_month")
+            );
+        } else {
+            settings.validate().unwrap();
+            assert_eq!(settings.budget.at(expiry - 1).drone_hours_per_day, 48.0);
+            assert_eq!(settings.budget.at(expiry).drone_hours_per_day, 24.0);
+        }
+    }
+}
+
+#[test]
 fn every_temporary_raise_is_validated() {
     let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
     block["ceilings"] = serde_json::json!({
