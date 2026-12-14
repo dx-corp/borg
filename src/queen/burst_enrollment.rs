@@ -10,8 +10,8 @@ impl Queen {
         &self,
         cfg: &crate::burst::BurstSettings,
         (old, version): (crate::burst::Breakers, i64),
-        before: &[BurstVm],
-        after: &[BurstVm],
+        (before, after): (&[BurstVm], &[BurstVm]),
+        unhealthy: &[String],
         now: i64,
     ) {
         let mut tripped = Vec::new();
@@ -22,8 +22,8 @@ impl Queen {
                 &mut breaker,
                 &pool,
                 cfg.breaker_failures,
-                before,
-                after,
+                (before, after),
+                unhealthy,
                 now,
             ) {
                 tripped.push(pool.name.clone());

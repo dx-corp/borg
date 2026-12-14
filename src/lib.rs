@@ -9,6 +9,7 @@
 //!   JIT runner configs and serves the drone API.
 
 pub mod admin;
+pub mod admin_socket;
 pub mod allocator;
 pub mod api;
 pub mod authority;

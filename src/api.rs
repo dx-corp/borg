@@ -24,6 +24,8 @@ use time::OffsetDateTime;
 
 mod authority;
 mod burst;
+mod capacity;
+use capacity::usable_free_slots;
 mod handoff;
 mod heartbeat_fence;
 mod job_memory;
@@ -1038,20 +1040,9 @@ pub struct CapacityStatus {
     /// Free slots on drones that admit every scope of the class, after the
     /// last pass's grants: the room `capacity_starved` judges.
     admitting_free_slots: u32,
-}
-
-/// Free slots of `class` on the drones a job of `scope` can be placed on.
-fn usable_free_slots(drones: &[DroneStatus], class: Class, scope: Scope) -> u32 {
-    drones
-        .iter()
-        .filter(|d| d.trust.admits(scope))
-        .filter(|d| {
-            d.admission
-                .as_ref()
-                .is_none_or(|a| a.state.admits(class, scope))
-        })
-        .map(|d| d.free_slots.get(&class).copied().unwrap_or(0))
-        .sum()
+    /// Per scope, jobs of the class's mint size that fit now
+    /// ([`usable_free_slots`]); `free_slots` also counts unusable room.
+    placeable: BTreeMap<Scope, u32>,
 }
 
 /// What CPU pressure currently lets this drone take.
@@ -1501,6 +1492,10 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
                         .iter()
                         .find(|i| i.class == class)
                         .map_or(0, |i| i.idle_slots),
+                    placeable: Scope::ALL
+                        .into_iter()
+                        .map(|scope| (scope, usable_free_slots(&drones, class, scope)))
+                        .collect(),
                 },
             )
         })

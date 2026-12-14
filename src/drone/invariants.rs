@@ -338,6 +338,63 @@ echo ok"#;
 /// Seconds until a failed container network probe is run again.
 pub(crate) const RETRY_SECS: u64 = 60;
 
+/// How long the container network probe must keep failing, with the drone
+/// holding no lease or unit, before the drone asks for a Docker restart.
+/// The queen replaces a burst drone whose invariants fail for
+/// `burst::INVARIANT_REPLACE_SECS` (ten minutes), so the restart gets its
+/// chance first.
+pub(crate) const DOCKER_HEAL_AFTER: Duration = Duration::from_secs(240);
+/// Least time between two Docker restart requests. The root unit that runs
+/// the restart also rate-limits itself (`render_docker_heal_service_unit`).
+pub(crate) const DOCKER_HEAL_COOLDOWN: Duration = Duration::from_secs(1800);
+
+/// The file the drone writes to ask the root `borg-docker-heal` unit to
+/// restart `docker.service`. The unit runs one fixed command and reads
+/// nothing from the file, so the drone's account gains nothing it lacks:
+/// it is in the `docker` group already.
+pub(crate) fn docker_heal_request_path(state_dir: &Path) -> std::path::PathBuf {
+    state_dir.join("docker-heal-request")
+}
+
+/// Decides when a failing container network probe earns a Docker restart.
+///
+/// On 2026-12-14 `gcp-shared-q1c90e65` (32 vCPU, 190 GB free) reported
+/// `container_network` failing ("the probe container did not run to
+/// completion: timed out after 120s") and took no lease while heavy jobs
+/// waited. A wedged daemon or bridge is usually cleared by restarting
+/// Docker, which is safe only with nothing running: a restart stops every
+/// container, so a host with a lease or unit is never restarted.
+#[derive(Debug, Default)]
+pub(crate) struct DockerHeal {
+    failing_since: Option<std::time::Instant>,
+    last_request: Option<std::time::Instant>,
+}
+
+impl DockerHeal {
+    /// Record one probe result and say whether to request a restart now:
+    /// the probe has failed continuously for [`DOCKER_HEAL_AFTER`], the
+    /// drone holds nothing, and no request was made within
+    /// [`DOCKER_HEAL_COOLDOWN`]. A pass clears the failure clock.
+    pub(crate) fn observe(&mut self, failing: bool, held: usize, now: std::time::Instant) -> bool {
+        if !failing {
+            self.failing_since = None;
+            return false;
+        }
+        let since = *self.failing_since.get_or_insert(now);
+        let due = now.saturating_duration_since(since) >= DOCKER_HEAL_AFTER
+            && held == 0
+            && self
+                .last_request
+                .is_none_or(|at| now.saturating_duration_since(at) >= DOCKER_HEAL_COOLDOWN);
+        if due {
+            self.last_request = Some(now);
+            // The restart gets a fresh window to show it worked.
+            self.failing_since = Some(now);
+        }
+        due
+    }
+}
+
 /// The wait before the next container network probe. After a pass it is
 /// `interval_secs` (at least a minute). After a failure it is `RETRY_SECS`,
 /// never longer than the interval: the drone takes no lease until a probe
@@ -662,6 +719,29 @@ mod tests {
             assert_eq!(next_probe_delay(&s, false), Duration::from_secs(pass));
             assert_eq!(next_probe_delay(&s, true), Duration::from_secs(fail));
         }
+    }
+
+    #[test]
+    fn docker_is_restarted_only_after_a_sustained_failure_with_nothing_held() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut h = DockerHeal::default();
+        // A short failure never restarts.
+        assert!(!h.observe(true, 0, at(0)));
+        assert!(!h.observe(true, 0, at(120)));
+        // A pass clears the clock: a flapping probe under load is not wedged.
+        assert!(!h.observe(false, 0, at(180)));
+        assert!(!h.observe(true, 0, at(200)));
+        assert!(!h.observe(true, 0, at(200 + 239)));
+        // Sustained, but a lease or unit is running: a restart would stop it.
+        assert!(!h.observe(true, 3, at(200 + 240)));
+        // Sustained and idle: restart once.
+        assert!(h.observe(true, 0, at(200 + 300)));
+        // Still failing afterwards: no second restart within the cooldown.
+        assert!(!h.observe(true, 0, at(500 + 600)));
+        assert!(!h.observe(true, 0, at(500 + 1799)));
+        assert!(h.observe(true, 0, at(500 + 1800)));
     }
 
     #[test]

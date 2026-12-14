@@ -100,6 +100,11 @@ impl Queen {
                 alive: d
                     .last_heartbeat
                     .is_some_and(|t| tick.now - t <= self.cfg.drone_stale_secs),
+                invariants_failing: d.env_facts.as_ref().is_some_and(|f| {
+                    f.host_invariant_failures
+                        .iter()
+                        .any(|failure| failure.check != "disk")
+                }),
                 // A standby is an unstarted warm runner: it runs nothing, and
                 // the queen tops every deploy-serving drone up with one, so
                 // counting it kept the GCP deploy drones from ever going idle
@@ -142,11 +147,12 @@ impl Queen {
                 drones.extend(
                     vms.iter()
                         .filter(|v| v.ended_at.is_none() && !rows.iter().any(|r| r.name == v.drone))
-                        .map(|v| ObservedDrone {
-                            name: v.drone.clone(),
-                            alive: tick.now - v.created_at
-                                >= crate::burst::SIMULATED_PROVISION_SECS,
-                            leases: 0,
+                        .map(|v| {
+                            ObservedDrone::new(
+                                v.drone.clone(),
+                                tick.now - v.created_at >= crate::burst::SIMULATED_PROVISION_SECS,
+                                0,
+                            )
                         }),
                 );
             }
@@ -197,8 +203,26 @@ impl Queen {
             crate::burst::view(cfg, &sim.state, &vms, &plan, tick.now)
         };
         if live {
-            self.burst_breaker_pass(cfg, (breakers, breaker_version), &before, &vms, tick.now)
-                .await;
+            let unhealthy: Vec<String> = plan
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    BurstAction::Delete { drone, why }
+                        if *why == crate::burst::INVARIANTS_FAILING =>
+                    {
+                        Some(drone.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.burst_breaker_pass(
+                cfg,
+                (breakers, breaker_version),
+                (&before, &vms),
+                &unhealthy,
+                tick.now,
+            )
+            .await;
         }
         let (prefix, mode) = if live {
             ("burst_", "live")
@@ -453,6 +477,15 @@ impl Queen {
         let (template_ref, template) = gce
             .burst_template(g, pool.instance_template.as_deref())
             .await?;
+        if !self.is_leader_epoch(tick.epoch) {
+            return Err("leadership epoch changed".into());
+        }
+        // Authenticate the insert before enrolling: a demotion during a slow
+        // token refresh then leaves no enrollment behind. A demotion after
+        // the enrollment cannot undo it (the successor owns the shared
+        // authority); `discover_burst_vms` removes such an enrollment once
+        // no VM carries it.
+        gce.prepare_auth().await.map_err(|e| short(&e))?;
         if !self.is_leader_epoch(tick.epoch) {
             return Err("leadership epoch changed".into());
         }

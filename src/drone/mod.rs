@@ -881,9 +881,18 @@ impl Drone {
             Arc::clone(&self.network_probe),
         );
         let docker = self.cfg.docker_bin.clone();
+        let (held, state_dir) = (Arc::clone(&self.held), self.cfg.state_dir.clone());
         Some(tokio::spawn(async move {
+            let mut heal = invariants::DockerHeal::default();
             loop {
                 let wait = network_probe_round(&exec, &host, &docker, &s, &out).await;
+                let failing = out.lock().map(|slot| slot.is_some()).unwrap_or(false);
+                let busy = held.lock().map_or(1, |h| h.len());
+                if heal.observe(failing, busy, std::time::Instant::now())
+                    && let Some(dir) = &state_dir
+                {
+                    request_docker_restart(dir);
+                }
                 tokio::time::sleep(wait).await;
             }
         }))
@@ -1677,6 +1686,23 @@ async fn network_probe_round(
     }
     let failing = out.lock().map(|slot| slot.is_some()).unwrap_or(false);
     invariants::next_probe_delay(s, failing)
+}
+
+/// Ask the root `borg-docker-heal` unit (installed beside the drone service)
+/// to restart Docker, by writing the request file its path unit watches. The
+/// drone takes no lease meanwhile: its container network probe still fails
+/// until a probe after the restart passes.
+fn request_docker_restart(state_dir: &Path) {
+    let path = invariants::docker_heal_request_path(state_dir);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    match std::fs::write(&path, format!("{at}\n")) {
+        Ok(()) => tracing::warn!(
+            "container network probe failing for {}s with nothing running; asked for a Docker restart ({})",
+            invariants::DOCKER_HEAL_AFTER.as_secs(),
+            path.display()
+        ),
+        Err(e) => tracing::warn!("request a Docker restart at {}: {e}", path.display()),
+    }
 }
 
 /// The free space reclaim keeps on the build filesystems: the queen's floor

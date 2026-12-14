@@ -47,11 +47,7 @@ fn live_cfg() -> BurstSettings {
 }
 
 fn drone(name: &str, alive: bool, leases: u32) -> ObservedDrone {
-    ObservedDrone {
-        name: name.to_owned(),
-        alive,
-        leases,
-    }
+    ObservedDrone::new(name, alive, leases)
 }
 
 fn run(
@@ -1220,10 +1216,12 @@ fn dry_run_simulates_the_fleet_and_stops_at_the_cap() {
         let now = T0 + step * 60;
         let drones: Vec<ObservedDrone> = vms
             .iter()
-            .map(|v| ObservedDrone {
-                name: v.drone.clone(),
-                alive: now - v.created_at >= SIMULATED_PROVISION_SECS,
-                leases: 0,
+            .map(|v| {
+                ObservedDrone::new(
+                    v.drone.clone(),
+                    now - v.created_at >= SIMULATED_PROVISION_SECS,
+                    0,
+                )
             })
             .collect();
         let p = run(&c, &mut st, now, &heavy, &drones, &vms);
@@ -2263,7 +2261,7 @@ fn plan_breaker(tripped: bool, probe: bool, vms: &[BurstVm]) -> Plan {
             Breaker {
                 tripped_at: Some(tripped_at),
                 failures: c.breaker_failures,
-                reason: None,
+                ..Breaker::default()
             },
         );
     }
@@ -2346,7 +2344,7 @@ fn shared_enrollment_cannot_close_the_light_breaker_or_block_its_probe() {
     let mut open = Breaker {
         tripped_at: Some(T0 - c.breaker_retry_secs),
         failures: c.breaker_failures,
-        reason: None,
+        ..Breaker::default()
     };
     let shared = vm("gcp-burst-shared", "us-central1-a", T0);
     let ready = BurstVm {
@@ -2357,8 +2355,8 @@ fn shared_enrollment_cannot_close_the_light_breaker_or_block_its_probe() {
         &mut open,
         &light,
         c.breaker_failures,
-        std::slice::from_ref(&shared),
-        &[ready],
+        (std::slice::from_ref(&shared), &[ready]),
+        &[],
         T0 + 600
     ));
     assert!(open.tripped());
@@ -2391,6 +2389,7 @@ fn an_enrollment_closes_a_tripped_breaker_and_a_failed_probe_rearms_it() {
         failures: 2,
         tripped_at: Some(T0),
         reason: Some("2 consecutive burst VMs never enrolled".to_owned()),
+        ..Breaker::default()
     };
     assert!(!b.probe_due(3600, T0 + 3599));
     assert!(b.probe_due(3600, T0 + 3600));
@@ -2401,7 +2400,14 @@ fn an_enrollment_closes_a_tripped_breaker_and_a_failed_probe_rearms_it() {
     let probe = vm("gcp-burst-p", "us-central1-a", T0 + 3600);
     let mut ended = probe.clone();
     ended.ended_at = Some(now);
-    assert!(update_breaker(&mut b, &pool, 2, &[probe], &[ended], now));
+    assert!(update_breaker(
+        &mut b,
+        &pool,
+        2,
+        (&[probe], &[ended]),
+        &[],
+        now
+    ));
     assert_eq!(b.tripped_at, Some(now));
     assert_eq!(b.failures, 3);
     assert!(!b.probe_due(3600, now + 60));
@@ -2415,8 +2421,8 @@ fn an_enrollment_closes_a_tripped_breaker_and_a_failed_probe_rearms_it() {
         &mut b,
         &pool,
         2,
-        &[probe],
-        &[scrubbed],
+        (&[probe], &[scrubbed]),
+        &[],
         later
     ));
     assert!(!b.tripped());
@@ -2756,4 +2762,181 @@ fn the_committed_year_end_raise_expires_on_its_own() {
         assert_eq!(b.usd_per_day_for(Trust::Shared), Some(115.0), "at {now}");
         assert_eq!((after.max_drones, shared(&after)), (8, Some(3)), "at {now}");
     }
+}
+
+fn broken(name: &str, leases: u32) -> ObservedDrone {
+    ObservedDrone {
+        invariants_failing: true,
+        ..drone(name, true, leases)
+    }
+}
+
+fn deletes(p: &Plan) -> Vec<(&str, &str)> {
+    p.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Delete { drone, why } => Some((drone.as_str(), *why)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_drone_failing_host_invariants_is_drained_once_empty_and_deleted_not_undrained() {
+    let c = cfg();
+    // Demand holds throughout: the broken drone is still replaced.
+    let heavy = [unmet(Class::Heavy, Scope::Main, 9)];
+    let mut st = BurstState::default();
+    let vms = [vm("gcp-burst-a", "us-central1-a", T0 - 3600)];
+    // Failing, but its running jobs are real: never drained under them.
+    for (at, leases) in [(T0, 3), (T0 + INVARIANT_REPLACE_SECS, 3)] {
+        let p = run(
+            &c,
+            &mut st,
+            at,
+            &heavy,
+            &[broken("gcp-burst-a", leases)],
+            &vms,
+        );
+        assert!(
+            drained(&p).is_empty(),
+            "drained with {leases} leases at {at}"
+        );
+    }
+    // Empty, but not failing for ten minutes yet counts from the first report.
+    let p = run(
+        &c,
+        &mut st,
+        T0 + INVARIANT_REPLACE_SECS - 1,
+        &heavy,
+        &[broken("gcp-burst-a", 0)],
+        &vms,
+    );
+    assert!(drained(&p).is_empty());
+    let p = run(
+        &c,
+        &mut st,
+        T0 + INVARIANT_REPLACE_SECS,
+        &heavy,
+        &[broken("gcp-burst-a", 0)],
+        &vms,
+    );
+    assert_eq!(drained(&p), ["gcp-burst-a"]);
+    assert!(
+        p.actions
+            .iter()
+            .any(|a| matches!(a, Action::Drain { why, .. } if *why == INVARIANTS_FAILING))
+    );
+
+    // Drained: demand holds and the pool has room, yet it is not undrained;
+    // the next pass deletes it, naming why, so the breaker can count it.
+    let mut drained_vm = vms[0].clone();
+    drained_vm.draining_at = Some(T0 + INVARIANT_REPLACE_SECS);
+    let p = run(
+        &c,
+        &mut st,
+        T0 + INVARIANT_REPLACE_SECS + 60,
+        &heavy,
+        &[broken("gcp-burst-a", 0)],
+        std::slice::from_ref(&drained_vm),
+    );
+    assert!(
+        !p.actions
+            .iter()
+            .any(|a| matches!(a, Action::Undrain { .. }))
+    );
+    assert_eq!(deletes(&p), [("gcp-burst-a", INVARIANTS_FAILING)]);
+}
+
+#[test]
+fn a_probe_that_passes_in_between_restarts_the_ten_minute_clock() {
+    let c = cfg();
+    let mut st = BurstState::default();
+    let vms = [vm("gcp-burst-a", "us-central1-a", T0 - 3600)];
+    let heavy = [unmet(Class::Heavy, Scope::Main, 9)];
+    let pass = |st: &mut BurstState, at: i64, d: ObservedDrone| {
+        drained(&run(&c, st, at, &heavy, &[d], &vms)).len()
+    };
+    assert_eq!(pass(&mut st, T0, broken("gcp-burst-a", 0)), 0);
+    // A flapping probe under load is not a broken host.
+    assert_eq!(pass(&mut st, T0 + 300, drone("gcp-burst-a", true, 0)), 0);
+    assert_eq!(pass(&mut st, T0 + 400, broken("gcp-burst-a", 0)), 0);
+    assert_eq!(
+        pass(
+            &mut st,
+            T0 + INVARIANT_REPLACE_SECS + 1,
+            broken("gcp-burst-a", 0)
+        ),
+        0
+    );
+    assert_eq!(
+        pass(
+            &mut st,
+            T0 + 400 + INVARIANT_REPLACE_SECS,
+            broken("gcp-burst-a", 0)
+        ),
+        1
+    );
+}
+
+#[test]
+fn drones_deleted_for_failing_invariants_trip_the_breaker_even_after_replacements_enroll() {
+    let pool = cfg().pools().remove(0);
+    let mut b = Breaker::default();
+    let now = T0 + 7200;
+    let gone = |name: &str| {
+        let mut before = vm(name, "us-central1-a", T0);
+        before.enrolled_at = Some(T0 + 300);
+        let mut after = before.clone();
+        after.ended_at = Some(now);
+        (before, after)
+    };
+    let unhealthy = |name: &str| vec![name.to_owned()];
+
+    let (before, after) = gone("gcp-burst-a");
+    assert!(!update_breaker(
+        &mut b,
+        &pool,
+        2,
+        (&[before], &[after]),
+        &unhealthy("gcp-burst-a"),
+        now
+    ));
+    assert_eq!((b.failures, b.unhealthy), (0, 1));
+
+    // Its replacement enrolls: that clears never-enrolled misses only.
+    let fresh = vm("gcp-burst-b", "us-central1-a", now - 300);
+    let mut enrolled = fresh.clone();
+    enrolled.enrolled_at = Some(now);
+    assert!(!update_breaker(
+        &mut b,
+        &pool,
+        2,
+        (&[fresh], &[enrolled]),
+        &[],
+        now
+    ));
+    assert_eq!(b.unhealthy, 1);
+
+    // The replacement breaks too: two in a row trip the pool's breaker.
+    let (before, after) = gone("gcp-burst-b");
+    assert!(update_breaker(
+        &mut b,
+        &pool,
+        2,
+        (&[before], &[after]),
+        &unhealthy("gcp-burst-b"),
+        now
+    ));
+    assert!(b.tripped());
+    assert!(
+        b.reason
+            .as_deref()
+            .is_some_and(|r| r.contains("failed host invariants"))
+    );
+
+    // A drone of the pool that ends any other way (idle, retired) clears it.
+    let (before, after) = gone("gcp-burst-c");
+    update_breaker(&mut b, &pool, 2, (&[before], &[after]), &[], now);
+    assert_eq!(b.unhealthy, 0);
 }

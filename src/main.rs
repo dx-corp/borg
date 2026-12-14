@@ -869,6 +869,21 @@ fn janitor_token(
     }
 }
 
+fn shared_leadership(cfg: &QueenConfig) -> bool {
+    cfg.leadership
+        .as_ref()
+        .is_some_and(|settings| settings.enabled)
+}
+
+/// With shared leadership only the active Queen daemon can publish a
+/// credential change, so the command is sent to the daemon on this host.
+async fn admin_request(
+    cfg: &QueenConfig,
+    request: &borg::admin_socket::AdminRequest,
+) -> Result<borg::admin_socket::AdminReply> {
+    borg::admin_socket::request(&borg::admin_socket::socket_path(&cfg.db_path), request).await
+}
+
 async fn open_store(cfg: &QueenConfig) -> Result<Store> {
     let store = Store::open(&cfg.db_path)
         .await
@@ -1173,8 +1188,17 @@ async fn run_queen(path: &Path) -> Result<()> {
     tracing::info!("queen listening on {}", queen.config().listen);
     let queen = Arc::new(queen);
     let store = queen.store().clone();
+    let admin_socket = shared_runtime.as_ref().map(|_| {
+        let path = borg::admin_socket::socket_path(&queen.config().db_path);
+        let store = store.clone();
+        tokio::spawn(async move {
+            if let Err(error) = borg::admin_socket::serve(store, path).await {
+                tracing::error!(%error, "queen administration socket stopped");
+            }
+        })
+    });
     let (failed, mut failure) = tokio::sync::oneshot::channel();
-    api::serve(Arc::clone(&queen), listener, async move {
+    let served = api::serve(Arc::clone(&queen), listener, async move {
         if let Some((settings, advertise_url, lease_store, authority_store)) = shared_runtime {
             let reason = tokio::select! {
                 () = &mut shutdown => return,
@@ -1200,7 +1224,11 @@ async fn run_queen(path: &Path) -> Result<()> {
             shutdown.await;
         }
     })
-    .await?;
+    .await;
+    if let Some(task) = admin_socket {
+        task.abort();
+    }
+    served?;
     // Preserve graceful draining, but let restart-on-failure supervisors
     // distinguish lost authority from an operator-requested shutdown.
     if let Ok(reason) = failure.try_recv() {
@@ -1211,9 +1239,19 @@ async fn run_queen(path: &Path) -> Result<()> {
 
 async fn enroll_drone(path: &Path, name: &str) -> Result<()> {
     let cfg = QueenConfig::load(path)?;
-    let store = open_store(&cfg).await?;
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let one_time_code = admin::enroll_drone(&store, name, now).await?;
+    let one_time_code = if shared_leadership(&cfg) {
+        let request = borg::admin_socket::AdminRequest::EnrollDrone {
+            name: name.to_owned(),
+        };
+        match admin_request(&cfg, &request).await? {
+            borg::admin_socket::AdminReply::Token(token) => token,
+            reply => bail!("unexpected reply from the Queen: {reply:?}"),
+        }
+    } else {
+        let store = open_store(&cfg).await?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        admin::enroll_drone(&store, name, now).await?
+    };
     eprintln!("Enrolled drone {name}. The token is shown once; the queen stores only its hash.");
     // stdout carries the token and nothing else.
     println!("{one_time_code}");
@@ -1315,12 +1353,24 @@ async fn enroll_client(path: &Path, name: &str, max_scope: borg::classes::Scope)
         );
     }
     let cfg = QueenConfig::load(path)?;
-    let store = open_store(&cfg).await?;
-    let token = enroll::new_token();
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    store
-        .enroll_client_scoped(name, &enroll::hash_token(&token), max_scope, now)
-        .await?;
+    let token = if shared_leadership(&cfg) {
+        let request = borg::admin_socket::AdminRequest::EnrollClient {
+            name: name.to_owned(),
+            max_scope,
+        };
+        match admin_request(&cfg, &request).await? {
+            borg::admin_socket::AdminReply::Token(token) => token,
+            reply => bail!("unexpected reply from the Queen: {reply:?}"),
+        }
+    } else {
+        let store = open_store(&cfg).await?;
+        let token = enroll::new_token();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        store
+            .enroll_client_scoped(name, &enroll::hash_token(&token), max_scope, now)
+            .await?;
+        token
+    };
     eprintln!("Enrolled client {name}. The token is shown once; the queen stores only its hash.");
     println!("{token}");
     Ok(())
@@ -1469,8 +1519,16 @@ async fn queen_drone_admin(command: QueenDroneCommand) -> Result<()> {
         }
         QueenDroneCommand::Remove { config, name } => {
             let cfg = QueenConfig::load(&config.config)?;
-            let store = open_store(&cfg).await?;
-            let expired = admin::remove_drone(&store, &name).await?;
+            let expired = if shared_leadership(&cfg) {
+                let request = borg::admin_socket::AdminRequest::RemoveDrone { name: name.clone() };
+                match admin_request(&cfg, &request).await? {
+                    borg::admin_socket::AdminReply::Removed(expired) => expired,
+                    reply => bail!("unexpected reply from the Queen: {reply:?}"),
+                }
+            } else {
+                let store = open_store(&cfg).await?;
+                admin::remove_drone(&store, &name).await?
+            };
             println!(
                 "removed drone {name}; its token no longer works; {expired} unfinished lease(s) dropped"
             );
@@ -1693,8 +1751,18 @@ async fn dispatch(command: Command) -> Result<()> {
                 } => set_quarantine(&config.config, &name, Some(&reason)).await,
                 QueenCommand::RevokeClient { config, name } => {
                     let cfg = QueenConfig::load(&config.config)?;
-                    let store = open_store(&cfg).await?;
-                    if !borg::client_registration::revoke(&store, &name).await? {
+                    let revoked = if shared_leadership(&cfg) {
+                        let request =
+                            borg::admin_socket::AdminRequest::RevokeClient { name: name.clone() };
+                        match admin_request(&cfg, &request).await? {
+                            borg::admin_socket::AdminReply::Revoked(revoked) => revoked,
+                            reply => bail!("unexpected reply from the Queen: {reply:?}"),
+                        }
+                    } else {
+                        let store = open_store(&cfg).await?;
+                        borg::client_registration::revoke(&store, &name).await?
+                    };
+                    if !revoked {
                         bail!("temporary client not found; legacy clients are unchanged");
                     }
                     eprintln!("Revoked temporary client {name}; accepted work is not cancelled");
@@ -1707,15 +1775,23 @@ async fn dispatch(command: Command) -> Result<()> {
                 } => {
                     let request = borg::client_registration::read_request(&request_file)?;
                     let cfg = QueenConfig::load(&config.config)?;
-                    let store = open_store(&cfg).await?;
-                    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                    let expires =
+                    let name = request.name.clone();
+                    let expires = if shared_leadership(&cfg) {
+                        let request = borg::admin_socket::AdminRequest::ApproveClient {
+                            request,
+                            lifetime_secs,
+                        };
+                        match admin_request(&cfg, &request).await? {
+                            borg::admin_socket::AdminReply::Approved(expires) => expires,
+                            reply => bail!("unexpected reply from the Queen: {reply:?}"),
+                        }
+                    } else {
+                        let store = open_store(&cfg).await?;
+                        let now = time::OffsetDateTime::now_utc().unix_timestamp();
                         borg::client_registration::approve(&store, &request, lifetime_secs, now)
-                            .await?;
-                    eprintln!(
-                        "Approved PR client {} until Unix timestamp {expires}",
-                        request.name
-                    );
+                            .await?
+                    };
+                    eprintln!("Approved PR client {name} until Unix timestamp {expires}");
                     Ok(())
                 }
                 QueenCommand::EnrollClient {

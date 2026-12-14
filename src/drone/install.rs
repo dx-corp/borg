@@ -274,6 +274,25 @@ pub fn render_launchd_plist(
     )
 }
 
+const DOCKER_HEAL_PATH_UNIT: &str = "borg-docker-heal.path";
+const DOCKER_HEAL_SERVICE_UNIT: &str = "borg-docker-heal.service";
+
+/// systemd path unit: restarts Docker when the drone writes a heal request
+/// (`drone::invariants::DockerHeal`).
+pub fn render_docker_heal_path_unit(request: &Path) -> String {
+    format!(
+        "[Unit]\nDescription=borg drone Docker restart requests\n\n[Path]\nPathChanged={}\nUnit={DOCKER_HEAL_SERVICE_UNIT}\n\n[Install]\nWantedBy=multi-user.target\n",
+        request.display()
+    )
+}
+
+/// The privileged one-shot that restarts Docker: one fixed command, nothing
+/// read from the request, and at most two starts per hour whatever the drone
+/// writes.
+pub fn render_docker_heal_service_unit() -> String {
+    "[Unit]\nDescription=borg drone Docker restart\nStartLimitIntervalSec=3600\nStartLimitBurst=2\n\n[Service]\nType=oneshot\nUser=root\nExecStart=/bin/systemctl restart docker.service\nTimeoutStartSec=300\n".to_owned()
+}
+
 const UPDATE_PATH_UNIT: &str = "borg-update.path";
 const UPDATE_SERVICE_UNIT: &str = "borg-update.service";
 const UPDATE_LAUNCHD_LABEL: &str = "org.borg.update";
@@ -392,17 +411,30 @@ impl Installer<'_> {
                     0o644,
                     None,
                 )?;
+                let heal_request =
+                    crate::drone::invariants::docker_heal_request_path(&self.layout.data);
+                changed |= self.write_file(
+                    &dir.join(DOCKER_HEAL_PATH_UNIT),
+                    render_docker_heal_path_unit(&heal_request).as_bytes(),
+                    0o644,
+                    None,
+                )?;
+                changed |= self.write_file(
+                    &dir.join(DOCKER_HEAL_SERVICE_UNIT),
+                    render_docker_heal_service_unit().as_bytes(),
+                    0o644,
+                    None,
+                )?;
                 if !self.opts.dry_run {
                     if changed {
                         self.must("systemctl", &["daemon-reload"])?;
                         self.note("ran", "systemctl daemon-reload");
                     }
-                    if !self.cmd("systemctl", &["is-enabled", "--quiet", UPDATE_PATH_UNIT])? {
-                        self.must("systemctl", &["enable", "--now", UPDATE_PATH_UNIT])?;
-                        self.note(
-                            "ran",
-                            format_args!("systemctl enable --now {UPDATE_PATH_UNIT}"),
-                        );
+                    for unit in [UPDATE_PATH_UNIT, DOCKER_HEAL_PATH_UNIT] {
+                        if !self.cmd("systemctl", &["is-enabled", "--quiet", unit])? {
+                            self.must("systemctl", &["enable", "--now", unit])?;
+                            self.note("ran", format_args!("systemctl enable --now {unit}"));
+                        }
                     }
                 }
             }
@@ -1120,6 +1152,20 @@ mod tests {
 
     fn tarball_bytes() -> Vec<u8> {
         b"fake runner tarball".to_vec()
+    }
+
+    #[test]
+    fn the_docker_heal_units_watch_the_drone_request_and_run_one_fixed_restart() {
+        let request =
+            crate::drone::invariants::docker_heal_request_path(Path::new("/var/lib/borg"));
+        let path = render_docker_heal_path_unit(&request);
+        assert!(path.contains("PathChanged=/var/lib/borg/docker-heal-request\n"));
+        assert!(path.contains(&format!("Unit={DOCKER_HEAL_SERVICE_UNIT}\n")));
+        let service = render_docker_heal_service_unit();
+        assert!(service.contains("User=root\n"));
+        assert!(service.contains("ExecStart=/bin/systemctl restart docker.service\n"));
+        // systemd itself bounds how often a drone can restart Docker.
+        assert!(service.contains("StartLimitBurst=2\n"));
     }
 
     struct Env {

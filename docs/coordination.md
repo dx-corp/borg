@@ -167,6 +167,14 @@ enable shared leadership. A new leader loads and validates the object before
 it accepts heartbeats or allocates. If the object is missing, unreadable or
 invalid, the Queen remains unready and fails closed.
 
+With shared leadership, the credential commands (`borg queen enroll`,
+`borg queen drone remove`, `borg queen enroll-client`, `borg queen
+approve-client` and `borg queen revoke-client`) are applied by the running
+Queen daemon, which holds the only authority writer. The daemon serves them on
+the owner-only Unix socket `<db_path>.admin.sock`; run the command on the
+active Queen's host as the Queen's user. A follower answers that it is not the
+active leader and changes nothing.
+
 ## Merge-queue side
 
 Borg does not decide what to run; the repository's CI and merge queue do.
