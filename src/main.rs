@@ -185,6 +185,9 @@ struct RunArgs {
     /// Queen base URL. Without it the command simply runs here.
     #[arg(long, env = "BORG_QUEEN")]
     queen: Option<String>,
+    /// Additional configured Queen endpoints allowed as 307 redirect targets.
+    #[arg(long = "queen-url", env = "BORG_QUEEN_URLS", value_delimiter = ',')]
+    queen_urls: Vec<String>,
     /// File holding the client token (from `borg queen enroll-client`).
     /// Default: BORG_CLIENT_TOKEN, else ~/.config/borg/client-token.
     #[arg(long, env = "BORG_CLIENT_TOKEN_FILE")]
@@ -302,6 +305,9 @@ struct QueenCtlArgs {
     /// Queen base URL. Default: `http://<listen>` from --config.
     #[arg(long, env = "BORG_QUEEN")]
     queen: Option<String>,
+    /// Additional configured Queen endpoints allowed as 307 redirect targets.
+    #[arg(long = "queen-url", env = "BORG_QUEEN_URLS", value_delimiter = ',')]
+    queen_urls: Vec<String>,
     /// The queen's config, for its URL and `control.token_path` when --queen
     /// or --token-file are not given (on the queen host).
     #[arg(
@@ -420,6 +426,20 @@ async fn queen_ctl(a: QueenCtlArgs) -> Result<()> {
         (None, Some(c)) => format!("http://{}", c.listen),
         (None, None) => bail!("give --queen"),
     };
+    let mut queen_urls = vec![base.clone()];
+    if let Some(advertise_url) = cfg
+        .as_ref()
+        .and_then(|config| config.leadership.as_ref())
+        .and_then(|leadership| leadership.advertise_url.as_ref())
+        && !queen_urls.contains(advertise_url)
+    {
+        queen_urls.push(advertise_url.clone());
+    }
+    for url in &a.queen_urls {
+        if !queen_urls.contains(url) {
+            queen_urls.push(url.clone());
+        }
+    }
     let token = if let Some(p) = &a.token_file {
         borg::control::load_token(p).map_err(|e| anyhow::anyhow!(e))?
     } else if let Ok(t) = std::env::var("BORG_CONTROL_TOKEN") {
@@ -444,15 +464,24 @@ async fn queen_ctl(a: QueenCtlArgs) -> Result<()> {
     });
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let send = |req: reqwest::RequestBuilder| async move {
-        let resp = req.bearer_auth(&token).send().await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            bail!("queen answered {status}: {body}");
+    let send = |req: reqwest::RequestBuilder| {
+        let http = &http;
+        let token = &token;
+        let queen_urls = &queen_urls;
+        async move {
+            let resp =
+                borg::queen_redirect::send_to_queen(http, req.bearer_auth(token), queen_urls)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            if !status.is_success() {
+                bail!("queen answered {status}: {body}");
+            }
+            serde_json::from_str::<serde_json::Value>(&body).context("decode queen response")
         }
-        serde_json::from_str::<serde_json::Value>(&body).context("decode queen response")
     };
     let write =
         |w: borg::control::BurstWrite| http.post(format!("{base}/v1/control/burst")).json(&w);
@@ -1475,6 +1504,7 @@ async fn run_command(a: RunArgs) -> u8 {
             .and_then(|_| client_token(a.token_file.as_deref()))
             .map(borg::secret::Secret::new),
         queen: a.queen,
+        queen_urls: a.queen_urls,
         dir,
         tree: match (a.index, a.tree) {
             (_, Some(t)) => borg::run::TreeSource::Explicit(t),

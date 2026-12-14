@@ -582,6 +582,10 @@ async fn heartbeat(
     headers: HeaderMap,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
+    let epoch = queen.leadership_epoch();
+    if !queen.is_leader_epoch(epoch) {
+        return Err(ApiError::Unavailable);
+    }
     let drone = authenticate(&queen, &headers).await?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let store = queen.store();
@@ -753,8 +757,11 @@ async fn heartbeat(
         },
         None => None,
     };
+    if !queen.is_leader_epoch(epoch) {
+        return Err(ApiError::Unavailable);
+    }
     Ok(Json(HeartbeatResponse {
-        epoch: queen.leadership_epoch(),
+        epoch,
         min_free_disk_bytes: queen.config().env_contract.min_cache_dir_free_bytes,
         reclaim_floor_bytes: req.takes_leases.unwrap_or(req.accepting).then(|| {
             let cfg = queen.config();

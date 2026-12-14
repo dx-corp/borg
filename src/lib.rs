@@ -43,6 +43,7 @@ pub mod preempt;
 pub mod probe;
 pub mod profile;
 pub mod queen;
+pub mod queen_redirect;
 pub mod reclaim;
 pub mod requeue;
 pub mod rollout;

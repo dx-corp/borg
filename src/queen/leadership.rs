@@ -23,6 +23,10 @@ impl SharedRoleView {
         self.status.role == "leader" && self.lease_expires_at.is_some_and(|expires| now < expires)
     }
 
+    fn holds_epoch_at(&self, epoch: u64, now: i64) -> bool {
+        self.status.epoch == epoch && self.is_leader_at(now)
+    }
+
     fn status_at(&self, now: i64) -> LeadershipStatus {
         let mut status = self.status.clone();
         if status.role == "leader" && !self.is_leader_at(now) {
@@ -121,6 +125,17 @@ impl Queen {
             .is_none_or(crate::local_lead::LocalLeader::is_current)
     }
 
+    pub fn is_leader_epoch(&self, epoch: u64) -> bool {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if let Some(shared) = &self.shared_leadership {
+            return shared
+                .role
+                .read()
+                .is_ok_and(|current| current.holds_epoch_at(epoch, now));
+        }
+        self.is_leader() && self.leadership_epoch() == epoch
+    }
+
     pub fn shared_leadership_enabled(&self) -> bool {
         self.shared_leadership.is_some()
     }
@@ -172,5 +187,31 @@ mod tests {
         assert!(!view.is_leader_at(100));
         assert_eq!(view.status_at(100).role, "follower");
         assert_eq!(view.status_at(100).leader, None);
+    }
+
+    #[test]
+    fn former_leader_cannot_complete_work_under_a_successor_epoch() {
+        let leader = SharedRoleView {
+            status: LeadershipStatus {
+                role: "leader",
+                leader: Some("https://queen.example.test".into()),
+                epoch: 7,
+            },
+            leader_url: Some("https://queen.example.test".into()),
+            lease_expires_at: Some(100),
+        };
+        let successor = SharedRoleView {
+            status: LeadershipStatus {
+                role: "follower",
+                leader: Some("https://successor.example.test".into()),
+                epoch: 8,
+            },
+            leader_url: Some("https://successor.example.test".into()),
+            lease_expires_at: None,
+        };
+
+        assert!(leader.holds_epoch_at(7, 99));
+        assert!(!successor.holds_epoch_at(7, 99));
+        assert!(!leader.holds_epoch_at(7, 100));
     }
 }

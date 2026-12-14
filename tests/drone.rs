@@ -1917,6 +1917,7 @@ async fn six_identical_cargo_checks_of_one_working_tree_compile_once() {
     let profile = borg::cargo_shim::profile_env(|_| None);
     let opts = borg::run::RunOptions {
         queen: Some(u.rig.h.url.clone()),
+        queen_urls: Vec::new(),
         token: Some(Secret::new(u.client.clone())),
         dir: snap.root.clone(),
         tree: borg::run::TreeSource::Explicit(snap.tree.clone()),

@@ -242,6 +242,28 @@ async fn fake_queen(mode: Mode) -> (String, Shared) {
     (url, f)
 }
 
+async fn redirect_to_leader(
+    State(leader): State<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let location = format!("{leader}{}", request.uri());
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(axum::http::header::LOCATION, location)
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+async fn redirecting_queen(leader: &str) -> String {
+    let app = Router::new()
+        .fallback(redirect_to_leader)
+        .with_state(leader.to_owned());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
 fn borg_bin() -> PathBuf {
     option_env!("CARGO_BIN_EXE_borg")
         .map(PathBuf::from)
@@ -318,6 +340,7 @@ fn opts(r: &Repo, queen: Option<String>, marker: &str) -> RunOptions {
             .as_ref()
             .map(|_| borg::secret::Secret::new("borg_client")),
         queen,
+        queen_urls: Vec::new(),
         dir: r.dir.clone(),
         tree: TreeSource::Head,
         repo: Some("example-org/app".into()),
@@ -338,6 +361,24 @@ fn opts(r: &Repo, queen: Option<String>, marker: &str) -> RunOptions {
 
 fn marker(r: &Repo) -> String {
     r.dir.join("ran-locally").display().to_string()
+}
+
+#[tokio::test]
+async fn remote_run_follows_only_a_configured_queen_redirect() {
+    let r = repo();
+    let (leader, fake) = fake_queen(Mode::Run).await;
+    let follower = redirecting_queen(&leader).await;
+    let mut o = opts(&r, Some(follower), &marker(&r));
+    o.remote_only = true;
+    o.wait_secs = 0;
+
+    assert_eq!(run(&o, &mut Vec::new()).await, 125);
+    assert!(fake.submitted.lock().unwrap().is_empty());
+
+    o.queen_urls.push(leader);
+    assert_eq!(run(&o, &mut Vec::new()).await, 3);
+    assert_eq!(fake.submitted.lock().unwrap().len(), 1);
+    assert!(!Path::new(&marker(&r)).exists());
 }
 
 #[test]

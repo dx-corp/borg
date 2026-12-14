@@ -698,8 +698,12 @@ impl Harness {
     }
 
     pub async fn start_follower(leader_url: &str) -> Self {
+        Self::start_follower_with(json!({}), leader_url).await
+    }
+
+    pub async fn start_follower_with(extra: Value, leader_url: &str) -> Self {
         Self::start_with_store_role(
-            json!({}),
+            extra,
             borg::tailnet::StaticIdentities::default(),
             Store::open_in_memory().await.unwrap(),
             Some(leader_url.to_owned()),

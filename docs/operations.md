@@ -475,8 +475,11 @@ the command locally, so wrappers can call it unconditionally.
 
 * Environment: `BORG_QUEEN` (queen URL), `BORG_CLIENT_TOKEN` or
   `BORG_CLIENT_TOKEN_FILE` (default `~/.config/borg/client-token`; the token comes
-  from `borg queen enroll-client`), `BORG_RUN_WAIT_SECS`, `BORG_PUBLISH`,
-  `BORG_TOOLCHAIN`.
+  from `borg queen enroll-client`), `BORG_QUEEN_URLS` (comma-separated additional
+  Queen URLs trusted for follower redirects), `BORG_RUN_WAIT_SECS`, `BORG_PUBLISH`,
+  `BORG_TOOLCHAIN`. The equivalent repeated CLI option is `--queen-url`.
+  Bearer-authenticated requests follow one 307 only when its target matches a
+  configured Queen URL.
 * The tree is `HEAD^{tree}` by default, `git write-tree` of the index with
   `--index` (pre-commit hooks), or `--tree <sha>`. The unit's identity is the repo,
   tree, argv, platform and toolchain, so an identical command that already passed
@@ -2092,7 +2095,9 @@ On the queen host it reads the URL (`listen`) and `control.token_path` from
 `--token-file` (or `BORG_CONTROL_TOKEN_FILE`, or the token in
 `BORG_CONTROL_TOKEN`). The actor defaults to `$USER@<hostname>`; set
 `--actor` (or `BORG_ACTOR`) to name an agent or a person. `--json` prints the
-raw response.
+raw response. When a follower redirects to a different Queen, configure that
+endpoint with `--queen-url` or `BORG_QUEEN_URLS`; bearer credentials are not sent
+to other redirect targets.
 
 ### Deploy-trust drone
 

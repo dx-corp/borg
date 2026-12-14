@@ -30,10 +30,7 @@ use crate::allocator::{
     free_slots, max_slots, uncovered_demand,
 };
 use crate::bid::{ClassPressure, ScoreWeights};
-use crate::burst::{
-    Action as BurstAction, BurstSettings, BurstState, BurstView, BurstVm,
-    Decision as BurstDecision, ObservedDrone, ZONE_COOLDOWN_SECS,
-};
+use crate::burst::BurstView;
 use crate::classes::{Class, Scope};
 use crate::config::{QueenConfig, StandbySettings};
 use crate::envcontract::{
@@ -41,7 +38,7 @@ use crate::envcontract::{
     merge_blocked_classes,
 };
 use crate::explain::{MAX_HISTORY, PlacementKind, PlacementOutcome, PlacementRecord};
-use crate::gce::{GceClient, GceError, SECRET_METADATA_KEYS, VmSpec};
+use crate::gce::GceClient;
 use crate::github::{GithubClient, GithubError, QueuedJob, Runner, WorkflowJob};
 use crate::health::{DroneHealth, DroneInfo, Outcome, OutcomeKind, evaluate};
 use crate::homeostasis::{Controller, KeyInput, KeyReport};
@@ -126,15 +123,6 @@ pub struct Snapshot {
     /// Cost-aware placement: running totals of where grants went and, in
     /// dry-run, where they would have gone.
     pub(crate) placement: crate::placement::PlacementView,
-}
-
-/// The burst rule's memory and the fleet it made (simulated in dry-run,
-/// loaded from the store once when live).
-#[derive(Debug, Default)]
-struct BurstSim {
-    state: BurstState,
-    vms: Vec<BurstVm>,
-    loaded: bool,
 }
 
 /// What the fleet watch remembers between passes.
@@ -656,18 +644,26 @@ impl Queen {
 
     /// One reconciliation pass.
     pub async fn tick(&self, now: OffsetDateTime) -> Result<(), QueenError> {
-        if !self.is_leader() {
+        let epoch = self.leadership_epoch();
+        if !self.is_leader_epoch(epoch) {
+            self.write_follower_health(now.unix_timestamp()).await;
             return Ok(());
         }
         if authority::record_unready_tick(self, now) {
             return Ok(());
         }
         let _serial = self.tick_lock.lock().await;
+        if !self.is_leader_epoch(epoch) {
+            return Ok(());
+        }
         let now_ts = now.unix_timestamp();
         *self.tick_started.lock().expect("tick start lock") =
             Some((now_ts, std::time::Instant::now()));
 
         let runners = self.github.list_runners().await?;
+        if !self.is_leader_epoch(epoch) {
+            return Ok(());
+        }
         let prefix = self.runner_prefix();
         let ours: HashMap<&str, &Runner> = runners
             .iter()
@@ -680,8 +676,14 @@ impl Queen {
             let mut w = self.watch.lock().expect("fleet watch lock");
             offline_static_runners(&runners, &prefix, now_ts, &mut w.offline_since)
         };
-        let mut active = self.reconcile(&ours, now_ts).await?;
-        self.reap(&ours, &active).await;
+        let mut active = self.reconcile(&ours, now_ts, epoch).await?;
+        if !self.is_leader_epoch(epoch) {
+            return Ok(());
+        }
+        self.reap(&ours, &active, epoch).await;
+        if !self.is_leader_epoch(epoch) {
+            return Ok(());
+        }
 
         let mut jobs = Vec::new();
         let mut observed = Vec::new();
@@ -693,9 +695,15 @@ impl Queen {
                 observed.push((repo.as_str(), job));
             }
         }
+        if !self.is_leader_epoch(epoch) {
+            return Ok(());
+        }
         let (queue, demand, queue_ages, queued_families) = self.summarize(&jobs, now);
-        self.release_idle_pending(&ours, &mut active, &demand, now)
+        self.release_idle_pending(&ours, &mut active, &demand, now, epoch)
             .await?;
+        if !self.is_leader_epoch(epoch) {
+            return Ok(());
+        }
 
         if let Err(e) = self.assess_health(now_ts).await {
             tracing::warn!("health assessment failed: {e}");
@@ -707,7 +715,7 @@ impl Queen {
             tracing::warn!("rollout pass failed: {e}");
         }
         let profiles = self.profiles(now_ts).await;
-        if let Err(e) = self.expire_drones(now_ts).await {
+        if let Err(e) = self.expire_drones(now_ts, epoch).await {
             tracing::warn!("drone expiry failed: {e}");
         }
         let drone_rows = self.store.drones().await?;
@@ -1037,7 +1045,7 @@ impl Queen {
                 .get(&grant.drone_id)
                 .map_or(&[][..], Vec::as_slice);
             let labels = jit_labels(&cap.os, &cap.arch, extra, &grant.labels);
-            self.check_mint_authority()?;
+            self.check_mint_authority(epoch)?;
             let minted = match self
                 .github
                 .mint_jit_runner(
@@ -1055,6 +1063,10 @@ impl Queen {
                     break;
                 }
             };
+            if !self.is_leader_epoch(epoch) {
+                lease_error = Some(crate::store::StoreError::AuthorityNotReady);
+                break;
+            }
             let row = LeaseRow {
                 id: lease_id,
                 drone: grant.drone_id.clone(),
@@ -1075,7 +1087,9 @@ impl Queen {
             let minted_at = OffsetDateTime::now_utc().unix_timestamp();
             if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
                 // Do not leave an unowned registration behind.
-                let _ = self.github.delete_runner(minted.runner_id).await;
+                if self.is_leader_epoch(epoch) {
+                    let _ = self.github.delete_runner(minted.runner_id).await;
+                }
                 lease_error = Some(e);
                 break;
             }
@@ -1107,7 +1121,7 @@ impl Queen {
         // four creates could publish grants already past their startup window.
         let burst = self
             .burst_pass(
-                now_ts,
+                BurstTick { epoch, now: now_ts },
                 &drone_rows,
                 &held_after,
                 &burst_unmet,
@@ -1136,6 +1150,9 @@ impl Queen {
             .await;
         if let Some(e) = lease_error {
             return Err(e.into());
+        }
+        if !self.is_leader_epoch(epoch) {
+            return Ok(());
         }
 
         let (promote, held) = (&allocation.promote, &runner_input.leases);
@@ -1174,17 +1191,24 @@ impl Queen {
         );
         let mut freed: Vec<Class> = Vec::new();
         for (id, for_class) in &yielded {
+            if !self.is_leader_epoch(epoch) {
+                return Ok(());
+            }
             let Some(l) = active.iter().find(|l| &l.id == id) else {
                 continue;
             };
             // A heartbeat may have started it since the runner list was read.
             if self.store.expire_standby(id, now_ts).await? {
+                if !self.is_leader_epoch(epoch) {
+                    return Ok(());
+                }
                 tracing::info!(
                     "ending {} standby {id} on {}: {for_class} deploy work needs its room",
                     l.class,
                     l.drone
                 );
                 if let Some(r) = ours.get(l.runner_name.as_str())
+                    && self.is_leader_epoch(epoch)
                     && let Err(e) = self.github.delete_runner(r.id).await
                 {
                     tracing::warn!("delete runner {} failed: {e}", r.name);
@@ -1211,6 +1235,7 @@ impl Queen {
             let held = held_after;
             mint_error = self
                 .top_up_standby(
+                    epoch,
                     st,
                     &StandbyView {
                         active: &standby_active,
@@ -1351,6 +1376,7 @@ impl Queen {
     /// surface in the snapshot; store failures abort the tick like grants do.
     async fn top_up_standby(
         &self,
+        epoch: u64,
         st: &StandbySettings,
         view: &StandbyView<'_>,
         mut held: Vec<ActiveLease>,
@@ -1393,7 +1419,7 @@ impl Queen {
                         extra,
                         &self.cfg.classes.runner_labels(class, Scope::Deploy),
                     );
-                    self.check_mint_authority()?;
+                    self.check_mint_authority(epoch)?;
                     let minted = match self
                         .github
                         .mint_jit_runner(
@@ -1407,6 +1433,9 @@ impl Queen {
                         Ok(m) => m,
                         Err(e) => return Ok(Some(e)),
                     };
+                    if !self.is_leader_epoch(epoch) {
+                        return Err(crate::store::StoreError::AuthorityNotReady.into());
+                    }
                     let row = LeaseRow {
                         id: lease_id,
                         drone: drone.id.clone(),
@@ -1423,7 +1452,9 @@ impl Queen {
                     };
                     let minted_at = OffsetDateTime::now_utc().unix_timestamp();
                     if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
-                        let _ = self.github.delete_runner(minted.runner_id).await;
+                        if self.is_leader_epoch(epoch) {
+                            let _ = self.github.delete_runner(minted.runner_id).await;
+                        }
                         return Err(e.into());
                     }
                     held.push(ActiveLease {
@@ -2241,10 +2272,14 @@ impl Queen {
         &self,
         ours: &HashMap<&str, &Runner>,
         now: i64,
+        epoch: u64,
     ) -> Result<Vec<LeaseRow>, QueenError> {
         let mut still_active = Vec::new();
         let mut drones = None;
         for mut lease in self.store.active_leases().await? {
+            if !self.is_leader_epoch(epoch) {
+                return Ok(still_active);
+            }
             let runner = ours.get(lease.runner_name.as_str());
             let overdue = now - lease.created_at > self.cfg.lease_max_secs;
             let standby = lease.state == LeaseStatus::Standby;
@@ -2254,12 +2289,16 @@ impl Queen {
                 !standby && now > lease.expires_at && runner.is_none_or(|r| r.status != "online");
             match runner {
                 _ if overdue => {
-                    self.note_unreported_end(&lease, now, &mut drones).await;
-                    self.end(&lease, runner.copied(), LeaseStatus::Expired, now)
+                    self.note_unreported_end(&lease, now, epoch, &mut drones)
+                        .await;
+                    self.end(&lease, runner.copied(), LeaseStatus::Expired, now, epoch)
                         .await?
                 }
                 Some(r) if r.busy => {
                     if matches!(lease.state, LeaseStatus::Pending | LeaseStatus::Standby) {
+                        if !self.is_leader_epoch(epoch) {
+                            return Ok(still_active);
+                        }
                         self.store
                             .set_state(&lease.id, LeaseStatus::Running, now)
                             .await?;
@@ -2271,7 +2310,11 @@ impl Queen {
                 // A standby whose registration is gone was started and has
                 // finished (or GitHub dropped it): the next tick mints another.
                 None if matches!(lease.state, LeaseStatus::Running | LeaseStatus::Standby) => {
-                    self.note_unreported_end(&lease, now, &mut drones).await;
+                    self.note_unreported_end(&lease, now, epoch, &mut drones)
+                        .await;
+                    if !self.is_leader_epoch(epoch) {
+                        return Ok(still_active);
+                    }
                     self.store
                         .set_state(&lease.id, LeaseStatus::Done, now)
                         .await?;
@@ -2279,8 +2322,9 @@ impl Queen {
                 // A running lease whose runner went offline (not busy, still
                 // registered) is ended here too: classify it like the others.
                 _ if never_came_online => {
-                    self.note_unreported_end(&lease, now, &mut drones).await;
-                    self.end(&lease, runner.copied(), LeaseStatus::Expired, now)
+                    self.note_unreported_end(&lease, now, epoch, &mut drones)
+                        .await;
+                    self.end(&lease, runner.copied(), LeaseStatus::Expired, now, epoch)
                         .await?
                 }
                 _ => still_active.push(lease),
@@ -2295,9 +2339,15 @@ impl Queen {
         runner: Option<&Runner>,
         to: LeaseStatus,
         now: i64,
+        epoch: u64,
     ) -> Result<(), QueenError> {
+        if !self.is_leader_epoch(epoch) {
+            return Ok(());
+        }
         self.store.set_state(&lease.id, to, now).await?;
-        if let Some(r) = runner {
+        if let Some(r) = runner
+            && self.is_leader_epoch(epoch)
+        {
             // Best effort: the reaper retries next tick.
             if let Err(e) = self.github.delete_runner(r.id).await {
                 tracing::warn!("delete runner {} failed: {e}", r.name);
@@ -2307,9 +2357,12 @@ impl Queen {
     }
 
     /// Delete offline `<prefix>-*` registrations that no active lease owns.
-    async fn reap(&self, ours: &HashMap<&str, &Runner>, active: &[LeaseRow]) {
+    async fn reap(&self, ours: &HashMap<&str, &Runner>, active: &[LeaseRow], epoch: u64) {
         let owned: HashSet<&str> = active.iter().map(|l| l.runner_name.as_str()).collect();
         for (name, r) in ours {
+            if !self.is_leader_epoch(epoch) {
+                return;
+            }
             if !owned.contains(name)
                 && r.status == "offline"
                 && !r.busy
@@ -2479,469 +2532,6 @@ impl Queen {
         state
     }
 
-    /// Run the burst rule on this pass. Dry-run: log what it would do as
-    /// `burst_would_<action>` health events and apply it to the simulated
-    /// fleet. Live: carry the actions out on Compute Engine and the store,
-    /// log `burst_<action>` events, and persist the VM list.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one pass: load, plan, apply, persist, log; easier to audit whole"
-    )]
-    async fn burst_pass(
-        &self,
-        now: i64,
-        rows: &[DroneRow],
-        leases: &[ActiveLease],
-        unmet: &[Unmet],
-        pinned: &[crate::burst::PinnedUnmet],
-        (idle, scope_idle): (&[ClassIdle], &[crate::allocator::ScopeIdle]),
-    ) -> Option<BurstView> {
-        let base = self.cfg.burst.as_ref()?;
-        // Overrides are read every pass, so a control write applies at the
-        // next one. Without them the rule cannot know whether an operator
-        // turned burst off, so it does nothing this pass.
-        let overrides = match self.control_overrides().await {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!("burst: read control overrides failed: {e}");
-                return None;
-            }
-        };
-        // Apply dated budget layers before control overrides. Each layer
-        // ends on its own at the first pass after `expires_at`.
-        let effective = crate::control::effective(&base.at(now), &overrides);
-        let cfg = &effective;
-        let max_run = cfg.gce.max_run_secs;
-        let live = cfg.provisions();
-        let pools = cfg.pools();
-        // Without the breaker's state the rule cannot know whether creates
-        // are allowed, so it does nothing this pass.
-        let (breakers, breaker_version) = if live {
-            match self.store.burst_breaker(&pools).await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!("burst: read circuit breaker failed: {e}");
-                    return None;
-                }
-            }
-        } else {
-            (crate::burst::Breakers::new(), 0)
-        };
-        if live && !self.lock_burst().loaded {
-            match self.store.burst_vms().await {
-                Ok(vms) => {
-                    let mut sim = self.lock_burst();
-                    sim.vms = vms;
-                    sim.loaded = true;
-                }
-                Err(e) => {
-                    tracing::warn!("burst: load VM records failed: {e}");
-                    return None;
-                }
-            }
-        }
-        let discovered = match (live, self.gce.as_ref()) {
-            (true, Some(gce)) => self.discover_burst_vms(cfg, gce, rows, now).await,
-            _ => Vec::new(),
-        };
-        let mut drones: Vec<ObservedDrone> = rows
-            .iter()
-            .filter(|d| crate::burst::pool_of(&pools, &d.name).is_some())
-            .map(|d| ObservedDrone {
-                name: d.name.clone(),
-                alive: d
-                    .last_heartbeat
-                    .is_some_and(|t| now - t <= self.cfg.drone_stale_secs),
-                // A standby is an unstarted warm runner: it runs nothing, and
-                // the queen tops every deploy-serving drone up with one, so
-                // counting it kept the GCP deploy drones from ever going idle
-                // (three n2d-standard-16 held all day on 2026-12-05). Deleting
-                // a drone ends its standbys with it (`remove_drone`).
-                leases: u32::try_from(
-                    leases
-                        .iter()
-                        .filter(|l| l.drone_id == d.name && l.state != LeaseState::Standby)
-                        .count(),
-                )
-                .unwrap_or(u32::MAX),
-            })
-            .collect();
-        let (plan, before, mut vms) = {
-            let mut sim = self.lock_burst();
-            let BurstSim { state, vms, .. } = &mut *sim;
-            crate::burst::prune(vms, max_run, now);
-            let held = rows.iter().filter(|r| r.quarantined);
-            let held =
-                held.filter_map(|r| Some((r.name.as_str(), r.quarantine_reason.as_deref()?)));
-            crate::burst::adopt_interrupted_drains(vms, held, now);
-            let before = vms.clone();
-            if live {
-                for vm in vms
-                    .iter_mut()
-                    .filter(|v| v.ended_at.is_none() && v.enrolled_at.is_none())
-                {
-                    vm.enrolled_at = rows
-                        .iter()
-                        .find(|r| r.name == vm.drone)
-                        .and_then(|r| r.first_heartbeat.or(r.last_heartbeat));
-                }
-            }
-            if !live {
-                // Simulated drones enroll after a typical provisioning time
-                // and never hold a lease: they serve no demand, so dry-run
-                // spend is the most the rule would allow, not what real
-                // drones would cost.
-                drones.extend(
-                    vms.iter()
-                        .filter(|v| v.ended_at.is_none() && !rows.iter().any(|r| r.name == v.drone))
-                        .map(|v| ObservedDrone {
-                            name: v.drone.clone(),
-                            alive: now - v.created_at >= crate::burst::SIMULATED_PROVISION_SECS,
-                            leases: 0,
-                        }),
-                );
-            }
-            let plan = crate::burst::plan(
-                cfg,
-                state,
-                &crate::burst::Observed {
-                    now,
-                    unmet,
-                    pinned,
-                    idle,
-                    scope_idle,
-                    drones: &drones,
-                    vms,
-                    breakers: live.then_some(&breakers),
-                },
-            );
-            (plan, before, vms.clone())
-        };
-        let (decisions, failed_zones) = if live {
-            let (applied, failed) = self
-                .apply_burst_live(cfg, &mut vms, &plan.actions, rows, now)
-                .await;
-            (discovered.into_iter().chain(applied).collect(), failed)
-        } else {
-            (
-                crate::burst::apply_simulated(cfg, &mut vms, &plan.actions, now),
-                Vec::new(),
-            )
-        };
-        let view = {
-            let mut sim = self.lock_burst();
-            for (pool, zone) in &failed_zones {
-                sim.state.cool_zone(pool, zone, now + ZONE_COOLDOWN_SECS);
-            }
-            sim.state.count(now, plan.outcome);
-            for d in &decisions {
-                sim.state.record(d.clone());
-            }
-            sim.vms.clone_from(&vms);
-            crate::burst::view(cfg, &sim.state, &vms, &plan, now)
-        };
-        if live {
-            self.burst_breaker_pass(cfg, (breakers, breaker_version), &before, &vms, now)
-                .await;
-        }
-        let (prefix, mode) = if live {
-            ("burst_", "live")
-        } else {
-            ("burst_would_", "dry-run")
-        };
-        for d in decisions {
-            let event = format!("{prefix}{}", d.action);
-            let reason = format!(
-                "{} {}: {} ({mode}; weighted unmet {}, {:.1}/{} drone-hours today, {:.1}/{} this month)",
-                d.action,
-                d.drone.as_deref().unwrap_or("-"),
-                d.detail,
-                view.demand.weighted_unmet,
-                view.spend.day_hours,
-                view.budget.drone_hours_per_day,
-                view.spend.month_hours,
-                view.budget.drone_hours_per_month,
-            );
-            if d.action.ends_with("_failed") {
-                tracing::warn!("{event}: {reason}");
-            } else {
-                tracing::info!("{event}: {reason}");
-            }
-            if let Err(e) = self
-                .store
-                .record_health_event(now, "burst", &event, &reason)
-                .await
-            {
-                tracing::warn!("record {event} failed: {e}");
-            }
-        }
-        Some(view)
-    }
-
-    fn lock_burst(&self) -> std::sync::MutexGuard<'_, BurstSim> {
-        // The state is plain data; a panic mid-pass leaves it usable.
-        self.burst
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Carry burst actions out for real. Each action becomes one decision,
-    /// `<kind>` on success or `<kind>_failed` with the error; a failed action
-    /// leaves the VM record as it was, so the next pass retries it. Returns
-    /// the decisions and the pools and zones whose create failed.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one arm per action; splitting hides the shared decision shape"
-    )]
-    async fn apply_burst_live(
-        &self,
-        cfg: &BurstSettings,
-        vms: &mut Vec<BurstVm>,
-        actions: &[BurstAction],
-        rows: &[DroneRow],
-        now: i64,
-    ) -> (Vec<BurstDecision>, Vec<(String, String)>) {
-        let short = |e: &dyn std::fmt::Display| e.to_string().chars().take(300).collect::<String>();
-        let Some(gce) = self.gce.as_ref() else {
-            let d = BurstDecision::new(
-                now,
-                false,
-                "skipped",
-                None,
-                "no compute client attached".to_owned(),
-            );
-            return (vec![d], Vec::new());
-        };
-        let mut out = Vec::new();
-        let mut failed_zones = Vec::new();
-        let pools = cfg.pools();
-        for a in actions {
-            let (action, drone, detail) = match a {
-                BurstAction::Create { pool, zone } => {
-                    let Some(pool) = pools.iter().find(|p| &p.name == pool) else {
-                        continue;
-                    };
-                    let (drone, vm) = crate::burst::new_vm_names(pool, now, |n| {
-                        vms.iter().any(|v| v.drone == n) || rows.iter().any(|r| r.name == n)
-                    });
-                    let what = format!("pool {} ({})", pool.name, pool.machine_type);
-                    match self
-                        .create_burst_vm(cfg, pool, gce, vms, (&drone, &vm, zone), now)
-                        .await
-                    {
-                        Ok(None) => ("create", Some(drone), format!("{vm} in {zone}, {what}")),
-                        Ok(Some(unconfirmed)) => (
-                            "create",
-                            Some(drone),
-                            format!("{vm} in {zone}, {what}; create not confirmed: {unconfirmed}"),
-                        ),
-                        Err(e) => {
-                            failed_zones.push((pool.name.clone(), zone.clone()));
-                            ("create_failed", Some(drone), format!("{zone}, {what}: {e}"))
-                        }
-                    }
-                }
-                BurstAction::Drain { drone, why } => {
-                    let reason = format!("{}{why}", crate::burst::DRAIN_REASON_PREFIX);
-                    match self.store.set_quarantine(drone, Some(&reason)).await {
-                        Ok(_) => {
-                            crate::burst::set(vms, drone, |v| v.draining_at = Some(now));
-                            ("drain", Some(drone.clone()), (*why).to_owned())
-                        }
-                        Err(e) => ("drain_failed", Some(drone.clone()), short(&e)),
-                    }
-                }
-                BurstAction::Undrain { drone } => {
-                    match self.store.set_quarantine(drone, None).await {
-                        Ok(_) => {
-                            crate::burst::set(vms, drone, |v| v.draining_at = None);
-                            ("undrain", Some(drone.clone()), "demand returned".to_owned())
-                        }
-                        Err(e) => ("undrain_failed", Some(drone.clone()), short(&e)),
-                    }
-                }
-                BurstAction::Scrub { drone } => {
-                    let Some((zone, vm)) = vms
-                        .iter()
-                        .find(|v| &v.drone == drone)
-                        .map(|v| (v.zone.clone(), v.vm.clone()))
-                    else {
-                        continue;
-                    };
-                    match gce.scrub_metadata(&zone, &vm, &SECRET_METADATA_KEYS).await {
-                        Ok(_) => {
-                            crate::burst::set(vms, drone, |v| v.scrubbed_at = Some(now));
-                            (
-                                "scrub",
-                                Some(drone.clone()),
-                                "bootstrap secrets removed from metadata".to_owned(),
-                            )
-                        }
-                        Err(e) => ("scrub_failed", Some(drone.clone()), short(&e)),
-                    }
-                }
-                BurstAction::Delete { drone, why } => {
-                    let Some(record) = vms.iter_mut().find(|v| &v.drone == drone) else {
-                        continue;
-                    };
-                    if record.enrolled_at.is_none() && record.draining_at.is_none() {
-                        let stage = gce.bootstrap_stage(&record.zone, &record.vm).await;
-                        match stage {
-                            Ok(Some(stage)) => record.bootstrap_stage = Some(stage),
-                            Ok(None) => {
-                                record
-                                    .bootstrap_stage
-                                    .get_or_insert_with(|| "no startup marker".to_owned());
-                            }
-                            Err(GceError::Status { status, .. }) => {
-                                record.bootstrap_stage.get_or_insert_with(|| {
-                                    format!("serial read returned HTTP {status}")
-                                });
-                            }
-                            Err(_) => {
-                                record
-                                    .bootstrap_stage
-                                    .get_or_insert_with(|| "serial read unavailable".to_owned());
-                            }
-                        }
-                        if let Err(e) = self.store.save_bootstrap_stage(record).await {
-                            tracing::warn!("burst: persist bootstrap stage for {drone}: {e}");
-                        }
-                    }
-                    if record.draining_at.is_none() {
-                        match self.store.burst_heartbeat(drone).await {
-                            Ok(Some((first, last))) => {
-                                record.enrolled_at.get_or_insert(first);
-                                if now - last <= self.cfg.drone_stale_secs {
-                                    continue;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                tracing::warn!(
-                                    "burst: recheck heartbeat before deleting {drone}: {e}"
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    match gce.delete_instance(&record.zone, &record.vm).await {
-                        Ok(existed) => {
-                            record.ended_at = Some(now);
-                            crate::tskey::remove_device(cfg.gce(), drone).await;
-                            if let Err(e) = self.store.remove_drone(drone).await {
-                                tracing::warn!("burst: remove drone {drone}: {e}");
-                            }
-                            let gone = if existed { "" } else { " (VM already gone)" };
-                            ("delete", Some(drone.clone()), format!("{why}{gone}"))
-                        }
-                        Err(e) => ("delete_failed", Some(drone.clone()), short(&e)),
-                    }
-                }
-            };
-            out.push(BurstDecision::new(now, false, action, drone, detail));
-        }
-        (out, failed_zones)
-    }
-
-    /// Enroll `drone` and create its VM. Once the insert is accepted the VM
-    /// may exist, so it is recorded and persisted before the wait: a wait that
-    /// fails for any reason but a failed operation leaves the record and the
-    /// enrollment in place (`Ok(Some(why))`), and the VM is then served,
-    /// or deleted after the provisioning grace, like any other. When GCE
-    /// says the create failed, no VM exists: the enrollment is undone so the
-    /// name is free and no silent record lingers.
-    async fn create_burst_vm(
-        &self,
-        cfg: &BurstSettings,
-        pool: &crate::burst::Pool,
-        gce: &GceClient,
-        vms: &mut Vec<BurstVm>,
-        (drone, vm, zone): (&str, &str, &str),
-        now: i64,
-    ) -> Result<Option<String>, String> {
-        let short = |e: &dyn std::fmt::Display| e.to_string().chars().take(300).collect::<String>();
-        // formal: begin burst_allowance/check_allowance.create_site_guard
-        // The plan never asks for a create without an allowance; this is the
-        // last check before a VM can exist. It also checks the wall clock:
-        // `now` is the tick's start, and an allowance may end mid-tick.
-        let wall = OffsetDateTime::now_utc().unix_timestamp();
-        if let Some(why) = cfg
-            .create_refusal(now)
-            .or_else(|| cfg.create_refusal(wall.max(now)))
-        {
-            tracing::warn!("burst: refused to create {zone}/{vm}: {why}");
-            return Err(format!("refused: {why}"));
-        }
-        let g = cfg.gce();
-        let authkey = crate::tskey::mint_for_vm(g, vm).await?;
-        // Read before enrolling: with no template the queen creates nothing.
-        let (template_ref, template) = gce
-            .burst_template(g, pool.instance_template.as_deref())
-            .await?;
-        let token = crate::admin::enroll_drone(&self.store, drone, now)
-            .await
-            .map_err(|e| format!("enroll {drone}: {e}"))?;
-        let body = crate::gce::instance_body(
-            g,
-            &VmSpec {
-                vm,
-                drone,
-                pool,
-                tailscale_authkey: &authkey,
-                enroll_token: &token,
-            },
-            &template,
-        );
-        let undo = || async {
-            if let Err(e) = self.store.remove_drone(drone).await {
-                tracing::warn!("burst: undo enrollment of {drone}: {e}");
-            }
-        };
-        // The calls above took time and the insert may refresh its token: it
-        // asks a fresh clock once authenticated, right before it is sent.
-        // On the tick's clock (see `tick_clock`): its age is compared with
-        // later ticks' `now`, never with the wall clock.
-        let mut requested_at = now;
-        let admit = || {
-            requested_at = self.tick_clock(now);
-            cfg.create_refusal_on_wall_clock(now)
-        };
-        let op = match gce.insert_instance(zone, &template_ref, &body, admit).await {
-            Ok(op) => op,
-            Err(e) => {
-                undo().await;
-                return Err(short(&e));
-            }
-        };
-        // formal: end burst_allowance/check_allowance.create_site_guard
-        let record = crate::burst::new_vm(
-            drone.to_owned(),
-            vm.to_owned(),
-            zone.to_owned(),
-            requested_at,
-        );
-        if let Err(e) = self.store.record_burst_launch(&record).await {
-            tracing::warn!("burst: persist VM record of {vm}: {e}");
-        }
-        vms.push(record);
-        let Some(op) = op else {
-            return Ok(None);
-        };
-        match gce.wait_operation(zone, &op).await {
-            Ok(()) => Ok(None),
-            Err(e @ GceError::Operation(_)) => {
-                crate::burst::set(vms, drone, |v| v.ended_at = Some(requested_at));
-                undo().await;
-                Err(short(&e))
-            }
-            Err(e) => {
-                tracing::warn!("burst: create {zone}/{vm} not confirmed: {e}");
-                Ok(Some(short(&e)))
-            }
-        }
-    }
-
     pub(crate) fn class_slots(&self, drones: &[DroneState]) -> BTreeMap<Class, u32> {
         Class::ALL
             .into_iter()
@@ -2965,6 +2555,7 @@ mod authority;
 mod build;
 mod burst_discover;
 mod burst_enrollment;
+mod burst_tick;
 mod capacity_alarm;
 mod coverage;
 mod families;
@@ -2980,6 +2571,7 @@ mod tick_clock;
 #[cfg(test)]
 use admission::pressure_window_mean;
 pub use build::QueenBuild;
+use burst_tick::{BurstSim, BurstTick};
 pub use capacity_alarm::DeployCoverage;
 pub(crate) use coverage::as_active;
 use coverage::{less_freed, placed, promotions, served_ages, standby_hosts, standbys_to_yield};

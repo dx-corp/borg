@@ -32,6 +32,7 @@ impl Queen {
         active: &mut Vec<LeaseRow>,
         demand: &[Demand],
         now: OffsetDateTime,
+        epoch: u64,
     ) -> Result<(), QueenError> {
         let now_ts = now.unix_timestamp();
         let schedule = self
@@ -51,6 +52,9 @@ impl Queen {
             self.cfg.idle_pending_release_secs,
         );
         for id in release {
+            if !self.is_leader_epoch(epoch) {
+                return Ok(());
+            }
             let Some(at) = active.iter().position(|l| l.id == id) else {
                 continue;
             };
@@ -61,6 +65,9 @@ impl Queen {
             if let Err(e) = self.github.delete_runner(r.id).await {
                 tracing::warn!("release idle runner {} failed: {e}", r.name);
                 continue;
+            }
+            if !self.is_leader_epoch(epoch) {
+                return Ok(());
             }
             tracing::info!(
                 "releasing idle {} {} lease {id} on {}: no queued job left for it",

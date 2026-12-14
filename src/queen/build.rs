@@ -102,13 +102,28 @@ impl Queen {
     /// `health_file` once any drone has heartbeated to this process (so a
     /// queen that ticks but that no drone reaches is not healthy).
     pub(super) async fn write_health(&self, drones: &[crate::store::DroneRow], now: i64) {
+        let healthy = self.build.as_ref().is_some_and(|build| {
+            drones
+                .iter()
+                .any(|d| d.last_heartbeat.is_some_and(|t| t >= build.started_at))
+        });
+        self.write_health_record(healthy, now).await;
+    }
+
+    /// A follower has no direct drone heartbeats; its healthy state is a known,
+    /// live leader that can receive the requests it redirects.
+    pub(super) async fn write_follower_health(&self, now: i64) {
+        let healthy = self.shared_leadership_enabled()
+            && !self.is_leader()
+            && self.follower_leader_url().is_some();
+        self.write_health_record(healthy, now).await;
+    }
+
+    async fn write_health_record(&self, healthy: bool, now: i64) {
         let (Some(path), Some(build)) = (self.cfg.health_file.clone(), self.build.clone()) else {
             return;
         };
-        if !drones
-            .iter()
-            .any(|d| d.last_heartbeat.is_some_and(|t| t >= build.started_at))
-        {
+        if !healthy {
             return;
         }
         let record = crate::update::health::HealthRecord {

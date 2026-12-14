@@ -8,8 +8,8 @@ impl Queen {
         self
     }
 
-    pub(super) fn check_mint_authority(&self) -> Result<(), crate::store::StoreError> {
-        if self.shared_leadership.is_some() && !self.is_leader() {
+    pub(super) fn check_mint_authority(&self, epoch: u64) -> Result<(), crate::store::StoreError> {
+        if !self.is_leader_epoch(epoch) {
             return Err(crate::store::StoreError::AuthorityNotReady);
         }
         if self

@@ -249,27 +249,20 @@ impl QueenClient {
         request: impl Fn(&str) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ClientError> {
         let index = self.current.load(Ordering::Acquire) % self.queen_urls.len();
-        let response = request(&self.queen_urls[index]).send().await?;
-        if response.status() != reqwest::StatusCode::TEMPORARY_REDIRECT {
-            return Ok(response);
-        }
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| ClientError::Redirect("missing Location header".to_owned()))?;
-        let target = self
-            .queen_index(location)
-            .ok_or_else(|| ClientError::Redirect(location.to_owned()))?;
-        if target == index {
-            return Err(ClientError::Redirect(location.to_owned()));
-        }
-        self.current.store(target, Ordering::Release);
-        let response = request(&self.queen_urls[target]).send().await?;
-        if response.status() == reqwest::StatusCode::TEMPORARY_REDIRECT {
-            return Err(ClientError::Redirect(
-                "leader returned a second redirect".to_owned(),
-            ));
+        let response = crate::queen_redirect::send_to_queen(
+            &self.http,
+            request(&self.queen_urls[index]),
+            &self.queen_urls,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::queen_redirect::QueenRedirectError::Http(error) => ClientError::Http(error),
+            error => ClientError::Redirect(error.to_string()),
+        })?;
+        if let Some(target) = self.queen_index(response.url().as_str())
+            && target != index
+        {
+            self.current.store(target, Ordering::Release);
         }
         Ok(response)
     }
@@ -478,6 +471,42 @@ mod tests {
 
         follower_task.abort();
         target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_redirect_does_not_skip_the_next_configured_queen() {
+        let ok = Router::new().route(
+            "/v1/heartbeat",
+            post(|| async { Json(json!({"epoch": 3, "leases": []})) }),
+        );
+        let (reachable, reachable_task) = serve(ok).await;
+        let unreachable = "http://127.0.0.1:1".to_owned();
+        let location = format!("{unreachable}/v1/heartbeat");
+        let follower = Router::new().route(
+            "/v1/heartbeat",
+            post(move || {
+                let location = location.clone();
+                async move {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, location)],
+                    )
+                }
+            }),
+        );
+        let (follower_url, follower_task) = serve(follower).await;
+        let client = client(&[follower_url, reachable, unreachable], 1);
+
+        assert!(matches!(
+            client.heartbeat(&heartbeat()).await,
+            Err(ClientError::Http(_))
+        ));
+        assert_eq!(client.current.load(Ordering::Acquire), 1);
+        assert_eq!(client.heartbeat(&heartbeat()).await.unwrap().epoch, 3);
+        assert_eq!(client.current.load(Ordering::Acquire), 1);
+
+        follower_task.abort();
+        reachable_task.abort();
     }
 
     #[tokio::test]

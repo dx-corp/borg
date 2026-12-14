@@ -50,6 +50,8 @@ pub enum TreeSource {
 pub struct RunOptions {
     /// Queen base URL; `None` runs locally.
     pub queen: Option<String>,
+    /// Additional explicitly trusted Queen origins for follower redirects.
+    pub queen_urls: Vec<String>,
     pub token: Option<Secret>,
     pub dir: PathBuf,
     pub tree: TreeSource,
@@ -284,6 +286,7 @@ struct Remote<'a> {
     http: reqwest::Client,
     base: &'a str,
     token: &'a Secret,
+    queen_urls: Vec<String>,
 }
 
 impl Remote<'_> {
@@ -291,14 +294,24 @@ impl Remote<'_> {
         format!("{}{path}", self.base.trim_end_matches('/'))
     }
 
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        crate::queen_redirect::send_to_queen(
+            &self.http,
+            request.bearer_auth(self.token.expose()),
+            &self.queen_urls,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
     async fn cancel_created(&self, id: &str, created: bool) {
         if created {
             let _ = self
-                .http
-                .post(self.url(&format!("/v1/units/{id}/cancel")))
-                .bearer_auth(self.token.expose())
-                .timeout(Duration::from_secs(2))
-                .send()
+                .send(
+                    self.http
+                        .post(self.url(&format!("/v1/units/{id}/cancel")))
+                        .timeout(Duration::from_secs(2)),
+                )
                 .await;
         }
     }
@@ -318,12 +331,12 @@ async fn upload_bundle(q: &Remote<'_>, dir: &Path, tree: &str, unit: &str) -> Re
         .map_err(|e| format!("bundling failed ({e})"))?
         .map_err(|e| format!("bundling the tree failed ({e})"))?;
     let resp = q
-        .http
-        .put(q.url(&format!("/v1/units/{unit}/bundle")))
-        .bearer_auth(q.token.expose())
-        .timeout(Duration::from_secs(120))
-        .body(bundle)
-        .send()
+        .send(
+            q.http
+                .put(q.url(&format!("/v1/units/{unit}/bundle")))
+                .timeout(Duration::from_secs(120))
+                .body(bundle),
+        )
         .await
         .map_err(|e| format!("uploading the bundle failed ({e})"))?;
     if resp.status().is_success() {
@@ -378,18 +391,18 @@ struct UnitStatus {
 }
 
 async fn unit_status(q: &Remote<'_>, id: &str) -> Result<UnitStatus, String> {
-    q.http
-        .get(q.url(&format!("/v1/units/{id}")))
-        .bearer_auth(q.token.expose())
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("cannot read unit metadata ({e})"))?
-        .error_for_status()
-        .map_err(|e| format!("cannot read unit metadata ({e})"))?
-        .json()
-        .await
-        .map_err(|e| format!("unreadable unit metadata ({e})"))
+    q.send(
+        q.http
+            .get(q.url(&format!("/v1/units/{id}")))
+            .timeout(Duration::from_secs(10)),
+    )
+    .await
+    .map_err(|e| format!("cannot read unit metadata ({e})"))?
+    .error_for_status()
+    .map_err(|e| format!("cannot read unit metadata ({e})"))?
+    .json()
+    .await
+    .map_err(|e| format!("unreadable unit metadata ({e})"))
 }
 
 fn record_status(
@@ -547,9 +560,21 @@ async fn remote(
     }
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(40))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| Fallback::Local(e.to_string()))?;
-    let q = Remote { http, base, token };
+    let mut queen_urls = vec![base.trim_end_matches('/').to_owned()];
+    for url in &opts.queen_urls {
+        if !queen_urls.contains(url) {
+            queen_urls.push(url.clone());
+        }
+    }
+    let q = Remote {
+        http,
+        base,
+        token,
+        queen_urls,
+    };
 
     let body = serde_json::json!({
         "repo": repo, "tree_sha": tree, "argv": opts.argv, "platform": opts.platform,
@@ -558,16 +583,16 @@ async fn remote(
         "rust_toolchain": tree_rust_toolchain(&opts.dir, &tree),
     });
     let resp = q
-        .http
-        .post(q.url(if reuse_only {
-            "/v1/units/reuse"
-        } else {
-            "/v1/units"
-        }))
-        .bearer_auth(q.token.expose())
-        .timeout(Duration::from_secs(10))
-        .json(&body)
-        .send()
+        .send(
+            q.http
+                .post(q.url(if reuse_only {
+                    "/v1/units/reuse"
+                } else {
+                    "/v1/units"
+                }))
+                .timeout(Duration::from_secs(10))
+                .json(&body),
+        )
         .await
         .map_err(|e| Fallback::Local(format!("queen unreachable ({e})")))?;
     if !resp.status().is_success() {
@@ -659,10 +684,9 @@ async fn remote(
                 "/v1/units/{}/log?from={offset}&wait=10",
                 sub.unit_id
             )))
-            .bearer_auth(q.token.expose())
             .timeout(Duration::from_secs(25));
         let resp = tokio::select! {
-            r = poll.send() => r,
+            r = q.send(poll) => r,
             _ = wait_deadline(deadline.map(|d| if running { d } else { d.min(queued_deadline) })) => {
                 q.cancel_created(&sub.unit_id, created).await;
                 return Err(local(if running {

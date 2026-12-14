@@ -64,6 +64,33 @@ async fn follower_without_a_known_leader_fails_closed() {
 }
 
 #[tokio::test]
+async fn follower_with_a_known_leader_writes_update_health_without_drone_heartbeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let health_file = dir.path().join("health.json");
+    let h = Harness::start_follower_with(
+        json!({"health_file": health_file}),
+        "http://leader.example.test",
+    )
+    .await;
+
+    h.tick().await;
+
+    let health = borg::update::health::read(&health_file).unwrap();
+    assert!(!health.starting);
+    assert_eq!(health.pid, std::process::id());
+    assert!(h.queen.store().drones().await.unwrap().is_empty());
+
+    std::fs::remove_file(&health_file).unwrap();
+    h.queen.set_shared_role(&borg::lead::Role::Follower {
+        leader: None,
+        leader_url: None,
+        epoch: 8,
+    });
+    h.tick().await;
+    assert!(!health_file.exists());
+}
+
+#[tokio::test]
 async fn queue_stages_use_github_identity_and_preserve_drone_telemetry() {
     use time::format_description::well_known::Rfc3339;
 
