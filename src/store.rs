@@ -6,6 +6,8 @@
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -55,6 +57,14 @@ CREATE TABLE IF NOT EXISTS drones (
     reclaim TEXT,
     env_facts TEXT,
     trust TEXT NOT NULL DEFAULT 'shared'
+);
+CREATE TABLE IF NOT EXISTS drone_tokens (
+    name       TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    enrolled_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS borg_migrations (
+    version INTEGER PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS reclaim_log (
     drone      TEXT NOT NULL,
@@ -300,6 +310,10 @@ pub enum StoreError {
     Corrupt(String),
     #[error("drone {0} is already enrolled")]
     AlreadyEnrolled(String),
+    #[error("shared authority store failed: {0}")]
+    Authority(String),
+    #[error("shared authority is not ready")]
+    AuthorityNotReady,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -553,6 +567,53 @@ pub struct LeaseResult {
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: SqlitePool,
+    authority_writer: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::authority::AuthorityWriter>>>>,
+    authority_ready: Arc<AtomicBool>,
+    authority_sync_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub(crate) struct AuthorityData {
+    pub(crate) drone_tokens: Vec<crate::authority::DroneTokenRecord>,
+    pub(crate) client_tokens: Vec<crate::authority::ClientTokenRecord>,
+    pub(crate) control_overrides: Vec<crate::control::OverrideRow>,
+    pub(crate) burst_breaker: Option<crate::authority::BurstBreakerRecord>,
+}
+
+pub(crate) struct AuthorityChange<'a> {
+    store: &'a Store,
+    _lock: tokio::sync::MutexGuard<'a, ()>,
+    committed: bool,
+}
+
+impl AuthorityChange<'_> {
+    pub(crate) fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<(), StoreError> {
+        self.committed = true;
+        let writer = self.store.authority_writer.read().await.clone();
+        let Some(writer) = writer else {
+            self.store.set_authority_ready(true);
+            return Ok(());
+        };
+        let snapshot =
+            crate::authority::AuthoritySnapshot::from(self.store.authority_data().await?);
+        writer
+            .write(&snapshot)
+            .await
+            .map_err(|error| StoreError::Authority(error.to_string()))?;
+        self.store.set_authority_ready(true);
+        Ok(())
+    }
+}
+
+impl Drop for AuthorityChange<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.store.set_authority_ready(true);
+        }
+    }
 }
 
 fn breaker_row(
@@ -720,6 +781,16 @@ impl Store {
         Self::connect(opts, 4).await
     }
 
+    /// Bootstrap exports the existing authority. Never create or migrate a
+    /// database just because an operator supplied the wrong path.
+    pub async fn open_bootstrap_source(path: &Path) -> Result<Self, StoreError> {
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .read_only(true);
+        Self::connect(opts, 1).await
+    }
+
     pub async fn open_in_memory() -> Result<Self, StoreError> {
         // One connection: every pooled in-memory connection is its own database.
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")?;
@@ -734,11 +805,42 @@ impl Store {
             .max_connections(max)
             .connect_with(opts)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            authority_writer: Arc::new(tokio::sync::RwLock::new(None)),
+            authority_ready: Arc::new(AtomicBool::new(true)),
+            authority_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        })
     }
 
     async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
         sqlx::raw_sql(SCHEMA).execute(&mut *conn).await?;
+        // A standby may open the same file before either process owns the
+        // leader lock. Serialize the version read with the copy it protects.
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let token_migration_applied: i64 =
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM borg_migrations WHERE version = 1)")
+                .fetch_one(&mut *tx)
+                .await?;
+        if token_migration_applied == 0 {
+            // Existing databases stored enrollment hashes in the drone-status
+            // table. Copy them once into the minimal authority table. Record
+            // the migration in the same transaction so a restart cannot leave
+            // the table created but the authority hashes uncopied.
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+                "INSERT INTO drone_tokens (name, token_hash, enrolled_at) \
+                 SELECT name, token_hash, enrolled_at FROM drones",
+            )
+            .execute(&mut *tx)
+            .await?;
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query("INSERT INTO borg_migrations (version) VALUES (1)")
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         // Databases created before these columns existed lack them.
         for ddl in [
             "ALTER TABLE drones ADD COLUMN cache_stats TEXT",
@@ -789,7 +891,7 @@ impl Store {
             "ALTER TABLE leases ADD COLUMN job_workflow TEXT",
             "ALTER TABLE leases ADD COLUMN job_name TEXT",
         ] {
-            // sqlx-runtime-query: one-off additive migration, no data involved
+            // sqlx-runtime-query: DDL is selected from a runtime migration list, not a query macro literal
             if let Err(e) = sqlx::query(ddl).execute(&mut *conn).await
                 && !e.to_string().contains("duplicate column")
             {
@@ -799,13 +901,214 @@ impl Store {
         Ok(())
     }
 
+    pub fn authority_ready(&self) -> bool {
+        self.authority_ready.load(Ordering::Acquire)
+    }
+
+    pub fn set_authority_ready(&self, ready: bool) {
+        self.authority_ready.store(ready, Ordering::Release);
+    }
+
+    pub(crate) fn require_authority_ready(&self) -> Result<(), StoreError> {
+        if self.authority_ready() {
+            Ok(())
+        } else {
+            Err(StoreError::AuthorityNotReady)
+        }
+    }
+
+    pub(crate) async fn attach_authority_writer(
+        &self,
+        writer: Arc<dyn crate::authority::AuthorityWriter>,
+    ) {
+        *self.authority_writer.write().await = Some(writer);
+    }
+
+    pub(crate) async fn begin_authority_change(&self) -> Result<AuthorityChange<'_>, StoreError> {
+        let lock = self.authority_sync_lock.lock().await;
+        self.require_authority_ready()?;
+        self.set_authority_ready(false);
+        Ok(AuthorityChange {
+            store: self,
+            _lock: lock,
+            committed: false,
+        })
+    }
+
+    pub(crate) async fn authority_data(&self) -> Result<AuthorityData, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let drone_rows =
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query("SELECT name, token_hash, enrolled_at FROM drone_tokens ORDER BY name")
+                .fetch_all(&mut *tx)
+                .await?;
+        let client_rows =
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+            "SELECT name, token_hash, created_at, max_scope, expires_at FROM clients ORDER BY name",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+        let override_db_rows =
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+            "SELECT key, value, set_at, actor, reason FROM control_overrides ORDER BY key",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+        let breaker_row =
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+            "SELECT failures, tripped_at, reason, updated_at, version, pools, pools_version \
+             FROM burst_breaker WHERE id = 1",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+        let override_rows = override_db_rows
+            .iter()
+            .map(|row| {
+                Ok(crate::control::OverrideRow {
+                    key: row.try_get("key")?,
+                    value: from_text(&row.try_get::<String, _>("value")?)?,
+                    set_at: row.try_get("set_at")?,
+                    actor: row.try_get("actor")?,
+                    reason: row.try_get("reason")?,
+                })
+            })
+            .collect::<Result<_, StoreError>>()?;
+        let authority = AuthorityData {
+            drone_tokens: drone_rows
+                .iter()
+                .map(|row| {
+                    Ok(crate::authority::DroneTokenRecord {
+                        name: row.try_get("name")?,
+                        token_hash: row.try_get("token_hash")?,
+                        enrolled_at: row.try_get("enrolled_at")?,
+                    })
+                })
+                .collect::<Result<_, sqlx::Error>>()?,
+            client_tokens: client_rows
+                .iter()
+                .map(|row| {
+                    Ok(crate::authority::ClientTokenRecord {
+                        name: row.try_get("name")?,
+                        token_hash: row.try_get("token_hash")?,
+                        created_at: row.try_get("created_at")?,
+                        max_scope: row.try_get("max_scope")?,
+                        expires_at: row.try_get("expires_at")?,
+                    })
+                })
+                .collect::<Result<_, sqlx::Error>>()?,
+            control_overrides: override_rows,
+            burst_breaker: breaker_row
+                .as_ref()
+                .map(
+                    |row| -> Result<crate::authority::BurstBreakerRecord, sqlx::Error> {
+                        Ok(crate::authority::BurstBreakerRecord {
+                            failures: row.try_get("failures")?,
+                            tripped_at: row.try_get("tripped_at")?,
+                            reason: row.try_get("reason")?,
+                            updated_at: row.try_get("updated_at")?,
+                            version: row.try_get("version")?,
+                            pools: row.try_get("pools")?,
+                            pools_version: row.try_get("pools_version")?,
+                        })
+                    },
+                )
+                .transpose()?,
+        };
+        tx.commit().await?;
+        Ok(authority)
+    }
+
+    pub(crate) async fn replace_authority_data(
+        &self,
+        authority: &AuthorityData,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query("DELETE FROM drone_tokens")
+            .execute(&mut *tx)
+            .await?;
+        for token in &authority.drone_tokens {
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+                "INSERT INTO drone_tokens (name, token_hash, enrolled_at) VALUES (?, ?, ?)",
+            )
+            .bind(&token.name)
+            .bind(&token.token_hash)
+            .bind(token.enrolled_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query("DELETE FROM clients").execute(&mut *tx).await?;
+        for token in &authority.client_tokens {
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+                "INSERT INTO clients (name, token_hash, created_at, max_scope, expires_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&token.name)
+            .bind(&token.token_hash)
+            .bind(token.created_at)
+            .bind(&token.max_scope)
+            .bind(token.expires_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query("DELETE FROM control_overrides")
+            .execute(&mut *tx)
+            .await?;
+        for row in &authority.control_overrides {
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+                "INSERT INTO control_overrides (key, value, set_at, actor, reason) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&row.key)
+            .bind(to_text(&row.value)?)
+            .bind(row.set_at)
+            .bind(&row.actor)
+            .bind(&row.reason)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query("DELETE FROM burst_breaker WHERE id = 1")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(row) = &authority.burst_breaker {
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+                "INSERT INTO burst_breaker \
+                 (id, failures, tripped_at, reason, updated_at, version, pools, pools_version) \
+                 VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(row.failures)
+            .bind(row.tripped_at)
+            .bind(&row.reason)
+            .bind(row.updated_at)
+            .bind(row.version)
+            .bind(&row.pools)
+            .bind(row.pools_version)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn enroll(&self, name: &str, token_hash: &str, now: i64) -> Result<(), StoreError> {
-        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let mut authority_change = self.begin_authority_change().await?;
+        let mut tx = self.pool.begin().await?;
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
         let r = sqlx::query("INSERT INTO drones (name, token_hash, enrolled_at) VALUES (?, ?, ?)")
             .bind(name)
             .bind(token_hash)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
         match r {
             Ok(_) => Ok(()),
@@ -813,7 +1116,23 @@ impl Store {
                 Err(StoreError::AlreadyEnrolled(name.to_owned()))
             }
             Err(e) => Err(e.into()),
-        }
+        }?;
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query("INSERT INTO drone_tokens (name, token_hash, enrolled_at) VALUES (?, ?, ?)")
+            .bind(name)
+            .bind(token_hash)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Database(e) if e.is_unique_violation() => {
+                    StoreError::AlreadyEnrolled(name.to_owned())
+                }
+                other => other.into(),
+            })?;
+        authority_change.mark_committed();
+        tx.commit().await?;
+        authority_change.finish().await
     }
 
     pub async fn drone_for_token_hash(
@@ -821,7 +1140,7 @@ impl Store {
         token_hash: &str,
     ) -> Result<Option<String>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let row = sqlx::query("SELECT name FROM drones WHERE token_hash = ?")
+        let row = sqlx::query("SELECT name FROM drone_tokens WHERE token_hash = ?")
             .bind(token_hash)
             .fetch_optional(&self.pool)
             .await?;
@@ -837,6 +1156,16 @@ impl Store {
         cache_stats: &[CacheStat],
         now: i64,
     ) -> Result<(), StoreError> {
+        // A fresh Queen rebuilds operational drone rows from authenticated
+        // heartbeats; the token mapping itself was already loaded from GCS.
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query(
+            "INSERT OR IGNORE INTO drones (name, token_hash, enrolled_at) \
+             SELECT name, token_hash, enrolled_at FROM drone_tokens WHERE name = ?",
+        )
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
             "UPDATE drones SET last_heartbeat = ?1,
@@ -892,10 +1221,12 @@ impl Store {
     /// drone. With the lease rows gone the queen no longer treats those
     /// runners as owned, so it deregisters any that are still offline.
     pub async fn remove_drone(&self, name: &str) -> Result<Option<u32>, StoreError> {
+        let mut authority_change = self.begin_authority_change().await?;
+        let mut tx = self.pool.begin().await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let exists = sqlx::query("SELECT 1 FROM drones WHERE name = ?")
+        let exists = sqlx::query("SELECT 1 FROM drone_tokens WHERE name = ?")
             .bind(name)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
             .is_some();
         if !exists {
@@ -906,19 +1237,27 @@ impl Store {
             "SELECT COUNT(*) AS n FROM leases WHERE drone = ? AND state IN ('pending', 'running')",
         )
         .bind(name)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?
         .get("n");
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query("DELETE FROM leases WHERE drone = ?")
             .bind(name)
-            .execute(&self.pool)
+            .execute(&mut *tx)
+            .await?;
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query("DELETE FROM drone_tokens WHERE name = ?")
+            .bind(name)
+            .execute(&mut *tx)
             .await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query("DELETE FROM drones WHERE name = ?")
             .bind(name)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        authority_change.mark_committed();
+        tx.commit().await?;
+        authority_change.finish().await?;
         Ok(Some(u32::try_from(unfinished).unwrap_or(u32::MAX)))
     }
 
@@ -1070,6 +1409,11 @@ impl Store {
         vms: &[crate::burst::BurstVm],
         breaker: Option<(&crate::burst::Breakers, i64, i64)>,
     ) -> Result<bool, StoreError> {
+        let mut authority_change = if breaker.is_some() {
+            Some(self.begin_authority_change().await?)
+        } else {
+            None
+        };
         let mut tx = self.pool.begin().await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query("DELETE FROM burst_vms")
@@ -1098,7 +1442,13 @@ impl Store {
             }
             None => true,
         };
+        if saved && let Some(change) = authority_change.as_mut() {
+            change.mark_committed();
+        }
         tx.commit().await?;
+        if saved && let Some(change) = authority_change {
+            change.finish().await?;
+        }
         Ok(saved)
     }
 
@@ -1134,6 +1484,7 @@ impl Store {
         reason: &str,
         now: i64,
     ) -> Result<(), StoreError> {
+        let mut authority_change = self.begin_authority_change().await?;
         let source = |s: crate::control::Source| match s {
             crate::control::Source::Config => "config",
             crate::control::Source::Override => "override",
@@ -1178,8 +1529,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        authority_change.mark_committed();
         tx.commit().await?;
-        Ok(())
+        authority_change.finish().await
     }
 
     /// The burst enrollment circuit breaker (see [`crate::burst::Breaker`])
@@ -1238,6 +1590,7 @@ impl Store {
         reason: &str,
         now: i64,
     ) -> Result<crate::burst::Breaker, StoreError> {
+        let mut authority_change = self.begin_authority_change().await?;
         let mut tx = self.pool.begin().await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let row = sqlx::query(
@@ -1272,7 +1625,9 @@ impl Store {
         .bind(to_text(&state(&cleared))?)
         .execute(&mut *tx)
         .await?;
+        authority_change.mark_committed();
         tx.commit().await?;
+        authority_change.finish().await?;
         Ok(crate::burst::breaker_summary(&old))
     }
 
@@ -2054,622 +2409,5 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn lease(id: &str, drone: &str) -> LeaseRow {
-        LeaseRow {
-            id: id.into(),
-            drone: drone.into(),
-            class: Class::Medium,
-            scope: Scope::Pr,
-            labels: vec!["a".into(), "b".into()],
-            runner_name: format!("borg-{drone}-{id}"),
-            runner_id: 7,
-            jit_config: Some(Secret::new("jit")),
-            state: LeaseStatus::Pending,
-            created_at: 100,
-            expires_at: 400,
-            reserve_mib: None,
-        }
-    }
-
-    async fn store_with(drone: &str) -> Store {
-        let s = Store::open_in_memory().await.unwrap();
-        s.enroll(drone, &format!("hash-{drone}"), 1).await.unwrap();
-        s
-    }
-
-    impl Store {
-        /// What a finished lease teaches job memory: its peak, whether it
-        /// was OOM-killed, and when it ended.
-        async fn job_memory_rows(&self, id: &str) -> (Option<u64>, bool, i64) {
-            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-            let r = sqlx::query(
-                "SELECT peak_rss_mib, oom_killed, finished_at FROM leases WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap();
-            (
-                r.get::<Option<i64>, _>("peak_rss_mib")
-                    .and_then(|v| u64::try_from(v).ok()),
-                r.get("oom_killed"),
-                r.get("finished_at"),
-            )
-        }
-    }
-
-    /// A database created before the newest columns existed must open, migrate
-    /// and read back without sqlx tripping over a stale column-name map.
-    #[tokio::test]
-    async fn opens_a_pre_migration_database_and_migrates_idempotently() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("borg.db");
-        let opts = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
-        let mut conn = opts.connect().await.unwrap();
-        sqlx::raw_sql(
-            "
-CREATE TABLE drones (
-    name           TEXT PRIMARY KEY,
-    token_hash     TEXT NOT NULL UNIQUE,
-    enrolled_at    INTEGER NOT NULL,
-    last_heartbeat INTEGER,
-    capacity       TEXT,
-    caps           TEXT,
-    accepting      INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE leases (
-    id           TEXT PRIMARY KEY,
-    drone        TEXT NOT NULL REFERENCES drones(name),
-    class        TEXT NOT NULL,
-    scope        TEXT NOT NULL,
-    labels       TEXT NOT NULL,
-    runner_name  TEXT NOT NULL,
-    runner_id    INTEGER NOT NULL,
-    jit_config   TEXT,
-    state        TEXT NOT NULL,
-    created_at   INTEGER NOT NULL,
-    expires_at   INTEGER NOT NULL,
-    finished_at  INTEGER,
-    exit_code    INTEGER,
-    duration_secs INTEGER,
-    peak_rss_mib INTEGER
-);
-INSERT INTO drones (name, token_hash, enrolled_at) VALUES ('d1', 'hash-d1', 1);
-INSERT INTO leases (id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at)
-VALUES ('l1', 'd1', 'medium', 'pr', '[\"a\"]', 'borg-d1-l1', 7, 'jit', 'pending', 100, 400);
-CREATE TABLE burst_breaker (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    failures INTEGER NOT NULL,
-    tripped_at INTEGER,
-    reason TEXT,
-    updated_at INTEGER NOT NULL,
-    version INTEGER NOT NULL
-);
-INSERT INTO burst_breaker VALUES (1, 2, 200, 'legacy failure', 200, 7);
-",
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-        conn.close().await.unwrap();
-
-        for _ in 0..2 {
-            let s = Store::open(&path).await.unwrap();
-            // Concurrent reads warm several pooled connections.
-            let (a, b, c, d) = tokio::join!(
-                s.active_leases(),
-                s.active_leases(),
-                s.active_leases(),
-                s.drones()
-            );
-            assert_eq!(a.unwrap().len(), 1);
-            assert_eq!(b.unwrap().len(), 1);
-            assert_eq!(c.unwrap().len(), 1);
-            let drones = d.unwrap();
-            assert_eq!(drones.len(), 1);
-            assert_eq!(drones[0].name, "d1");
-            assert_eq!(s.lease("l1").await.unwrap().unwrap().runner_id, 7);
-            let cfg: crate::burst::BurstSettings = serde_json::from_value(serde_json::json!({
-                "max_drones": 1,
-                "budget": {"drone_hours_per_day": 10, "drone_hours_per_month": 100},
-                "scale_up": {"classes": ["heavy"], "weights": {"main": 3, "pr": 1},
-                             "min_weighted_unmet": 6, "sustained_secs": 600},
-                "scale_down": {"idle_secs": 900, "provision_grace_secs": 1500},
-                "gce": {"project": "p", "network": "n", "subnet": "s", "machine_type": "m",
-                        "zones": ["us-central1-a"]}
-            }))
-            .unwrap();
-            let (breakers, version) = s.burst_breaker(&cfg.pools()).await.unwrap();
-            assert_eq!(version, 7);
-            assert_eq!(breakers["default"].tripped_at, Some(200));
-        }
-    }
-
-    #[tokio::test]
-    async fn launch_checkpoint_leaves_prior_enrollment_for_the_breaker_pass() {
-        let store = Store::open_in_memory().await.unwrap();
-        let vm = |name: &str| {
-            crate::burst::new_vm(
-                name.into(),
-                format!("borg-{name}"),
-                "us-central1-a".into(),
-                1,
-            )
-        };
-        let mut first = vm("gcp-light-first");
-        store
-            .save_burst_pass(std::slice::from_ref(&first), None)
-            .await
-            .unwrap();
-        first.enrolled_at = Some(2);
-        let second = vm("gcp-light-second");
-        store.record_burst_launch(&second).await.unwrap();
-
-        let persisted = store.burst_vms().await.unwrap();
-        assert_eq!(persisted.len(), 2);
-        assert_eq!(persisted[0].drone, first.drone);
-        assert_eq!(persisted[0].enrolled_at, None);
-        assert_eq!(persisted[1].drone, second.drone);
-
-        store.save_burst_pass(&[first, second], None).await.unwrap();
-        assert_eq!(store.burst_vms().await.unwrap()[0].enrolled_at, Some(2));
-    }
-
-    #[tokio::test]
-    async fn breaker_reset_keeps_scoped_version_and_fences_in_flight_pass() {
-        let s = Store::open_in_memory().await.unwrap();
-        let (_, version) = s.burst_breaker(&[]).await.unwrap();
-        let tripped = crate::burst::Breakers::from([(
-            "light".into(),
-            crate::burst::Breaker {
-                failures: 2,
-                tripped_at: Some(100),
-                reason: Some("missed heartbeat".into()),
-            },
-        )]);
-        assert!(
-            s.save_burst_pass(&[], Some((&tripped, version, 100)))
-                .await
-                .unwrap()
-        );
-        s.reset_burst_breaker(&[], "ops", "fixed bootstrap", 200)
-            .await
-            .unwrap();
-
-        let vm = crate::burst::BurstVm {
-            drone: "gcp-light-test".into(),
-            vm: "borg-gce-light-test".into(),
-            zone: "us-central1-a".into(),
-            created_at: 101,
-            draining_at: None,
-            ended_at: Some(201),
-            scrubbed_at: None,
-            enrolled_at: None,
-            bootstrap_stage: Some("toolchain failed after 100s".into()),
-        };
-        assert!(
-            !s.save_burst_pass(&[vm], Some((&tripped, version + 1, 201)))
-                .await
-                .unwrap()
-        );
-        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let row = sqlx::query_as::<_, (i64, String, i64)>(
-            "SELECT version, pools, pools_version FROM burst_breaker WHERE id = 1",
-        )
-        .fetch_one(&s.pool)
-        .await
-        .unwrap();
-        assert_eq!(row, (version + 2, "{}".into(), version + 2));
-        let vms = s.burst_vms().await.unwrap();
-        assert_eq!(vms.len(), 1);
-        assert_eq!(
-            vms[0].bootstrap_stage.as_deref(),
-            Some("toolchain failed after 100s")
-        );
-    }
-
-    #[tokio::test]
-    async fn enrollment_is_unique_and_lookup_is_by_hash() {
-        let s = store_with("d1").await;
-        assert_eq!(
-            s.drone_for_token_hash("hash-d1").await.unwrap().as_deref(),
-            Some("d1")
-        );
-        assert_eq!(s.drone_for_token_hash("nope").await.unwrap(), None);
-        assert!(matches!(
-            s.enroll("d1", "other", 2).await,
-            Err(StoreError::AlreadyEnrolled(_))
-        ));
-        assert!(matches!(
-            s.enroll("d2", "hash-d1", 2).await,
-            Err(StoreError::AlreadyEnrolled(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn jit_config_is_delivered_until_acknowledged() {
-        let s = store_with("d1").await;
-        s.insert_lease(&lease("l1", "d1")).await.unwrap();
-        assert_eq!(s.undelivered("d1").await.unwrap().len(), 1);
-        s.acknowledge("d1", &["l1".to_owned()]).await.unwrap();
-        assert!(s.undelivered("d1").await.unwrap().is_empty());
-        assert_eq!(
-            s.active_leases().await.unwrap().len(),
-            1,
-            "ack does not end the lease"
-        );
-    }
-
-    #[tokio::test]
-    async fn only_the_owning_drone_can_finish_and_finishing_is_idempotent() {
-        let s = store_with("d1").await;
-        s.enroll("d2", "hash-d2", 1).await.unwrap();
-        s.insert_lease(&lease("l1", "d1")).await.unwrap();
-        let r = LeaseResult {
-            exit_code: 0,
-            duration_secs: 5,
-            peak_rss_mib: Some(100),
-            oom_killed: false,
-        };
-        assert_eq!(
-            s.finish_lease("l1", "d2", &r, 500).await.unwrap(),
-            Finish::NotOwned
-        );
-        assert_eq!(
-            s.finish_lease("l1", "d1", &r, 500).await.unwrap(),
-            Finish::Ended
-        );
-        // A retried result is accepted and changes nothing.
-        let retried = LeaseResult {
-            peak_rss_mib: Some(999),
-            oom_killed: true,
-            ..r.clone()
-        };
-        assert_eq!(
-            s.finish_lease("l1", "d1", &retried, 600).await.unwrap(),
-            Finish::AlreadyEnded
-        );
-        let kept = s.job_memory_rows("l1").await;
-        assert_eq!(kept, (Some(100), false, 500));
-        let l = s.lease("l1").await.unwrap().unwrap();
-        assert_eq!(l.state, LeaseStatus::Done);
-        assert!(l.jit_config.is_none(), "secret dropped when the lease ends");
-        assert!(s.active_leases().await.unwrap().is_empty());
-    }
-
-    /// The queen ends a lease whose runner deregistered before its drone has
-    /// reported. The result that follows is the lease's first: its peak
-    /// memory and OOM kill are kept, at the end time the queen recorded.
-    #[tokio::test]
-    async fn the_first_result_of_a_lease_the_queen_already_ended_is_kept() {
-        let s = store_with("d1").await;
-        s.insert_lease(&lease("l1", "d1")).await.unwrap();
-        s.set_state("l1", LeaseStatus::Running, 100).await.unwrap();
-        s.set_state("l1", LeaseStatus::Done, 400).await.unwrap();
-        assert_eq!(s.job_memory_rows("l1").await, (None, false, 400));
-        let killed = LeaseResult {
-            exit_code: 137,
-            duration_secs: 5,
-            peak_rss_mib: Some(7000),
-            oom_killed: true,
-        };
-        assert_eq!(
-            s.finish_lease("l1", "d1", &killed, 500).await.unwrap(),
-            Finish::Ended
-        );
-        assert_eq!(s.job_memory_rows("l1").await, (Some(7000), true, 400));
-        // Only the first: a retry changes nothing.
-        let retried = LeaseResult {
-            peak_rss_mib: Some(1),
-            oom_killed: false,
-            ..killed
-        };
-        assert_eq!(
-            s.finish_lease("l1", "d1", &retried, 600).await.unwrap(),
-            Finish::AlreadyEnded
-        );
-        assert_eq!(s.job_memory_rows("l1").await, (Some(7000), true, 400));
-    }
-
-    #[tokio::test]
-    async fn preemption_is_recorded_once_and_listed_until_the_lease_ends() {
-        let s = store_with("host-a").await;
-        s.insert_lease(&lease("l1", "host-a")).await.unwrap();
-        let row = PreemptionRow {
-            lease_id: "l1".into(),
-            drone: "host-a".into(),
-            class: Class::Medium,
-            scope: Scope::Pr,
-            for_scope: Scope::Main,
-            repo: "example-org/app".into(),
-            run_id: 5,
-            job_id: 6,
-            at: 0,
-            requeued_at: None,
-        };
-        assert!(s.record_preemption(&row, 500).await.unwrap());
-        assert!(!s.record_preemption(&row, 501).await.unwrap());
-        assert_eq!(
-            s.preempted_active().await.unwrap(),
-            [("l1".to_owned(), "host-a".to_owned())]
-        );
-        assert_eq!(
-            s.preemptions(20).await.unwrap(),
-            [PreemptionRow { at: 500, ..row }]
-        );
-        assert_eq!(
-            s.preemption_counts().await.unwrap(),
-            [(Scope::Pr, Scope::Main, 1)]
-        );
-        s.set_state("l1", LeaseStatus::Done, 600).await.unwrap();
-        assert!(s.preempted_active().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn unrequeued_preemptions_list_oldest_first_until_marked() {
-        let s = store_with("host-a").await;
-        for (id, at) in [("l1", 300), ("l2", 100), ("l3", 200)] {
-            s.insert_lease(&lease(id, "host-a")).await.unwrap();
-            let row = PreemptionRow {
-                lease_id: id.into(),
-                drone: "host-a".into(),
-                class: Class::Medium,
-                scope: Scope::Pr,
-                for_scope: Scope::Main,
-                repo: "example-org/app".into(),
-                run_id: 5,
-                job_id: 6,
-                at: 0,
-                requeued_at: None,
-            };
-            assert!(s.record_preemption(&row, at).await.unwrap());
-        }
-        let ids = |rows: Vec<PreemptionRow>| -> Vec<String> {
-            rows.into_iter().map(|r| r.lease_id).collect()
-        };
-        assert_eq!(
-            ids(s.unrequeued_preemptions(10).await.unwrap()),
-            ["l2", "l3", "l1"]
-        );
-        assert_eq!(
-            ids(s.unrequeued_preemptions(2).await.unwrap()),
-            ["l2", "l3"]
-        );
-        s.mark_requeued("l2", 900).await.unwrap();
-        s.mark_requeued("l2", 950).await.unwrap();
-        assert_eq!(
-            ids(s.unrequeued_preemptions(10).await.unwrap()),
-            ["l3", "l1"]
-        );
-        let all = s.preemptions(10).await.unwrap();
-        let l2 = all.iter().find(|r| r.lease_id == "l2").unwrap();
-        assert_eq!(l2.requeued_at, Some(900), "the first mark sticks");
-    }
-
-    #[tokio::test]
-    async fn standby_leases_round_trip_stay_active_and_promote() {
-        let s = store_with("d1").await;
-        let mut l = lease("sb1", "d1");
-        l.state = LeaseStatus::Standby;
-        l.expires_at = i64::MAX;
-        s.insert_lease(&l).await.unwrap();
-        s.insert_lease(&lease("p1", "d1")).await.unwrap();
-        let got = s.lease("sb1").await.unwrap().unwrap();
-        assert_eq!(got.state, LeaseStatus::Standby);
-        assert_eq!(got.expires_at, i64::MAX);
-        assert_eq!(s.active_leases().await.unwrap().len(), 2);
-        let standby = s.standby_leases("d1").await.unwrap();
-        assert_eq!(standby.len(), 1);
-        assert!(standby[0].jit_config.is_some());
-        // A standby is not delivered as an ordinary pending lease.
-        let undelivered = s.undelivered("d1").await.unwrap();
-        assert!(undelivered.iter().all(|u| u.id != "sb1"));
-        assert_eq!(
-            s.promote_standby("d1", &["sb1".into()], 1000, 60)
-                .await
-                .unwrap(),
-            1
-        );
-        let got = s.lease("sb1").await.unwrap().unwrap();
-        assert_eq!((got.state, got.expires_at), (LeaseStatus::Pending, 1060));
-        assert!(got.jit_config.is_none());
-        assert_eq!(
-            s.promote_standby("d1", &["sb1".into()], 1000, 60)
-                .await
-                .unwrap(),
-            0
-        );
-        // A standby can end without ever starting.
-        let mut l2 = lease("sb2", "d1");
-        l2.state = LeaseStatus::Standby;
-        s.insert_lease(&l2).await.unwrap();
-        s.set_state("sb2", LeaseStatus::Done, 1100).await.unwrap();
-        assert_eq!(
-            s.lease("sb2").await.unwrap().unwrap().state,
-            LeaseStatus::Done
-        );
-        assert!(s.standby_leases("d1").await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn set_state_never_revives_a_finished_lease() {
-        let s = store_with("d1").await;
-        s.insert_lease(&lease("l1", "d1")).await.unwrap();
-        s.set_state("l1", LeaseStatus::Running, 200).await.unwrap();
-        assert_eq!(
-            s.lease("l1").await.unwrap().unwrap().state,
-            LeaseStatus::Running
-        );
-        s.set_state("l1", LeaseStatus::Expired, 300).await.unwrap();
-        s.set_state("l1", LeaseStatus::Running, 400).await.unwrap();
-        assert_eq!(
-            s.lease("l1").await.unwrap().unwrap().state,
-            LeaseStatus::Expired
-        );
-    }
-
-    #[tokio::test]
-    async fn expire_standby_leaves_a_started_standby_alone() {
-        let s = store_with("d1").await;
-        for id in ["held", "started"] {
-            let mut l = lease(id, "d1");
-            l.state = LeaseStatus::Standby;
-            s.insert_lease(&l).await.unwrap();
-        }
-        s.set_state("started", LeaseStatus::Pending, 150)
-            .await
-            .unwrap();
-        assert!(s.expire_standby("held", 200).await.unwrap());
-        assert!(!s.expire_standby("started", 200).await.unwrap());
-        assert_eq!(
-            s.lease("held").await.unwrap().unwrap().state,
-            LeaseStatus::Expired
-        );
-        assert_eq!(
-            s.lease("started").await.unwrap().unwrap().state,
-            LeaseStatus::Pending
-        );
-    }
-
-    #[tokio::test]
-    async fn quarantine_and_version_round_trip_and_survive_heartbeats() {
-        let s = store_with("d1").await;
-        assert!(!s.set_quarantine("nope", Some("x")).await.unwrap());
-        assert!(s.set_quarantine("d1", Some("bad disk")).await.unwrap());
-        s.set_version("d1", Some("1.2.3"), 50).await.unwrap();
-        s.set_version("d1", Some("1.2.3"), 99).await.unwrap();
-        assert_eq!(s.drones().await.unwrap()[0].version_since, Some(50));
-        s.set_version("d1", Some("1.2.4"), 120).await.unwrap();
-        assert_eq!(s.drones().await.unwrap()[0].version_since, Some(120));
-        s.set_version("d1", Some("1.2.3"), 130).await.unwrap();
-        let d = &s.drones().await.unwrap()[0];
-        assert!(d.accepting && d.quarantined && !d.schedulable());
-        assert_eq!(d.quarantine_reason.as_deref(), Some("bad disk"));
-        assert_eq!(d.version.as_deref(), Some("1.2.3"));
-        assert!(s.set_quarantine("d1", None).await.unwrap());
-        let d = &s.drones().await.unwrap()[0];
-        assert!(!d.quarantined && d.schedulable());
-        assert_eq!(d.quarantine_reason, None);
-    }
-
-    #[tokio::test]
-    async fn probation_caps_a_drone_at_one_lease_and_a_hold_makes_it_unschedulable() {
-        use crate::health::{Action, Hold};
-        let s = store_with("d1").await;
-        let cap = crate::probe::Capacity {
-            hostname: "h".into(),
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            kind: crate::probe::HostKind::Vm,
-            vcpu: 8,
-            mem_mib: 16384,
-            free_disk_mib: None,
-            docker_usable: true,
-            mise_version: None,
-            git_version: None,
-        };
-        let row = || async { s.drones().await.unwrap().remove(0) };
-        assert!(row().await.schedulable());
-        assert_eq!(row().await.hold(), Hold::None);
-
-        let hold = Action::Quarantine {
-            drone: "d1".into(),
-            reason: "auto: test".into(),
-            evidence: vec![],
-            strikes: 2,
-        };
-        s.apply_health_action(&hold, 100).await.unwrap();
-        let r = row().await;
-        assert!(!r.schedulable() && r.held());
-        assert_eq!(
-            r.hold(),
-            Hold::Auto {
-                since: 100,
-                strikes: 2
-            }
-        );
-
-        s.apply_health_action(&Action::BeginProbation { drone: "d1".into() }, 200)
-            .await
-            .unwrap();
-        let r = row().await;
-        assert!(r.schedulable() && r.on_probation());
-        assert_eq!(
-            r.hold(),
-            Hold::Probation {
-                since: 200,
-                strikes: 2
-            }
-        );
-        assert_eq!(r.allocator_state(&cap, 0).max_leases, Some(1));
-
-        s.apply_health_action(&Action::Release { drone: "d1".into() }, 300)
-            .await
-            .unwrap();
-        let r = row().await;
-        assert_eq!(
-            (r.hold(), r.health_cleared_at, r.quarantine_strikes),
-            (Hold::None, Some(300), 0)
-        );
-        assert_eq!(r.allocator_state(&cap, 0).max_leases, None);
-        let log = s.health_log(10).await.unwrap();
-        let events: Vec<&str> = log.iter().map(|e| e.event.as_str()).collect();
-        assert_eq!(events, ["release", "probation_start", "auto_quarantine"]);
-    }
-
-    #[tokio::test]
-    async fn heartbeat_round_trips_capacity() {
-        let s = store_with("d1").await;
-        let cap = Capacity {
-            hostname: "h".into(),
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            kind: crate::probe::HostKind::Vm,
-            vcpu: 4,
-            mem_mib: 8192,
-            free_disk_mib: Some(10),
-            docker_usable: true,
-            mise_version: None,
-            git_version: None,
-        };
-        let stat = CacheStat {
-            name: "cargo".into(),
-            size_bytes: 5,
-            max_bytes: Some(10),
-            evicted_bytes: 1,
-            last_gc_at: Some(100),
-            hits: None,
-            misses: None,
-            size_status: crate::api::SizeStatus::Measured,
-            counters: crate::api::Counters::NotTracked,
-        };
-        s.record_heartbeat(
-            "d1",
-            &cap,
-            &HostCaps::default(),
-            false,
-            std::slice::from_ref(&stat),
-            123,
-        )
-        .await
-        .unwrap();
-        s.set_extra_labels("d1", &["on-prem".to_owned()])
-            .await
-            .unwrap();
-        assert_eq!(s.drones().await.unwrap()[0].trust, Trust::Shared);
-        s.set_trust("d1", Trust::Deploy).await.unwrap();
-        let d = &s.drones().await.unwrap()[0];
-        assert_eq!(d.trust, Trust::Deploy);
-        assert_eq!(d.allocator_state(&cap, 0).trust, Trust::Deploy);
-        assert_eq!((d.last_heartbeat, d.accepting), (Some(123), false));
-        assert_eq!(d.cache_stats, [stat]);
-        assert_eq!(d.extra_labels, ["on-prem"]);
-        assert_eq!(d.capacity.as_ref(), Some(&cap));
-    }
-}
+#[path = "store/tests.rs"]
+mod tests;

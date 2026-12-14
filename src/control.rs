@@ -16,7 +16,7 @@
 //! The control API authenticates with one bearer token read at start from
 //! `control.token_path`, a file only the queen's user may read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,7 @@ pub struct Ceilings {
 }
 
 /// A stored override: the value, and who set it, when and why.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverrideRow {
     pub(super) key: String,
     pub(super) value: Value,
@@ -114,6 +114,19 @@ impl Overrides {
     fn f64(&self, k: Knob) -> Option<f64> {
         self.get(k).and_then(|r| r.value.as_f64())
     }
+}
+
+pub(crate) fn validate_authority_rows(rows: &[OverrideRow]) -> Result<(), String> {
+    let mut keys = BTreeSet::new();
+    for row in rows {
+        let Some(knob) = Knob::from_key(&row.key) else {
+            return Err(format!("unknown control override key {}", row.key));
+        };
+        if !keys.insert(knob) || !typed_ok(knob, &row.value) {
+            return Err(format!("invalid control override {}", row.key));
+        }
+    }
+    Ok(())
 }
 
 fn typed_ok(k: Knob, v: &Value) -> bool {

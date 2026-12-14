@@ -23,6 +23,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+mod authority;
 mod burst;
 mod handoff;
 mod job_memory;
@@ -251,6 +252,7 @@ pub enum ApiError {
     ForbiddenWith(String),
     Conflict,
     Unprocessable,
+    Unavailable,
     Internal(String),
 }
 
@@ -278,6 +280,7 @@ impl IntoResponse for ApiError {
             Self::ForbiddenWith(msg) => (StatusCode::FORBIDDEN, msg).into_response(),
             Self::Conflict => StatusCode::CONFLICT.into_response(),
             Self::Unprocessable => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             Self::Internal(msg) => {
                 tracing::error!("api error: {msg}");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -403,6 +406,7 @@ async fn explain(
 
 /// Check the control API bearer token. 404 when the API is not configured.
 fn authenticate_control(queen: &Queen, headers: &HeaderMap) -> Result<(), ApiError> {
+    authority::require_authority_ready(queen)?;
     let expected = queen.control_token_hash().ok_or(ApiError::NotFound)?;
     let presented = headers
         .get("authorization")
@@ -520,6 +524,7 @@ async fn control_audit(
 
 /// The drone name behind the request's bearer token.
 pub(crate) async fn authenticate(queen: &Queen, headers: &HeaderMap) -> Result<String, ApiError> {
+    authority::require_authority_ready(queen)?;
     let presented = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -546,6 +551,7 @@ async fn tailnet_enroll(
     State(queen): State<Arc<Queen>>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
 ) -> Result<Json<EnrollResponse>, ApiError> {
+    authority::require_authority_ready(&queen)?;
     let Some(enroll) = queen.tailnet_enroll() else {
         return Err(ApiError::NotFound);
     };
@@ -1108,6 +1114,7 @@ pub struct RolloutStatus {
 pub struct Status {
     github_rate_limit: crate::github::RateLimitView,
     pub now: i64,
+    pub authority_ready: bool,
     pub last_tick_at: Option<i64>,
     pub last_error: Option<String>,
     pub classes: BTreeMap<Class, ClassStatus>,
@@ -1573,6 +1580,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
     }
     Ok(Status {
         now,
+        authority_ready: queen.store().authority_ready(),
         last_tick_at: snap.last_tick_at,
         last_error: snap.last_error,
         github_rate_limit: queen.github_rate_limit(),

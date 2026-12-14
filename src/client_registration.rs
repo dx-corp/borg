@@ -97,6 +97,7 @@ pub fn read_request(path: &Path) -> Result<Request> {
 /// Local administrator operation; there is deliberately no remote approval
 /// endpoint. The immutable client row is also the durable replay tombstone.
 pub async fn approve(store: &Store, request: &Request, lifetime: u32, now: i64) -> Result<i64> {
+    let mut authority_change = store.begin_authority_change().await?;
     request.validate(now)?;
     if !(1..=MAX_CLIENT_LIFETIME).contains(&lifetime) {
         bail!("client lifetime must be 1..=86400 seconds");
@@ -104,10 +105,14 @@ pub async fn approve(store: &Store, request: &Request, lifetime: u32, now: i64) 
     let expires = now
         .checked_add(i64::from(lifetime))
         .ok_or_else(|| anyhow::anyhow!("invalid expiration"))?;
+    let mut tx = store.pool.begin().await?;
     // sqlx-runtime-query: standalone SQLite client authority; uniqueness makes approval single-use
     sqlx::query("INSERT INTO clients (name, token_hash, created_at, max_scope, expires_at) VALUES (?, ?, ?, 'pr', ?)")
         .bind(&request.name).bind(format!("temporary:{}", request.token_hash)).bind(now).bind(expires)
-        .execute(&store.pool).await?;
+        .execute(&mut *tx).await?;
+    authority_change.mark_committed();
+    tx.commit().await?;
+    authority_change.finish().await?;
     Ok(expires)
 }
 
@@ -129,13 +134,21 @@ pub(crate) async fn is_temporary(
 /// Revoke temporary access without deleting the replay tombstone. Existing
 /// legacy client identities are outside this operation's authority.
 pub async fn revoke(store: &Store, client: &str) -> Result<bool> {
+    let mut authority_change = store.begin_authority_change().await?;
+    let mut tx = store.pool.begin().await?;
     let result =
         // sqlx-runtime-query: expiry zero is permanently invalid; retain immutable identity and hash
-        sqlx::query("UPDATE clients SET expires_at = 0 WHERE name = ? AND expires_at IS NOT NULL")
+            sqlx::query("UPDATE clients SET expires_at = 0 WHERE name = ? AND expires_at IS NOT NULL")
             .bind(client)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await?;
-    Ok(result.rows_affected() == 1)
+    let revoked = result.rows_affected() == 1;
+    if revoked {
+        authority_change.mark_committed();
+        tx.commit().await?;
+        authority_change.finish().await?;
+    }
+    Ok(revoked)
 }
 
 #[cfg(test)]
@@ -236,6 +249,27 @@ mod tests {
             approve(&store, &request, 60, now)
         );
         assert_ne!(a.is_ok(), b.is_ok());
+    }
+
+    #[tokio::test]
+    async fn approval_and_revocation_fail_closed_before_authority_load() {
+        let store = Store::open_in_memory().await.unwrap();
+        store.set_authority_ready(false);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let request = Request {
+            name: "agent".into(),
+            token_hash: hash_token(&new_token()),
+            created_at: now,
+        };
+
+        assert!(approve(&store, &request, 60, now).await.is_err());
+        assert!(revoke(&store, "agent").await.is_err());
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        let clients: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(clients, 0);
     }
 
     #[test]

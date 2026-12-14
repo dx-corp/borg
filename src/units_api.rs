@@ -59,6 +59,9 @@ pub(crate) async fn authenticate_client(
     queen: &Queen,
     headers: &HeaderMap,
 ) -> Result<String, ApiError> {
+    if !queen.store().authority_ready() {
+        return Err(ApiError::Unavailable);
+    }
     let presented = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
