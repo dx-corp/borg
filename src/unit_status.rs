@@ -17,10 +17,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::classes::Class;
+use crate::classes::{Class, Scope, Trust};
 use crate::drone::admission::{self, LedgerStatus};
 use crate::explain::{Explanation, HistoryEntry, PlacementOutcome};
 use crate::secret::Secret;
@@ -396,12 +396,30 @@ async fn queen_units(queen: &str) -> Result<Value, String> {
         .ok_or_else(|| "the status has no units section".to_owned())
 }
 
+// Only count capacity the allocator can offer this work unit. Older
+// status responses omitted trust and reported shared hosts.
+fn admits_unit(drone: &Value, scope: Scope) -> bool {
+    let trust = match drone.get("trust") {
+        None => Trust::default(),
+        Some(value) => match Trust::deserialize(value) {
+            Ok(trust) => trust,
+            Err(_) => return false,
+        },
+    };
+    trust.runs_units() && trust.admits(scope)
+}
+
 /// Whether the queen's own status says it could ever place `class` work on
 /// the drone that reports `hostname`: its `theoretical_slots` for the class,
 /// which are 0 when the drone is not accepting, the class needs Docker the
 /// host lacks, the build environment contract blocks the class, or the caps
 /// leave no room for one. The queen's work-unit restrictions apply as well.
-pub fn placeable_in(status: &Value, hostname: &str, class: Class) -> Result<(), String> {
+pub fn placeable_in(
+    status: &Value,
+    hostname: &str,
+    class: Class,
+    scope: Scope,
+) -> Result<(), String> {
     let drones = status
         .get("drones")
         .and_then(Value::as_array)
@@ -416,7 +434,8 @@ pub fn placeable_in(status: &Value, hostname: &str, class: Class) -> Result<(), 
     let class = class.as_str();
     let pointer = format!("/theoretical_slots/{class}");
     let placeable = here.any(|d| {
-        d.get("runs_units").and_then(Value::as_bool) != Some(false)
+        admits_unit(d, scope)
+            && d.get("runs_units").and_then(Value::as_bool) != Some(false)
             && !d
                 .get("disallowed_unit_classes")
                 .and_then(Value::as_array)
@@ -450,6 +469,7 @@ pub fn placeable_elsewhere_in(
     hostname: Option<&str>,
     platform: &str,
     class: Class,
+    scope: Scope,
 ) -> Result<(), String> {
     let class = class.as_str();
     if !platform.starts_with("linux-") {
@@ -463,9 +483,10 @@ pub fn placeable_elsewhere_in(
         .flatten()
         .filter(|d| hostname.is_none_or(|h| d.get("hostname").and_then(Value::as_str) != Some(h)))
         .any(|d| {
-            d.get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| LINUX_KINDS.contains(&kind))
+            admits_unit(d, scope)
+                && d.get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| LINUX_KINDS.contains(&kind))
                 && d.get("runs_units").and_then(Value::as_bool) == Some(true)
                 && d.get("accepting").and_then(Value::as_bool) != Some(false)
                 && d.get("fresh").and_then(Value::as_bool) != Some(false)
@@ -492,8 +513,15 @@ pub async fn placeable_elsewhere(
     hostname: Option<&str>,
     platform: &str,
     class: Class,
+    scope: Scope,
 ) -> Result<(), String> {
-    placeable_elsewhere_in(&queen_status(queen).await?, hostname, platform, class)
+    placeable_elsewhere_in(
+        &queen_status(queen).await?,
+        hostname,
+        platform,
+        class,
+        scope,
+    )
 }
 
 /// [`placeable_in`] against the live queen. Without a hostname from the
@@ -502,11 +530,12 @@ pub async fn placeable_here(
     queen: &str,
     hostname: Option<&str>,
     class: Class,
+    scope: Scope,
 ) -> Result<(), String> {
     let Some(hostname) = hostname else {
         return Ok(());
     };
-    placeable_in(&queen_status(queen).await?, hostname, class)
+    placeable_in(&queen_status(queen).await?, hostname, class, scope)
 }
 
 /// Ask the queen (when given), explain this client's queued units, and ask
