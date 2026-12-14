@@ -1794,7 +1794,7 @@ fn a_temporary_budget_applies_before_it_expires() {
 }
 
 #[test]
-fn overlapping_temporary_budgets_apply_the_highest_value_until_each_expires() {
+fn overlapping_temporary_budgets_apply_the_highest_value_and_remain_valid_until_each_expires() {
     let noon = rfc3339_unix("2027-01-15T12:00:00Z").unwrap();
     let evening = rfc3339_unix("2027-01-15T18:00:00Z").unwrap();
     let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
@@ -1831,6 +1831,11 @@ fn overlapping_temporary_budgets_apply_the_highest_value_until_each_expires() {
     c.validate().unwrap();
 
     let before_noon = c.at(noon - 1);
+    assert_eq!(
+        before_noon.budget.problem(),
+        None,
+        "applying overlapping raises should preserve budget validity"
+    );
     assert_eq!(before_noon.budget.max_estimated_usd_per_day, Some(20.0));
     assert_eq!(before_noon.budget.drone_hours_per_day, 48.0);
     assert_eq!(before_noon.budget.max_estimated_usd_per_month, Some(200.0));
