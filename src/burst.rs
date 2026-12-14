@@ -2455,16 +2455,8 @@ pub struct Breaker {
     /// ([`INVARIANTS_FAILING`]). A replacement enrolling does not clear it, so
     /// an image or zone whose drones keep breaking after enrollment trips the
     /// breaker too; a VM of the pool that ends any other way clears it.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
     pub(super) unhealthy: u32,
-}
-
-#[allow(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-fn is_zero(n: &u32) -> bool {
-    *n == 0
 }
 
 pub(crate) type Breakers = BTreeMap<String, Breaker>;
