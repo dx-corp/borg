@@ -469,14 +469,18 @@ A unit's toolchain (`rust_toolchain`) matches an installed `channel` or
 borg run [--index | --tree <sha>] [--publish] [--class medium] [--wait-secs 60] -- <command...>
 ```
 
-Runs a command on the fleet when a drone has capacity, and otherwise right here;
-the exit code is the command's either way. With no `BORG_QUEEN` set it just runs
-the command locally, so wrappers can call it unconditionally.
+Runs a command on the fleet when a drone has capacity. It falls back locally
+only when no fleet unit was accepted; with no `BORG_QUEEN` set it runs locally,
+so wrappers can call it unconditionally. An uncertain result after acceptance
+returns 125 rather than risk executing the same command twice.
 
 * Environment: `BORG_QUEEN` (queen URL), `BORG_CLIENT_TOKEN` or
   `BORG_CLIENT_TOKEN_FILE` (default `~/.config/borg/client-token`; the token comes
-  from `borg queen enroll-client`), `BORG_RUN_WAIT_SECS`, `BORG_PUBLISH`,
-  `BORG_TOOLCHAIN`.
+  from `borg queen enroll-client`), `BORG_QUEEN_URLS` (comma-separated additional
+  Queen URLs trusted for follower redirects), `BORG_RUN_WAIT_SECS`, `BORG_PUBLISH`,
+  `BORG_TOOLCHAIN`. The equivalent repeated CLI option is `--queen-url`.
+  Bearer-authenticated requests follow one 307 only when its target matches a
+  configured Queen URL.
 * The tree is `HEAD^{tree}` by default, `git write-tree` of the index with
   `--index` (pre-commit hooks), or `--tree <sha>`. The unit's identity is the repo,
   tree, argv, platform and toolchain, so an identical command that already passed
@@ -488,12 +492,13 @@ the command locally, so wrappers can call it unconditionally.
   merge base with `origin/main`, bundled without everything that merge base
   already reaches, so it is small. Nothing is pushed to any remote. Without
   `--publish`, an unpublished tree runs locally.
-* Falls back to running here when the queen is unset or unreachable, refuses the
-  unit, no drone takes it within `--wait-secs` (the unit is cancelled), the queen
-  is lost for 60 seconds mid-run, or the unit ends for infrastructure reasons
-  (cancelled, timed out, out of attempts). A command that ran on a drone and
-  exited nonzero is a real failure and its code is returned. Ctrl-C cancels a
-  unit this invocation created.
+* Falls back locally when the queen is unset or unreachable, refuses the unit,
+  or the requested tree is unpublished without `--publish`. After acceptance,
+  failure to observe completion (including pickup timeout, 60 seconds of Queen
+  loss, or an infrastructure failure) returns 125. Cancellation is best effort;
+  the client does not rerun work unless it can prove the remote unit stopped. A
+  command that ran on a drone and exited nonzero returns its code. Ctrl-C asks
+  the Queen to cancel a unit this invocation created.
 
 ### Work units (gate and hook runs)
 
@@ -1610,10 +1615,19 @@ When the janitor is enabled, `GET /status` has a `janitor` object:
 passes since the queen started.
 
 The GitHub App needs organization self-hosted runners: read and write, plus
-read access to Actions on the listed repositories. Set
-`BORG_APP_PRIVATE_KEY` instead of `private_key_path` to pass the PEM in the
-environment. The queen speaks plain HTTP; bind it to a private interface or
-put a TLS terminator in front.
+read access to Actions on the listed repositories. For a production Queen,
+prefer `github.private_key_secret` with a Google Secret Manager resource name
+such as `projects/PROJECT_ID/secrets/SECRET_ID/versions/latest`. Regional
+resource names use the location-scoped Secret Manager endpoint. The service
+account needs the `cloud-platform` OAuth scope and
+`roles/secretmanager.secretAccessor` on that secret only. Use
+`BORG_GCS_CREDENTIALS_PATH` or `leadership.credentials_path` for a service
+account key file, or set `BORG_GCS_USE_METADATA=1` on a GCE VM with the
+required scope. Once `private_key_secret` is set, access or decoding failures
+stop Queen startup; no file or environment fallback is attempted. Local
+installations may continue to use `private_key_path` or
+`BORG_APP_PRIVATE_KEY`. The queen speaks plain HTTP; bind it to a private
+interface or put a TLS terminator in front.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -2092,7 +2106,9 @@ On the queen host it reads the URL (`listen`) and `control.token_path` from
 `--token-file` (or `BORG_CONTROL_TOKEN_FILE`, or the token in
 `BORG_CONTROL_TOKEN`). The actor defaults to `$USER@<hostname>`; set
 `--actor` (or `BORG_ACTOR`) to name an agent or a person. `--json` prints the
-raw response.
+raw response. When a follower redirects to a different Queen, configure that
+endpoint with `--queen-url` or `BORG_QUEEN_URLS`; bearer credentials are not sent
+to other redirect targets.
 
 ### Deploy-trust drone
 

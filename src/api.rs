@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 mod authority;
 mod burst;
 mod handoff;
+mod heartbeat_fence;
 mod job_memory;
 mod router;
 mod sanitize;
@@ -582,6 +583,10 @@ async fn heartbeat(
     headers: HeaderMap,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
+    let epoch = queen.leadership_epoch();
+    if !queen.is_leader_epoch(epoch) {
+        return Err(ApiError::Unavailable);
+    }
     let drone = authenticate(&queen, &headers).await?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let store = queen.store();
@@ -753,8 +758,19 @@ async fn heartbeat(
         },
         None => None,
     };
+    let cancel_leases =
+        heartbeat_fence::preempted_active_for_epoch(store.preempted_active(), || {
+            queen.is_leader_epoch(epoch)
+        })
+        .await?
+        .into_iter()
+        .filter_map(|(id, d)| (d == drone).then_some(id))
+        .collect();
+    if !queen.is_leader_epoch(epoch) {
+        return Err(ApiError::Unavailable);
+    }
     Ok(Json(HeartbeatResponse {
-        epoch: queen.leadership_epoch(),
+        epoch,
         min_free_disk_bytes: queen.config().env_contract.min_cache_dir_free_bytes,
         reclaim_floor_bytes: req.takes_leases.unwrap_or(req.accepting).then(|| {
             let cfg = queen.config();
@@ -775,12 +791,7 @@ async fn heartbeat(
         cancel_units,
         desired_version: queen.desired_version(&drone),
         pressure: queen.snapshot().pressure,
-        cancel_leases: store
-            .preempted_active()
-            .await?
-            .into_iter()
-            .filter_map(|(id, d)| (d == drone).then_some(id))
-            .collect(),
+        cancel_leases,
         standby,
         start_standby,
         drop_standby,
@@ -2979,3 +2990,7 @@ async fn metrics(State(queen): State<Arc<Queen>>) -> Result<Response, ApiError> 
     )
         .into_response())
 }
+
+#[cfg(test)]
+#[path = "api/tests.rs"]
+mod tests;

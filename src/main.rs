@@ -185,6 +185,9 @@ struct RunArgs {
     /// Queen base URL. Without it the command simply runs here.
     #[arg(long, env = "BORG_QUEEN")]
     queen: Option<String>,
+    /// Additional configured Queen endpoints allowed as 307 redirect targets.
+    #[arg(long = "queen-url", env = "BORG_QUEEN_URLS", value_delimiter = ',')]
+    queen_urls: Vec<String>,
     /// File holding the client token (from `borg queen enroll-client`).
     /// Default: BORG_CLIENT_TOKEN, else ~/.config/borg/client-token.
     #[arg(long, env = "BORG_CLIENT_TOKEN_FILE")]
@@ -302,6 +305,9 @@ struct QueenCtlArgs {
     /// Queen base URL. Default: `http://<listen>` from --config.
     #[arg(long, env = "BORG_QUEEN")]
     queen: Option<String>,
+    /// Additional configured Queen endpoints allowed as 307 redirect targets.
+    #[arg(long = "queen-url", env = "BORG_QUEEN_URLS", value_delimiter = ',')]
+    queen_urls: Vec<String>,
     /// The queen's config, for its URL and `control.token_path` when --queen
     /// or --token-file are not given (on the queen host).
     #[arg(
@@ -420,6 +426,20 @@ async fn queen_ctl(a: QueenCtlArgs) -> Result<()> {
         (None, Some(c)) => format!("http://{}", c.listen),
         (None, None) => bail!("give --queen"),
     };
+    let mut queen_urls = vec![base.clone()];
+    if let Some(advertise_url) = cfg
+        .as_ref()
+        .and_then(|config| config.leadership.as_ref())
+        .and_then(|leadership| leadership.advertise_url.as_ref())
+        && !queen_urls.contains(advertise_url)
+    {
+        queen_urls.push(advertise_url.clone());
+    }
+    for url in &a.queen_urls {
+        if !queen_urls.contains(url) {
+            queen_urls.push(url.clone());
+        }
+    }
     let token = if let Some(p) = &a.token_file {
         borg::control::load_token(p).map_err(|e| anyhow::anyhow!(e))?
     } else if let Ok(t) = std::env::var("BORG_CONTROL_TOKEN") {
@@ -444,15 +464,24 @@ async fn queen_ctl(a: QueenCtlArgs) -> Result<()> {
     });
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let send = |req: reqwest::RequestBuilder| async move {
-        let resp = req.bearer_auth(&token).send().await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            bail!("queen answered {status}: {body}");
+    let send = |req: reqwest::RequestBuilder| {
+        let http = &http;
+        let token = &token;
+        let queen_urls = &queen_urls;
+        async move {
+            let resp =
+                borg::queen_redirect::send_to_queen(http, req.bearer_auth(token), queen_urls)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+            let status = resp.status();
+            let body = resp.text().await?;
+            if !status.is_success() {
+                bail!("queen answered {status}: {body}");
+            }
+            serde_json::from_str::<serde_json::Value>(&body).context("decode queen response")
         }
-        serde_json::from_str::<serde_json::Value>(&body).context("decode queen response")
     };
     let write =
         |w: borg::control::BurstWrite| http.post(format!("{base}/v1/control/burst")).json(&w);
@@ -773,14 +802,28 @@ fn parse_env_pair(s: &str) -> Result<(String, String), String> {
         .ok_or_else(|| "expected KEY=VALUE".to_owned())
 }
 
-fn private_key(cfg: &QueenConfig) -> Result<Vec<u8>> {
+async fn private_key(cfg: &QueenConfig) -> Result<Vec<u8>> {
+    if let Some(resource) = &cfg.github.private_key_secret {
+        let credentials_path = cfg
+            .leadership
+            .as_ref()
+            .and_then(|settings| settings.credentials_path.as_deref());
+        let token = gcp_token_provider(credentials_path)?;
+        return borg::gcp_secret_manager::SecretManagerClient::new(token)?
+            .fetch(resource)
+            .await
+            .with_context(|| format!("read GitHub App key from Secret Manager resource {resource}"))
+            .map(String::into_bytes);
+    }
     match &cfg.github.private_key_path {
         Some(path) => {
             std::fs::read(path).with_context(|| format!("read private key {}", path.display()))
         }
         None => std::env::var("BORG_APP_PRIVATE_KEY")
             .map(String::into_bytes)
-            .context("set github.private_key_path or BORG_APP_PRIVATE_KEY"),
+            .context(
+                "set github.private_key_path, github.private_key_secret, or BORG_APP_PRIVATE_KEY",
+            ),
     }
 }
 
@@ -796,6 +839,7 @@ static JANITOR_READ_PERMISSIONS: std::sync::LazyLock<serde_json::Value> =
 fn janitor_token(
     token_path: Option<&std::path::Path>,
     cfg: &QueenConfig,
+    app_private_key: &[u8],
     rate_limit: borg::github::RateLimit,
 ) -> Result<TokenSource> {
     let raw = match token_path {
@@ -818,7 +862,7 @@ fn janitor_token(
                 &cfg.github.api_base,
                 &cfg.github.org,
                 &cfg.github.app_id,
-                &private_key(cfg)?,
+                app_private_key,
             )?
             .with_rate_limit(rate_limit),
         ))),
@@ -839,11 +883,11 @@ async fn open_store(cfg: &QueenConfig) -> Result<Store> {
     Ok(store)
 }
 
-fn gcs_object_store(settings: &borg::config::LeadershipSettings) -> Result<Arc<GcsObjectStore>> {
+fn gcp_token_provider(credentials_path: Option<&Path>) -> Result<Arc<dyn GcsTokenProvider>> {
     let metadata_auth = std::env::var("BORG_GCS_USE_METADATA")
         .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
     let env_path = std::env::var_os("BORG_GCS_CREDENTIALS_PATH").map(PathBuf::from);
-    let credentials_path = env_path.as_deref().or(settings.credentials_path.as_deref());
+    let credentials_path = env_path.as_deref().or(credentials_path);
     let token: Arc<dyn GcsTokenProvider> = match credentials_path {
         Some(path) if !metadata_auth => {
             Arc::new(borg::gce::GoogleAccessTokenProvider::from_key_file(
@@ -853,6 +897,11 @@ fn gcs_object_store(settings: &borg::config::LeadershipSettings) -> Result<Arc<G
         }
         _ => Arc::new(MetadataTokenProvider::new()?),
     };
+    Ok(token)
+}
+
+fn gcs_object_store(settings: &borg::config::LeadershipSettings) -> Result<Arc<GcsObjectStore>> {
+    let token = gcp_token_provider(settings.credentials_path.as_deref())?;
     Ok(Arc::new(
         GcsObjectStore::new(settings.bucket.clone(), token)
             .context("configure shared Queen GCS store")?,
@@ -894,11 +943,12 @@ async fn bootstrap_shared_authority(path: &Path) -> Result<()> {
 
 async fn run_queen(path: &Path) -> Result<()> {
     let cfg = QueenConfig::load(path)?;
+    let app_private_key = private_key(&cfg).await?;
     let github = GithubClient::new(
         &cfg.github.api_base,
         &cfg.github.org,
         &cfg.github.app_id,
-        &private_key(&cfg)?,
+        &app_private_key,
     )?;
     let store = open_store(&cfg).await?;
     let shared_leadership =
@@ -982,6 +1032,7 @@ async fn run_queen(path: &Path) -> Result<()> {
             .as_ref()
             .and_then(|j| j.token_path.as_deref()),
         &cfg,
+        &app_private_key,
         github.rate_limit(),
     )?;
     let host_lost = {
@@ -1475,6 +1526,7 @@ async fn run_command(a: RunArgs) -> u8 {
             .and_then(|_| client_token(a.token_file.as_deref()))
             .map(borg::secret::Secret::new),
         queen: a.queen,
+        queen_urls: a.queen_urls,
         dir,
         tree: match (a.index, a.tree) {
             (_, Some(t)) => borg::run::TreeSource::Explicit(t),

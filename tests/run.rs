@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path as AxPath, State};
@@ -34,6 +35,7 @@ enum Mode {
     Refuse,
     /// Runs like `Run` but rejects the bundle upload.
     RefuseBundle,
+    MalformedSubmit,
 }
 
 struct Fake {
@@ -72,6 +74,7 @@ async fn submit(State(f): State<Shared>, Json(b): Json<Value>) -> Response {
         }
         Mode::Refuse => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Mode::Unauthorized => StatusCode::UNAUTHORIZED.into_response(),
+        Mode::MalformedSubmit => (StatusCode::CREATED, "not json").into_response(),
         Mode::Receipt | Mode::BadReusedDigest => {
             let mut receipt = receipt_for(&b);
             if f.mode == Mode::BadReusedDigest {
@@ -131,13 +134,16 @@ async fn show(State(f): State<Shared>, AxPath(_id): AxPath<String>) -> Json<Valu
 }
 
 async fn log(State(f): State<Shared>, AxPath(_id): AxPath<String>) -> Response {
+    let reads = {
+        let mut reads = f.log_reads.lock().unwrap();
+        *reads += 1;
+        *reads
+    };
     if matches!(f.mode, Mode::LostLog | Mode::JoinedLostLog) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     if f.mode == Mode::MultiChunk {
-        let mut reads = f.log_reads.lock().unwrap();
-        *reads += 1;
-        let last = *reads > 1;
+        let last = reads > 1;
         let mut response = if last {
             "second chunk\n"
         } else {
@@ -242,6 +248,39 @@ async fn fake_queen(mode: Mode) -> (String, Shared) {
     (url, f)
 }
 
+#[derive(Clone)]
+struct RedirectingQueen {
+    leader: String,
+    requests: Arc<AtomicUsize>,
+}
+
+async fn redirect_to_leader(
+    State(state): State<RedirectingQueen>,
+    request: axum::extract::Request,
+) -> Response {
+    state.requests.fetch_add(1, Ordering::Relaxed);
+    let location = format!("{}{}", state.leader, request.uri());
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(axum::http::header::LOCATION, location)
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+async fn redirecting_queen(leader: &str) -> (String, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .fallback(redirect_to_leader)
+        .with_state(RedirectingQueen {
+            leader: leader.to_owned(),
+            requests: Arc::clone(&requests),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, requests)
+}
+
 fn borg_bin() -> PathBuf {
     option_env!("CARGO_BIN_EXE_borg")
         .map(PathBuf::from)
@@ -318,6 +357,7 @@ fn opts(r: &Repo, queen: Option<String>, marker: &str) -> RunOptions {
             .as_ref()
             .map(|_| borg::secret::Secret::new("borg_client")),
         queen,
+        queen_urls: Vec::new(),
         dir: r.dir.clone(),
         tree: TreeSource::Head,
         repo: Some("example-org/app".into()),
@@ -338,6 +378,24 @@ fn opts(r: &Repo, queen: Option<String>, marker: &str) -> RunOptions {
 
 fn marker(r: &Repo) -> String {
     r.dir.join("ran-locally").display().to_string()
+}
+
+#[tokio::test]
+async fn remote_run_follows_only_a_configured_queen_redirect() {
+    let r = repo();
+    let (leader, fake) = fake_queen(Mode::Run).await;
+    let (follower, _) = redirecting_queen(&leader).await;
+    let mut o = opts(&r, Some(follower), &marker(&r));
+    o.remote_only = true;
+    o.wait_secs = 0;
+
+    assert_eq!(run(&o, &mut Vec::new()).await, 125);
+    assert!(fake.submitted.lock().unwrap().is_empty());
+
+    o.queen_urls.push(leader);
+    assert_eq!(run(&o, &mut Vec::new()).await, 3);
+    assert_eq!(fake.submitted.lock().unwrap().len(), 1);
+    assert!(!Path::new(&marker(&r)).exists());
 }
 
 #[test]
@@ -407,6 +465,61 @@ async fn a_remote_run_streams_the_log_and_returns_the_units_exit_code() {
 }
 
 #[tokio::test]
+async fn remote_run_remembers_the_queen_that_accepted_the_submission() {
+    let r = repo();
+    let (leader, fake) = fake_queen(Mode::Run).await;
+    let (follower, follower_requests) = redirecting_queen(&leader).await;
+    let mut o = opts(&r, Some(follower), &marker(&r));
+    o.queen_urls.push(leader);
+
+    assert_eq!(run(&o, &mut Vec::new()).await, 3);
+    assert_eq!(follower_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(*fake.log_reads.lock().unwrap(), 1);
+    assert!(!Path::new(&marker(&r)).exists());
+}
+
+#[tokio::test]
+async fn an_accepted_unit_failure_never_falls_back_to_local_execution() {
+    let r = repo();
+    for mode in [Mode::Failed, Mode::MalformedSubmit] {
+        let (url, _) = fake_queen(mode).await;
+        let mut o = opts(&r, Some(url), &marker(&r));
+        o.result_file = Some(r.dir.join("result.json"));
+
+        assert_eq!(run(&o, &mut Vec::new()).await, 125);
+        assert!(!Path::new(&marker(&r)).exists());
+        let result: Value =
+            serde_json::from_slice(&std::fs::read(o.result_file.unwrap()).unwrap()).unwrap();
+        assert!(
+            result["infrastructure_error"]
+                .as_str()
+                .unwrap()
+                .contains("refusing local fallback")
+        );
+        if mode == Mode::Failed {
+            assert_eq!(result["unit_id"], "u-1");
+        } else {
+            assert!(result["unit_id"].is_null());
+        }
+    }
+
+    let (url, _) = fake_queen(Mode::Failed).await;
+    let o = opts(&r, Some(url), &marker(&r));
+    let result = borg::run::fleet_only(&o, &mut Vec::new(), false)
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 125);
+    assert_eq!(result.unit_id.as_deref(), Some("u-1"));
+    assert!(
+        result
+            .infrastructure_error
+            .as_deref()
+            .is_some_and(|why| why.contains("refusing local fallback"))
+    );
+    assert!(!Path::new(&marker(&r)).exists());
+}
+
+#[tokio::test]
 async fn the_index_tree_is_what_a_hook_submits_and_travels_as_a_small_bundle() {
     let r = repo();
     std::fs::write(r.dir.join("a.txt"), "staged\n").unwrap();
@@ -460,7 +573,7 @@ async fn the_index_tree_is_what_a_hook_submits_and_travels_as_a_small_bundle() {
 }
 
 #[tokio::test]
-async fn a_pushed_tree_sends_no_bundle_and_a_refused_bundle_falls_back() {
+async fn a_pushed_tree_sends_no_bundle_and_a_refused_bundle_does_not_fallback() {
     let r = repo();
     let (url, fake) = fake_queen(Mode::Run).await;
     let mut o = opts(&r, Some(url), &marker(&r));
@@ -469,17 +582,17 @@ async fn a_pushed_tree_sends_no_bundle_and_a_refused_bundle_falls_back() {
     assert_eq!(fake.submitted.lock().unwrap()[0]["bundle"], false);
     assert!(fake.bundles.lock().unwrap().is_empty());
 
-    // The queen refuses the bundle (too large): the unit is cancelled and the
-    // command runs here.
+    // The queen accepts the unit but refuses its bundle. Cancellation is best
+    // effort, so the client must not risk a second local execution.
     std::fs::write(r.dir.join("a.txt"), "staged\n").unwrap();
     git(&r.dir, &["add", "a.txt"]);
     let (url, fake) = fake_queen(Mode::RefuseBundle).await;
     let mut o = opts(&r, Some(url), &marker(&r));
     o.tree = TreeSource::Index;
     o.publish = true;
-    assert_eq!(run(&o, &mut Vec::new()).await, 7);
+    assert_eq!(run(&o, &mut Vec::new()).await, 125);
     assert_eq!(*fake.cancelled.lock().unwrap(), 1);
-    assert!(Path::new(&marker(&r)).exists());
+    assert!(!Path::new(&marker(&r)).exists());
 }
 
 #[tokio::test]
@@ -506,28 +619,28 @@ async fn an_unreachable_or_refusing_queen_falls_back_to_running_here() {
 }
 
 #[tokio::test]
-async fn no_drone_within_the_wait_cancels_the_unit_and_runs_here() {
+async fn no_drone_within_the_wait_does_not_reexecute_accepted_work_locally() {
     let r = repo();
     let (url, fake) = fake_queen(Mode::Queued).await;
     let started = std::time::Instant::now();
     assert_eq!(
         run(&opts(&r, Some(url), &marker(&r)), &mut Vec::new()).await,
-        7
+        125
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(*fake.cancelled.lock().unwrap(), 1);
-    assert!(Path::new(&marker(&r)).exists());
+    assert!(!Path::new(&marker(&r)).exists());
 }
 
 #[tokio::test]
-async fn a_unit_that_failed_for_infrastructure_reasons_is_run_here_instead() {
+async fn an_accepted_unit_that_failed_is_not_reexecuted_locally() {
     let r = repo();
     let (url, _) = fake_queen(Mode::Failed).await;
     assert_eq!(
         run(&opts(&r, Some(url), &marker(&r)), &mut Vec::new()).await,
-        7
+        125
     );
-    assert!(Path::new(&marker(&r)).exists());
+    assert!(!Path::new(&marker(&r)).exists());
 }
 
 #[test]
@@ -639,19 +752,16 @@ async fn remote_only_requires_configuration_a_resolvable_published_tree_and_a_re
 }
 
 #[tokio::test]
-async fn leaving_a_joined_unit_does_not_cancel_another_subscribers_work() {
+async fn leaving_a_joined_unit_never_reexecutes_it_locally() {
     for remote_only in [false, true] {
         let r = repo();
         let (url, fake) = fake_queen(Mode::Joined).await;
         let mut o = opts(&r, Some(url), &marker(&r));
         o.remote_only = remote_only;
         o.wait_secs = 0;
-        assert_eq!(
-            run(&o, &mut Vec::new()).await,
-            if remote_only { 125 } else { 7 }
-        );
+        assert_eq!(run(&o, &mut Vec::new()).await, 125);
         assert_eq!(*fake.cancelled.lock().unwrap(), 0);
-        assert_eq!(Path::new(&marker(&r)).exists(), !remote_only);
+        assert!(!Path::new(&marker(&r)).exists());
     }
 }
 

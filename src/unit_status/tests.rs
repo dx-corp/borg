@@ -162,6 +162,53 @@ async fn collecting_without_a_queen_or_a_drone_still_reports_both() {
     assert!(report.explained.is_empty());
 }
 
+#[tokio::test]
+async fn placement_uses_the_leader_capacity_reported_by_a_follower() {
+    use axum::Json;
+    use axum::routing::get;
+
+    async fn serve_status(status: Value) -> String {
+        let app = axum::Router::new().route(
+            "/status",
+            get(move || {
+                let status = status.clone();
+                async move { Json(status) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}")
+    }
+
+    let leader = serve_status(json!({
+        "leadership": {"role": "leader", "leader": "http://leader", "epoch": 8},
+        "drones": [{
+            "hostname": "linux-runner",
+            "kind": "vm",
+            "runs_units": true,
+            "accepting": true,
+            "fresh": true,
+            "theoretical_slots": {"medium": 1}
+        }]
+    }))
+    .await;
+    let follower = serve_status(json!({
+        "leadership": {"role": "follower", "leader": leader, "epoch": 7},
+        "drones": []
+    }))
+    .await;
+
+    placeable_elsewhere(
+        &follower,
+        Some("workstation"),
+        "linux-x86_64",
+        Class::Medium,
+    )
+    .await
+    .expect("the active leader has an eligible Linux drone");
+}
+
 #[test]
 fn an_explanation_with_no_retained_decision_says_nothing() {
     assert_eq!(why_not_placed(&Explanation::new("u-1", Vec::new())), None);

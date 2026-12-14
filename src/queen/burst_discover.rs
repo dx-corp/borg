@@ -1,6 +1,6 @@
 //! Reconciling the queen's burst VM records with what Compute Engine runs.
 
-use super::Queen;
+use super::{BurstTick, Queen};
 use crate::burst::{BurstSettings, Decision as BurstDecision};
 use crate::gce::GceClient;
 use crate::store::DroneRow;
@@ -18,14 +18,14 @@ impl Queen {
         cfg: &BurstSettings,
         gce: &GceClient,
         rows: &[DroneRow],
-        now: i64,
+        tick: BurstTick,
     ) -> Vec<BurstDecision> {
         let listed = match gce.list_burst_instances().await {
             Ok(listed) => listed,
             Err(e) => {
                 tracing::warn!("burst: list burst VMs failed: {e}");
                 return vec![BurstDecision::new(
-                    now,
+                    tick.now,
                     false,
                     "discover_failed",
                     None,
@@ -44,13 +44,13 @@ impl Queen {
                 let enrolled = ours && rows.iter().any(|r| r.name == l.drone);
                 let drone = if ours { l.drone.clone() } else { l.vm.clone() };
                 if !tracked {
-                    let created = l.created_at.map_or(now, |t| t.min(now));
+                    let created = l.created_at.map_or(tick.now, |t| t.min(tick.now));
                     let mut vm =
                         crate::burst::new_vm(drone.clone(), l.vm.clone(), l.zone.clone(), created);
                     if !enrolled {
                         // Not provisioning: it never will. Draining also
                         // makes the rule delete it if the delete below fails.
-                        vm.draining_at = Some(now);
+                        vm.draining_at = Some(tick.now);
                     }
                     sim.vms.push(vm);
                     tracing::warn!(
@@ -66,17 +66,26 @@ impl Queen {
         }
         let mut out = Vec::new();
         for (drone, l) in doomed {
+            if !self.is_leader_epoch(tick.epoch) {
+                break;
+            }
             let (action, detail) = match gce.delete_instance(&l.zone, &l.vm).await {
                 Ok(_) => {
+                    if !self.is_leader_epoch(tick.epoch) {
+                        break;
+                    }
                     {
                         let mut sim = self.lock_burst();
                         for v in sim.vms.iter_mut().filter(|v| v.vm == l.vm) {
-                            v.ended_at.get_or_insert(now);
+                            v.ended_at.get_or_insert(tick.now);
                         }
                     }
                     // Its tailnet device, if it ever joined, has the drone label's name.
                     if owned(&l.drone) {
                         crate::tskey::remove_device(cfg.gce(), &l.drone).await;
+                        if !self.is_leader_epoch(tick.epoch) {
+                            break;
+                        }
                     }
                     (
                         "delete",
@@ -93,7 +102,13 @@ impl Queen {
                     ),
                 ),
             };
-            out.push(BurstDecision::new(now, false, action, Some(drone), detail));
+            out.push(BurstDecision::new(
+                tick.now,
+                false,
+                action,
+                Some(drone),
+                detail,
+            ));
         }
         out
     }

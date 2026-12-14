@@ -45,14 +45,39 @@ pub struct GithubSettings {
     pub org: String,
     /// GitHub App id (or client id).
     pub app_id: String,
-    /// PEM private key file. If absent, `BORG_APP_PRIVATE_KEY` must hold the
-    /// PEM text.
+    /// Local PEM key file. If neither key source is configured, use
+    /// `BORG_APP_PRIVATE_KEY` for development.
     #[serde(default)]
     pub private_key_path: Option<PathBuf>,
+    /// Google Secret Manager resource name for the App private key. Mutually
+    /// exclusive with private_key_path; requires Secret Accessor permission.
+    #[serde(default)]
+    pub private_key_secret: Option<String>,
     #[serde(default = "default_api_base")]
     pub api_base: String,
     #[serde(default = "default_runner_group")]
     pub runner_group_id: u64,
+}
+
+impl GithubSettings {
+    fn validate(&self) -> Result<(), String> {
+        match (&self.private_key_path, &self.private_key_secret) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "github.private_key_path and github.private_key_secret are mutually exclusive"
+                        .to_owned(),
+                );
+            }
+            (_, Some(resource)) => {
+                crate::gcp_secret_manager::validate_resource(resource).map_err(|_| {
+                    "github.private_key_secret is not a valid Secret Manager resource name"
+                        .to_owned()
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 fn default_api_base() -> String {
@@ -941,6 +966,7 @@ impl QueenConfig {
         if self.github.org.is_empty() || self.github.app_id.is_empty() {
             return bad("github.org and github.app_id are required");
         }
+        self.github.validate().map_err(ConfigError::Invalid)?;
         if self.repos.is_empty() {
             return bad("repos must name at least one owner/name repository");
         }
@@ -1060,6 +1086,23 @@ mod tests {
     use crate::classes::Scope;
 
     const MIN: &str = r#"{"github":{"org":"example-org","app_id":"1"},"repos":["example-org/app"],"db_path":"/tmp/q.db"}"#;
+
+    #[test]
+    fn github_private_key_secret_requires_a_valid_exclusive_resource_reference() {
+        let valid = MIN.replace(
+            r#""app_id":"1""#,
+            r#""app_id":"1","private_key_secret":"projects/example-project/secrets/borg-app-key/versions/latest""#,
+        );
+        assert!(QueenConfig::from_json(&valid).is_ok());
+
+        for fields in [
+            r#""private_key_secret":"projects/example-project/secrets/borg-app-key/versions/0""#,
+            r#""private_key_path":"/etc/borg/app.pem","private_key_secret":"projects/example-project/secrets/borg-app-key/versions/latest""#,
+        ] {
+            let invalid = MIN.replace(r#""app_id":"1""#, &format!(r#""app_id":"1",{fields}"#));
+            assert!(QueenConfig::from_json(&invalid).is_err(), "{fields}");
+        }
+    }
 
     #[test]
     fn minimal_config_gets_defaults() {

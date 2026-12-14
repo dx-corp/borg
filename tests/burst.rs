@@ -1,6 +1,7 @@
 use crate::support;
 
 use serde_json::{Value, json};
+use std::sync::Arc;
 use support::Harness;
 use time::OffsetDateTime;
 
@@ -563,6 +564,85 @@ async fn an_allowance_that_ends_while_the_insert_refreshes_its_token_sends_no_in
         return;
     }
     panic!("no margin let the create get past its first check and read the template");
+}
+
+#[tokio::test]
+async fn demotion_during_insert_authentication_sends_no_burst_vm_create() {
+    let h = Harness::start_follower_with(live_config(), "http://leader.example.test").await;
+    h.state().gce_token_ttl_secs = Some(60);
+    h.state().gce_token_delay_after_template_ms = Some(5_000);
+    h.queue_job(1, "borg-ci-heavy", 5);
+    h.queue_job(2, "borg-ci-heavy", 5);
+
+    let lease_store = Arc::new(support::MemoryLeaseStore::default());
+    let authority_store = Arc::new(support::MemoryAuthorityStore::default());
+    let queen = h.queen.clone();
+    let lease_driver = Arc::clone(&lease_store);
+    let leadership = tokio::spawn(async move {
+        borg::leadership::run_shared(
+            queen,
+            borg::lead::LeadSettings {
+                ttl_secs: 30,
+                renew_secs: 3,
+            },
+            "http://queen.example.test".into(),
+            lease_driver,
+            authority_store,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !h.queen.is_leader_epoch(1) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("shared leader must load authority before becoming active");
+
+    let start = OffsetDateTime::now_utc();
+    h.queen
+        .tick(start - time::Duration::seconds(600))
+        .await
+        .unwrap();
+    let queen = h.queen.clone();
+    let tick = tokio::spawn(async move { queen.tick(start).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let insert_auth_started = {
+                let state = h.state();
+                state.gce_template_reads > 0 && state.gce_delayed_token_requests > 0
+            };
+            if insert_auth_started {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the VM insert should reach its delayed authentication request");
+
+    lease_store
+        .install_successor(borg::lead::LeaseRecord {
+            holder: "successor".into(),
+            leader_url: Some("http://successor.example.test".into()),
+            epoch: 2,
+            expires_at: OffsetDateTime::now_utc().unix_timestamp() + 30,
+        })
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while h.queen.is_leader_epoch(1) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the old epoch must step down after the lease changes");
+    tick.await.unwrap().unwrap();
+    leadership.abort();
+
+    assert!(
+        h.state().gce_instances.is_empty(),
+        "demoted epoch must not send the instance insert"
+    );
 }
 
 #[tokio::test]

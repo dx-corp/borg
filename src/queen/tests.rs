@@ -1,5 +1,199 @@
 use super::*;
 
+#[tokio::test]
+async fn stale_tick_cannot_delete_a_successor_epoch_runner() {
+    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+    use aws_lc_rs::rsa::{KeyPair, KeySize};
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::{delete, get, post};
+    use axum::{Json, Router};
+    use base64::Engine as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn issue_token() -> Json<serde_json::Value> {
+        Json(serde_json::json!({
+            "token": "installation-token",
+            "expires_at": "2099-01-01T00:00:00Z"
+        }))
+    }
+
+    async fn delete_runner(State(deletes): State<Arc<AtomicUsize>>) -> StatusCode {
+        deletes.fetch_add(1, Ordering::Relaxed);
+        StatusCode::NO_CONTENT
+    }
+
+    let key_pair = KeyPair::generate(KeySize::Rsa2048).unwrap();
+    let der = AsDer::<Pkcs8V1Der>::as_der(&key_pair).unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        encoded
+            .as_bytes()
+            .chunks(64)
+            .map(std::str::from_utf8)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+    );
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/orgs/example-org/installation",
+            get(|| async { Json(serde_json::json!({"id": 1})) }),
+        )
+        .route("/app/installations/1/access_tokens", post(issue_token))
+        .route(
+            "/orgs/example-org/actions/runners/{id}",
+            delete(delete_runner),
+        )
+        .with_state(Arc::clone(&deletes));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let cfg = crate::config::QueenConfig::from_json(
+        &serde_json::json!({
+            "github": {
+                "org": "example-org",
+                "app_id": "1",
+                "api_base": api_base,
+            },
+            "repos": ["example-org/app"],
+            "db_path": "unused.db"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let github = crate::github::GithubClient::new(
+        &cfg.github.api_base,
+        &cfg.github.org,
+        &cfg.github.app_id,
+        pem.as_bytes(),
+    )
+    .unwrap();
+    let queen = Queen::new(
+        cfg,
+        crate::store::Store::open_in_memory().await.unwrap(),
+        github,
+    )
+    .with_shared_leadership("https://old-queen.example.test".into());
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    queen.set_shared_role_with_expiry(&crate::lead::Role::Leader { epoch: 7 }, Some(now + 60));
+    let tick_epoch = queen.leadership_epoch();
+    assert!(queen.is_leader_epoch(tick_epoch));
+
+    queen.set_shared_role(&crate::lead::Role::Follower {
+        leader: Some("successor".into()),
+        leader_url: Some("https://successor.example.test".into()),
+        epoch: 8,
+    });
+    let runner = crate::github::Runner {
+        id: 42,
+        name: crate::lead::runner_name(&queen.runner_prefix(), "successor", 8, "lease"),
+        status: "offline".into(),
+        busy: false,
+        labels: Vec::new(),
+    };
+    let ours = HashMap::from([(runner.name.as_str(), &runner)]);
+
+    queen.reap(&ours, &[], tick_epoch).await;
+
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn stale_tick_cannot_expire_a_drone_after_demotion() {
+    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+    use aws_lc_rs::rsa::{KeyPair, KeySize};
+    use base64::Engine as _;
+
+    let key_pair = KeyPair::generate(KeySize::Rsa2048).unwrap();
+    let der = AsDer::<Pkcs8V1Der>::as_der(&key_pair).unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        encoded
+            .as_bytes()
+            .chunks(64)
+            .map(std::str::from_utf8)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+    );
+    let cfg = crate::config::QueenConfig::from_json(
+        &serde_json::json!({
+            "github": {
+                "org": "example-org",
+                "app_id": "1",
+                "api_base": "http://127.0.0.1:1",
+            },
+            "repos": ["example-org/app"],
+            "db_path": "unused.db",
+            "drone_expiry": {"after_secs": 30}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = crate::store::Store::open_in_memory().await.unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    store
+        .enroll("stale-drone", "token-hash", now - 3600)
+        .await
+        .unwrap();
+    store
+        .record_heartbeat(
+            "stale-drone",
+            &crate::probe::Capacity {
+                hostname: "host-a".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                kind: crate::probe::HostKind::Vm,
+                vcpu: 4,
+                mem_mib: 8192,
+                free_disk_mib: None,
+                docker_usable: true,
+                mise_version: None,
+                git_version: None,
+            },
+            &crate::allocator::HostCaps::default(),
+            true,
+            &[],
+            now - 3600,
+        )
+        .await
+        .unwrap();
+    let github = crate::github::GithubClient::new(
+        &cfg.github.api_base,
+        &cfg.github.org,
+        &cfg.github.app_id,
+        pem.as_bytes(),
+    )
+    .unwrap();
+    let queen = Queen::new(cfg, store, github)
+        .with_shared_leadership("https://old-queen.example.test".into());
+    queen.set_shared_role_with_expiry(&crate::lead::Role::Leader { epoch: 7 }, Some(now + 60));
+    let tick_epoch = queen.leadership_epoch();
+    queen.set_shared_role(&crate::lead::Role::Follower {
+        leader: Some("successor".into()),
+        leader_url: Some("https://successor.example.test".into()),
+        epoch: 8,
+    });
+
+    queen.expire_drones(now, tick_epoch).await.unwrap();
+
+    assert_eq!(
+        queen
+            .store()
+            .drone_for_token_hash("token-hash")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("stale-drone")
+    );
+}
+
 #[test]
 fn admission_pressure_is_the_mean_of_the_fresh_window() {
     assert_eq!(pressure_window_mean(&[], 1000, 180), None);

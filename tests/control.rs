@@ -3,11 +3,75 @@
 
 use crate::support;
 
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION, header::LOCATION};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get as axum_get;
+use axum::{Json, Router};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use support::Harness;
 use time::OffsetDateTime;
 
 const TOKEN: &str = "borg_control_token_for_tests_0123456789abcdef";
+
+async fn control_response(
+    State(requests): State<Arc<AtomicUsize>>,
+    headers: HeaderMap,
+) -> Response {
+    requests.fetch_add(1, Ordering::Relaxed);
+    if headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        == Some(&format!("Bearer {TOKEN}"))
+    {
+        Json(json!({"status": "ok"})).into_response()
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+async fn redirect_to_leader(
+    State(leader): State<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let location = format!("{leader}{}", request.uri());
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(LOCATION, location)
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+async fn redirect_fixture() -> (String, String, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let leader = Router::new()
+        .route("/v1/control/burst", axum_get(control_response))
+        .with_state(Arc::clone(&requests));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, leader).await });
+
+    let follower = Router::new()
+        .fallback(redirect_to_leader)
+        .with_state(leader_url.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let follower_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, follower).await });
+    (leader_url, follower_url, requests)
+}
+
+async fn run_queen_ctl(follower: &str, trusted: Option<&str>) -> std::process::Output {
+    let mut command = tokio::process::Command::new(crate::admin_cli::borg_bin());
+    command
+        .args(["queen-ctl", "--queen", follower, "--json"])
+        .env("BORG_CONTROL_TOKEN", TOKEN);
+    if let Some(leader) = trusted {
+        command.args(["--queen-url", leader]);
+    }
+    command.arg("status").output().await.unwrap()
+}
 
 fn config(token_path: &std::path::Path) -> Value {
     json!({
@@ -74,6 +138,24 @@ async fn control_api_is_absent_without_a_control_block() {
         get(&h, "/v1/control/audit", Some(TOKEN)).await.status(),
         404
     );
+}
+
+#[tokio::test]
+async fn queen_ctl_forwards_credentials_only_to_configured_queen_redirects() {
+    let (leader, follower, requests) = redirect_fixture().await;
+
+    let trusted = run_queen_ctl(&follower, Some(&leader)).await;
+    assert!(
+        trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    assert!(String::from_utf8_lossy(&trusted.stdout).contains("\"status\": \"ok\""));
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+    let untrusted = run_queen_ctl(&follower, None).await;
+    assert!(!untrusted.status.success());
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

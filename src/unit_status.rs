@@ -12,6 +12,7 @@
 //!   what holds memory on this host, and each waiting local build with its
 //!   reason.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -344,20 +345,47 @@ pub fn render_text(report: &UnitsReport) -> String {
 }
 
 async fn queen_status(queen: &str) -> Result<Value, String> {
-    let url = format!("{}/status", queen.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
-    client
-        .get(&url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| format!("GET {url}: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("unreadable status: {e}"))
+    let mut current = queen.trim_end_matches('/').to_owned();
+    let mut visited = HashSet::new();
+    for _ in 0..3 {
+        if !visited.insert(current.clone()) {
+            return Err("queen leadership status contains a cycle".into());
+        }
+        let url = format!("{current}/status");
+        let status = client
+            .get(&url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("GET {url}: {e}"))?
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("unreadable status: {e}"))?;
+        let leadership = status.get("leadership");
+        if leadership
+            .and_then(|v| v.get("role"))
+            .and_then(Value::as_str)
+            != Some("follower")
+        {
+            return Ok(status);
+        }
+        let Some(next) = leadership
+            .and_then(|v| v.get("leader"))
+            .and_then(Value::as_str)
+            .and_then(|value| reqwest::Url::parse(value).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .map(|url| url.to_string())
+        else {
+            return Ok(status);
+        };
+        current = next.trim_end_matches('/').to_owned();
+    }
+    Err("queen leadership changed too often to establish current capacity".into())
 }
 
 async fn queen_units(queen: &str) -> Result<Value, String> {

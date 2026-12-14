@@ -1004,8 +1004,16 @@ async fn run_fleet(
         ));
     }
     let profile = profile_env(env_var);
+    let queen_urls = env_var("BORG_QUEEN_URLS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .collect();
     let opts = RunOptions {
         queen,
+        queen_urls,
         token,
         dir: snap.root.clone(),
         tree: TreeSource::Explicit(snap.tree.clone()),
