@@ -1090,18 +1090,15 @@ async fn run_queen(path: &Path) -> Result<()> {
                 &settings,
             ) => result.context("acquire shared Queen leadership")?,
         };
-        let epoch = guard.epoch;
-        match borg::authority::take_over(authority_store, queen.store(), epoch).await {
-            Ok(()) => {
-                queen = queen.with_local_leader(guard);
-                Some((lease_store, leader, epoch))
-            }
-            Err(error) => {
-                tracing::error!(%error, epoch, "shared authority unavailable; Queen remains a follower");
-                drop(guard);
-                None
-            }
+        borg::authority::take_over(authority_store, queen.store(), guard.epoch)
+            .await
+            .context("load shared Queen authority before serving")?;
+        if !guard.is_current() {
+            bail!("shared Queen lease expired during authority restore");
         }
+        let monitor = guard.monitor();
+        queen = queen.with_local_leader(guard);
+        Some((lease_store, leader, monitor))
     } else if let Some(settings) = &queen.config().local_leader {
         let db_path = &queen.config().db_path;
         let lease_store: Arc<dyn LeaseStore> = Arc::new(queen.store().clone());
@@ -1110,9 +1107,9 @@ async fn run_queen(path: &Path) -> Result<()> {
             result = borg::local_lead::LocalLeader::acquire(db_path, lease_store.as_ref(), settings) =>
                 result.context("acquire local Queen leadership")?,
         };
-        let epoch = guard.epoch;
+        let monitor = guard.monitor();
         queen = queen.with_local_leader(guard);
-        Some((lease_store, leader, epoch))
+        Some((lease_store, leader, monitor))
     } else {
         None
     };
@@ -1120,17 +1117,27 @@ async fn run_queen(path: &Path) -> Result<()> {
         .await
         .with_context(|| format!("bind {}", queen.config().listen))?;
     tracing::info!("queen listening on {}", queen.config().listen);
+    let store = queen.store().clone();
+    let (failed, mut failure) = tokio::sync::oneshot::channel();
     api::serve(Arc::new(queen), listener, async move {
-        if let Some((lease_store, leader, epoch)) = leadership {
-            tokio::select! {
-                () = shutdown => {}
-                () = borg::local_lead::leadership_lost(lease_store, leader, epoch) => {}
-            }
+        if let Some((lease_store, leader, monitor)) = leadership {
+            let reason = tokio::select! {
+                () = shutdown => return,
+                () = monitor.leadership_lost(lease_store, leader) => "Queen leadership lost",
+                () = store.authority_failed() => "Queen authority publication failed",
+            };
+            store.set_authority_ready(false);
+            let _ = failed.send(reason);
         } else {
             shutdown.await;
         }
     })
     .await?;
+    // Preserve graceful draining, but let restart-on-failure supervisors
+    // distinguish lost authority from an operator-requested shutdown.
+    if let Ok(reason) = failure.try_recv() {
+        bail!("{reason}");
+    }
     Ok(())
 }
 

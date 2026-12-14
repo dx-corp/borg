@@ -584,6 +584,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_publish_signals_lease_release_and_keeps_authority_closed() {
+        let (source, _) = seeded_store().await;
+        let store = Store::open_in_memory().await.unwrap();
+        let objects = Arc::new(MemoryObjects::default());
+        bootstrap(objects.as_ref(), &source).await.unwrap();
+        take_over(objects.clone(), &store, 1).await.unwrap();
+        // Another writer has claimed the same object.
+        let (snapshot, generation) = objects.read().await.unwrap().unwrap();
+        objects
+            .write(&snapshot, Precondition::Generation(generation))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.enroll("new", "new-hash", 42).await,
+            Err(StoreError::Authority(_))
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(1), store.authority_failed())
+            .await
+            .unwrap();
+        assert!(!store.authority_ready());
+    }
+
+    #[tokio::test]
     async fn failed_authority_load_keeps_store_follower_and_blocks_enrollment() {
         let store = Store::open_in_memory().await.unwrap();
         store.set_authority_ready(true);

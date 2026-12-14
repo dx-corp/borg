@@ -1713,47 +1713,43 @@ these configured dollar estimates without credentials.
 
 #### Temporary budget (`budget.temporary`)
 
-A founder-approved raise (or cut) for a fixed time goes in
-`burst.budget.temporary`, never in the base values:
+Each founder-approved raise goes in `burst.budget.temporary`, never in the
+base values. Raises expire independently, and every unexpired raise is
+combined with the base by taking the highest value for each field:
 
 ```json
 "budget": {
   "drone_hours_per_day": 192, "drone_hours_per_month": 5000, "reserve_hours": 2,
   "max_estimated_usd_per_day": 140, "max_estimated_usd_per_month": 3500,
-  "temporary": {
+  "temporary": [{
     "max_estimated_usd_per_day": 165, "drone_hours_per_day": 312, "max_drones": 13,
     "expires_at": "2026-12-08T07:30:00Z",
     "approved_by": "haasonsaas",
     "reason": "founder 2026-12-07: \"extend gcp cap to 200\", \"i just meant for one day\""
-  }
+  }]
 }
 ```
 
-It sets any of `drone_hours_per_day`, `drone_hours_per_month`,
-`max_estimated_usd_per_day`, `max_estimated_usd_per_month`,
-`reserve_hours`, `max_drones` (which replaces `burst.max_drones`, the cap
-across every pool; each pool's own cap still binds) and `pool_max_drones`
-(a map from pool name to the `max_drones` that replaces that pool's own, 1
-to 10, for example `{"shared": 6, "light": 8}`; every name must be a
-configured pool), and needs `expires_at` (RFC 3339, like
-`burst.allowance.expires_at`), `approved_by` and `reason`. Before
-`expires_at` the queen runs on the base budget with those values replaced;
-from the first pass at or after it, on the base budget alone. Nothing needs
-restarting or editing when it ends. Control-API overrides of the drone-hour
-budgets still apply on top.
+An entry can set `drone_hours_per_day`, `drone_hours_per_month`,
+`max_estimated_usd_per_day`, `max_estimated_usd_per_month`, `reserve_hours`,
+`max_drones` (the cap across all pools; each pool's own cap still binds) and
+`pool_max_drones` (a map from pool name to its cap, 1 to 10, for example
+`{"shared": 6, "light": 8}`; every name must be a configured pool). Each
+entry needs its own `expires_at` (RFC 3339, like
+`burst.allowance.expires_at`), `approved_by` and `reason`. An expired entry
+stops applying on the next pass; nothing needs restarting or editing.
+Control-API overrides of the drone-hour budgets still apply on top.
 
-For overlapping approvals with different end times, keep the longer-lived
-raise in `temporary` and add shorter-lived layers in
-`temporary_overrides`, in order from longest-lived to shortest-lived:
+For overlapping approvals, put every entry in the same list. Entry order does
+not matter:
 
 ```json
 "budget": {
-  "temporary": {
+  "temporary": [{
     "max_estimated_usd_per_day": 300, "drone_hours_per_day": 360,
     "expires_at": "2027-01-01T08:00:00Z",
     "approved_by": "haasonsaas", "reason": "year-end raise"
-  },
-  "temporary_overrides": [{
+  }, {
     "max_estimated_usd_per_day": 450, "drone_hours_per_day": 480,
     "expires_at": "2026-12-14T08:00:00Z",
     "approved_by": "haasonsaas", "reason": "one-day raise"
@@ -1761,30 +1757,26 @@ raise in `temporary` and add shorter-lived layers in
 }
 ```
 
-Each override must expire strictly before the layer before it, and requires
-its own `approved_by`, `reason`, `expires_at` and at least one value. Later
-layers replace only the values they set; when one expires, the preceding
-layer takes effect again. With this example the values step from 450/480 to
-300/360 on Dec 14, then to the base budget on Jan 1. A single `temporary`
-object keeps its existing behavior. `/status` exposes active
-`temporary_overrides` alongside `temporary`, and `borg queen-ctl status` prints
-each active layer's expiry.
+The one-day raise wins for the USD/day and drone-hours/day fields while both
+entries are active. When it expires, the year-end raise remains; when that
+expires, the base values apply. A legacy single-object `temporary` value is
+still accepted as one raise. The older `temporary_overrides` field is also
+accepted for existing configs, but new entries should use the `temporary`
+list.
 
-Config validation rejects a temporary layer that sets no value, lacks
-`approved_by`, `reason` or a parseable `expires_at`, violates the expiry
-ordering, or makes a budget that would fail the base rules (day above month,
-one dollar limit without the other, a nonpositive value, `max_drones` outside
-1 to 20). `burst.ceilings` bounds the base budget and the control API, not
-temporary layers, so a raise above the ceilings is valid. A unit test
-validates the committed `config/borg/queen.json`, because a queen that fetches
-an invalid config keeps its old one without a visible error. An expired block
-is still valid; delete it at the next config edit.
+Config validation rejects any entry that sets no value, lacks `approved_by`,
+`reason` or a parseable `expires_at`, has a nonpositive/nonfinite value, or
+makes an effective budget invalid (day above month or one dollar limit
+without the other). Each raise's `max_drones` and drone-hour values must stay
+within `burst.ceilings`; if `ceilings` is omitted, the base values are the
+limits. `max_drones` remains in 1 to 20. A unit test validates the committed
+`config/borg/queen.json`, because a queen that fetches an invalid config keeps
+its old one without a visible error. Expired entries remain valid and stop
+applying without a cleanup edit.
 
-While they apply, `/status` `burst.budget` shows the values in force and the
-active `temporary` object plus `temporary_overrides` with each layer's
-`expires_at`, `approved_by` and `reason`. `borg queen-ctl status` prints one
-`budget: temporary until <expires_at>` line per active layer. When a layer
-ends it disappears and the preceding layer's values take effect.
+While they apply, `/status` `burst.budget.temporary` shows every active raise
+with its `expires_at`, `approved_by` and `reason`. `borg queen-ctl status`
+prints one `budget: temporary until <expires_at>` line per active raise.
 
 #### Burst rule (`burst`)
 

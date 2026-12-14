@@ -710,7 +710,9 @@ pub fn render_status(v: &Value) -> Vec<String> {
         ));
         let mut temporary_layers = Vec::new();
         let temporary = &b["budget"]["temporary"];
-        if !temporary.is_null() {
+        if let Some(raises) = temporary.as_array() {
+            temporary_layers.extend(raises.iter());
+        } else if !temporary.is_null() {
             temporary_layers.push(temporary);
         }
         if let Some(overrides) = b["budget"]["temporary_overrides"].as_array() {
@@ -1039,8 +1041,10 @@ mod tests {
                       "spend": {"day_hours": 1.25, "month_hours": 40.0},
                       "budget": {
                           "drone_hours_per_day": 32.0, "drone_hours_per_month": 150.0,
-                          "temporary": {"expires_at": "2027-01-01T08:00:00Z", "approved_by": "haasonsaas", "reason": "year-end raise"},
-                          "temporary_overrides": [{"expires_at": "2026-12-14T08:00:00Z", "approved_by": "haasonsaas", "reason": "one-day raise"}]
+                          "temporary": [
+                              {"expires_at": "2027-01-01T08:00:00Z", "approved_by": "haasonsaas", "reason": "year-end raise"},
+                              {"expires_at": "2026-12-14T08:00:00Z", "approved_by": "haasonsaas", "reason": "one-day raise"}
+                          ]
                       },
                       "over_budget": false},
             "capacity": {"heavy": {"schedulable_slots": 4, "free_slots": 1, "unmet_main": 0,

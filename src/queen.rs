@@ -455,12 +455,6 @@ impl Queen {
         }
     }
 
-    #[must_use]
-    pub fn with_local_leader(mut self, leader: crate::local_lead::LocalLeader) -> Self {
-        self.local_leader = Some(leader);
-        self
-    }
-
     fn mint_runner_name(&self, prefix: &str, drone: &str, lease: &str) -> String {
         if let Some(leader) = &self.local_leader {
             crate::lead::runner_name(prefix, drone, leader.epoch, lease)
@@ -1046,6 +1040,7 @@ impl Queen {
                 .get(&grant.drone_id)
                 .map_or(&[][..], Vec::as_slice);
             let labels = jit_labels(&cap.os, &cap.arch, extra, &grant.labels);
+            self.check_mint_authority()?;
             let minted = match self
                 .github
                 .mint_jit_runner(
@@ -1401,6 +1396,7 @@ impl Queen {
                         extra,
                         &self.cfg.classes.runner_labels(class, Scope::Deploy),
                     );
+                    self.check_mint_authority()?;
                     let minted = match self
                         .github
                         .mint_jit_runner(

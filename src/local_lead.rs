@@ -6,6 +6,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use sqlx::Row;
@@ -19,10 +20,26 @@ use crate::wake::BoxFuture;
 
 pub struct LocalLeader {
     _guard: File,
+    deadline: Arc<AtomicI64>,
     pub epoch: u64,
 }
 
 impl LocalLeader {
+    pub fn is_current(&self) -> bool {
+        self.valid_at(OffsetDateTime::now_utc().unix_timestamp())
+    }
+
+    fn valid_at(&self, now: i64) -> bool {
+        now < self.deadline.load(Ordering::Acquire)
+    }
+
+    pub fn monitor(&self) -> LeaseMonitor {
+        LeaseMonitor {
+            deadline: self.deadline.clone(),
+            epoch: self.epoch,
+        }
+    }
+
     /// Wait for both the old process and its lease to be gone.
     pub async fn acquire(
         db_path: &Path,
@@ -51,6 +68,7 @@ impl LocalLeader {
                 return Ok((
                     Self {
                         _guard: guard,
+                        deadline: Arc::new(AtomicI64::new(leader.held_expires_at().unwrap_or(0))),
                         epoch,
                     },
                     leader,
@@ -61,18 +79,41 @@ impl LocalLeader {
     }
 }
 
-/// Drive renewals independently of reconciliation and stop the listener if
-/// leadership lapses. The operating system lock still fences the successor
-/// until shutdown drains or abandons all work.
-pub async fn leadership_lost(store: Arc<dyn LeaseStore>, mut leader: Leader, epoch: u64) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let role = leader
-            .step(store.as_ref(), OffsetDateTime::now_utc().unix_timestamp())
-            .await;
-        if role != (Role::Leader { epoch }) {
-            tracing::error!(?role, "local Queen leadership lost");
-            return;
+/// Only a successful renewal of this same epoch extends the mint window.
+/// Dropping the monitor fences a draining pass, even during clean shutdown.
+pub struct LeaseMonitor {
+    deadline: Arc<AtomicI64>,
+    epoch: u64,
+}
+
+impl Drop for LeaseMonitor {
+    fn drop(&mut self) {
+        self.deadline.store(0, Ordering::Release);
+    }
+}
+
+impl LeaseMonitor {
+    fn observe(&self, leader: &Leader, now: i64) -> bool {
+        let end = leader.held_expires_at().unwrap_or(0);
+        if leader.role() != &(Role::Leader { epoch: self.epoch }) || now >= end {
+            self.deadline.store(0, Ordering::Release);
+            return false;
+        }
+        self.deadline.store(end, Ordering::Release);
+        true
+    }
+
+    pub async fn leadership_lost(self, store: Arc<dyn LeaseStore>, mut leader: Leader) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            if now >= self.deadline.load(Ordering::Acquire) {
+                return;
+            }
+            leader.step(store.as_ref(), now).await;
+            if !self.observe(&leader, OffsetDateTime::now_utc().unix_timestamp()) {
+                return;
+            }
         }
     }
 }
@@ -133,5 +174,49 @@ impl LeaseStore for Store {
             }
             Ok(Generation(next.to_string()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn draining_pass_cannot_mint_under_an_expired_or_replaced_epoch() {
+        let db = Store::open_in_memory().await.unwrap();
+        let settings = LeadSettings {
+            ttl_secs: 30,
+            renew_secs: 10,
+        };
+        let mut driver = Leader::new("one", settings).unwrap();
+        assert_eq!(driver.step(&db, 100).await, Role::Leader { epoch: 1 });
+        let guard = LocalLeader {
+            _guard: tempfile::tempfile().unwrap(),
+            deadline: Arc::new(AtomicI64::new(130)),
+            epoch: 1,
+        };
+        let monitor = guard.monitor();
+        assert!(guard.valid_at(129));
+        assert!(!guard.valid_at(130));
+        driver.step(&db, 110).await;
+        assert!(monitor.observe(&driver, 110));
+        assert!(guard.valid_at(130));
+        assert_eq!(driver.step(&db, 140).await, Role::Leader { epoch: 2 });
+        assert!(!monitor.observe(&driver, 140));
+        assert!(!guard.valid_at(140));
+        assert!(!guard.valid_at(100));
+    }
+
+    #[test]
+    fn stopping_renewal_fences_an_in_flight_pass() {
+        let guard = LocalLeader {
+            _guard: tempfile::tempfile().unwrap(),
+            deadline: Arc::new(AtomicI64::new(130)),
+            epoch: 1,
+        };
+        let monitor = guard.monitor();
+        assert!(guard.valid_at(120));
+        drop(monitor);
+        assert!(!guard.valid_at(120));
     }
 }
