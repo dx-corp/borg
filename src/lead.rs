@@ -284,7 +284,7 @@ impl Leader {
         self.seen_epoch
     }
 
-    fn held_expires_at(&self) -> Option<i64> {
+    pub(crate) fn held_expires_at(&self) -> Option<i64> {
         self.held
             .as_ref()
             .map(|h| h.renewed_at.saturating_add(self.settings.ttl()))

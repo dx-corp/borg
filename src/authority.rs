@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::gcs_store::{GcsError, GcsObjectStore};
 use crate::lead::{Generation, Precondition};
-use crate::store::{AuthorityData, Store, StoreError};
+use crate::store::{AuthorityData, Store};
 use crate::wake::BoxFuture;
 
 pub(crate) const AUTHORITY_SCHEMA_VERSION: u32 = 1;
@@ -344,16 +344,11 @@ pub async fn take_over(
     Err(AuthorityError::PreconditionFailed)
 }
 
-impl From<&StoreError> for AuthorityError {
-    fn from(error: &StoreError) -> Self {
-        Self::Local(error.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::classes::Scope;
+    use crate::store::StoreError;
 
     #[derive(Default)]
     struct MemoryObjects {
@@ -586,6 +581,29 @@ mod tests {
                 Precondition::Generation(Generation("2".into())),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn failed_publish_signals_lease_release_and_keeps_authority_closed() {
+        let (source, _) = seeded_store().await;
+        let store = Store::open_in_memory().await.unwrap();
+        let objects = Arc::new(MemoryObjects::default());
+        bootstrap(objects.as_ref(), &source).await.unwrap();
+        take_over(objects.clone(), &store, 1).await.unwrap();
+        // Another writer has claimed the same object.
+        let (snapshot, generation) = objects.read().await.unwrap().unwrap();
+        objects
+            .write(&snapshot, Precondition::Generation(generation))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.enroll("new", "new-hash", 42).await,
+            Err(StoreError::Authority(_))
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(1), store.authority_failed())
+            .await
+            .unwrap();
+        assert!(!store.authority_ready());
     }
 
     #[tokio::test]

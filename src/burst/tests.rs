@@ -1737,6 +1737,11 @@ fn temporary_cfg(expires: i64) -> BurstSettings {
     block["hourly_cost_usd"] = serde_json::json!(2.0);
     block["budget"]["max_estimated_usd_per_day"] = serde_json::json!(3.0);
     block["budget"]["max_estimated_usd_per_month"] = serde_json::json!(100.0);
+    block["ceilings"] = serde_json::json!({
+        "max_drones": 3,
+        "drone_hours_per_day": 48,
+        "drone_hours_per_month": 150,
+    });
     block["budget"]["temporary"] = serde_json::json!({
         "max_estimated_usd_per_day": 10.0,
         "drone_hours_per_day": 48.0,
@@ -1770,7 +1775,7 @@ fn a_temporary_budget_applies_before_it_expires() {
     assert_eq!(
         (b.drone_hours_per_month, b.max_estimated_usd_per_month),
         (150.0, Some(100.0)),
-        "values the override leaves out come from the base"
+        "values the raise leaves out come from the base"
     );
     let p = heavy_passes(&c, T0);
     assert_eq!(p.outcome, "create", "{}", p.reason);
@@ -1780,12 +1785,76 @@ fn a_temporary_budget_applies_before_it_expires() {
     let shown = v
         .budget
         .temporary
-        .as_ref()
-        .expect("status shows the override");
+        .first()
+        .expect("status shows the active raise");
     assert_eq!(shown.expires_at, rfc3339(expires));
     let json = serde_json::to_value(&v.budget).unwrap();
-    assert_eq!(json["temporary"]["expires_at"], rfc3339(expires));
-    assert_eq!(json["temporary"]["approved_by"], "founder");
+    assert_eq!(json["temporary"][0]["expires_at"], rfc3339(expires));
+    assert_eq!(json["temporary"][0]["approved_by"], "founder");
+}
+
+#[test]
+fn overlapping_temporary_budgets_apply_the_highest_value_until_each_expires() {
+    let noon = rfc3339_unix("2027-01-15T12:00:00Z").unwrap();
+    let evening = rfc3339_unix("2027-01-15T18:00:00Z").unwrap();
+    let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+    block["budget"]["max_estimated_usd_per_day"] = serde_json::json!(3.0);
+    block["budget"]["max_estimated_usd_per_month"] = serde_json::json!(100.0);
+    block["ceilings"] = serde_json::json!({
+        "max_drones": 6,
+        "drone_hours_per_day": 48,
+        "drone_hours_per_month": 180,
+    });
+    block["budget"]["temporary"] = serde_json::json!([
+        {
+            "max_estimated_usd_per_day": 10.0,
+            "drone_hours_per_day": 48.0,
+            "reserve_hours": 4.0,
+            "max_drones": 5,
+            "expires_at": rfc3339(noon),
+            "approved_by": "founder-one",
+            "reason": "day raise",
+        },
+        {
+            "max_estimated_usd_per_day": 20.0,
+            "max_estimated_usd_per_month": 200.0,
+            "drone_hours_per_day": 40.0,
+            "drone_hours_per_month": 180.0,
+            "reserve_hours": 3.0,
+            "max_drones": 6,
+            "expires_at": rfc3339(evening),
+            "approved_by": "founder-two",
+            "reason": "overlapping raise",
+        },
+    ]);
+    let c: BurstSettings = serde_json::from_value(block).unwrap();
+    c.validate().unwrap();
+
+    let before_noon = c.at(noon - 1);
+    assert_eq!(before_noon.budget.max_estimated_usd_per_day, Some(20.0));
+    assert_eq!(before_noon.budget.drone_hours_per_day, 48.0);
+    assert_eq!(before_noon.budget.max_estimated_usd_per_month, Some(200.0));
+    assert_eq!(before_noon.budget.drone_hours_per_month, 180.0);
+    assert_eq!(before_noon.budget.reserve_hours, 4.0);
+    assert_eq!(before_noon.max_drones, 6);
+    assert_eq!(before_noon.budget.temporary.len(), 2);
+
+    let at_noon = c.at(noon);
+    assert_eq!(at_noon.budget.max_estimated_usd_per_day, Some(20.0));
+    assert_eq!(at_noon.budget.drone_hours_per_day, 40.0);
+    assert_eq!(at_noon.budget.drone_hours_per_month, 180.0);
+    assert_eq!(at_noon.budget.reserve_hours, 3.0);
+    assert_eq!(at_noon.budget.temporary.len(), 1);
+    assert_eq!(at_noon.budget.temporary[0].expires_at, rfc3339(evening));
+    assert_eq!(at_noon.max_drones, 6);
+
+    let at_evening = c.at(evening);
+    assert_eq!(at_evening.budget.max_estimated_usd_per_day, Some(3.0));
+    assert_eq!(at_evening.budget.drone_hours_per_day, 24.0);
+    assert_eq!(at_evening.budget.max_estimated_usd_per_month, Some(100.0));
+    assert_eq!(at_evening.budget.reserve_hours, c.budget.reserve_hours);
+    assert!(at_evening.budget.temporary.is_empty());
+    assert_eq!(at_evening.max_drones, 3);
 }
 
 #[test]
@@ -1799,7 +1868,7 @@ fn the_base_budget_applies_once_the_temporary_one_expires() {
             (Some(3.0), 24.0),
             "at {now}"
         );
-        assert!(b.temporary.is_none(), "at {now}");
+        assert!(b.temporary.is_empty(), "at {now}");
     }
     // The same config, unchanged, stops creating once the raise ends.
     let p = heavy_passes(&c, expires);
@@ -1813,28 +1882,33 @@ fn the_base_budget_applies_once_the_temporary_one_expires() {
         expires + 600,
     );
     assert_eq!(v.budget.max_estimated_usd_per_day, Some(3.0));
-    assert!(v.budget.temporary.is_none());
+    assert!(v.budget.temporary.is_empty());
     let json = serde_json::to_value(&v.budget).unwrap();
     assert!(json.get("temporary").is_none(), "{json}");
 }
 
 #[test]
-fn a_shorter_temporary_override_reveals_the_primary_layer() {
+fn legacy_temporary_overrides_are_combined_as_raises() {
     let primary_end = T0 + 7200;
     let override_end = T0 + 3600;
     let c = pools_with(|v| {
+        v["ceilings"] = serde_json::json!({
+            "max_drones": 12,
+            "drone_hours_per_day": 300,
+            "drone_hours_per_month": 5000,
+        });
         v["budget"]["temporary"] = serde_json::json!({
-            "drone_hours_per_day": 48.0,
-            "max_drones": 10,
-            "pool_max_drones": {"shared": 6},
+            "drone_hours_per_day": 300.0,
+            "max_drones": 12,
+            "pool_max_drones": {"shared": 7},
             "expires_at": rfc3339(primary_end),
             "approved_by": "founder",
             "reason": "primary test layer",
         });
         v["budget"]["temporary_overrides"] = serde_json::json!([{
-            "drone_hours_per_day": 96.0,
-            "max_drones": 12,
-            "pool_max_drones": {"shared": 7, "light": 5},
+            "drone_hours_per_day": 250.0,
+            "max_drones": 10,
+            "pool_max_drones": {"shared": 6, "light": 5},
             "expires_at": rfc3339(override_end),
             "approved_by": "founder",
             "reason": "shorter test layer",
@@ -1850,7 +1924,7 @@ fn a_shorter_temporary_override_reveals_the_primary_layer() {
     };
 
     let layered = c.at(override_end - 1);
-    assert_eq!(layered.budget.drone_hours_per_day, 96.0);
+    assert_eq!(layered.budget.drone_hours_per_day, 300.0);
     assert_eq!(layered.max_drones, 12);
     assert_eq!(
         caps(override_end - 1),
@@ -1863,12 +1937,12 @@ fn a_shorter_temporary_override_reveals_the_primary_layer() {
     assert_eq!(layered.budget.temporary_overrides.len(), 1);
 
     let primary = c.at(override_end);
-    assert_eq!(primary.budget.drone_hours_per_day, 48.0);
-    assert_eq!(primary.max_drones, 10);
+    assert_eq!(primary.budget.drone_hours_per_day, 300.0);
+    assert_eq!(primary.max_drones, 12);
     assert_eq!(
         caps(override_end),
         vec![
-            ("shared".to_owned(), 6),
+            ("shared".to_owned(), 7),
             ("light".to_owned(), 3),
             ("deploy".to_owned(), 2),
         ]
@@ -1881,13 +1955,13 @@ fn a_shorter_temporary_override_reveals_the_primary_layer() {
         c.budget.drone_hours_per_day
     );
     assert_eq!(base.max_drones, 8);
-    assert!(base.budget.temporary.is_none());
+    assert!(base.budget.temporary.is_empty());
 }
 
 #[test]
 fn without_a_temporary_budget_the_base_budget_applies_as_before() {
     let c = cfg();
-    assert!(c.budget.temporary.is_none());
+    assert!(c.budget.temporary.is_empty());
     for now in [0, T0, T0 + 86_400, i64::MAX] {
         assert_eq!(c.at(now).budget, c.budget, "at {now}");
     }
@@ -1906,6 +1980,11 @@ fn an_invalid_temporary_budget_fails_validation() {
     type Edit = fn(&mut serde_json::Value);
     let with = |edit: Edit| -> Result<(), String> {
         let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+        block["ceilings"] = serde_json::json!({
+            "max_drones": 3,
+            "drone_hours_per_day": 48,
+            "drone_hours_per_month": 150,
+        });
         block["budget"]["temporary"] = serde_json::json!({
             "drone_hours_per_day": 48.0,
             "expires_at": "2027-01-16T00:00:00Z",
@@ -1957,18 +2036,43 @@ fn an_invalid_temporary_budget_fails_validation() {
         ("unknown key", |b| {
             b["budget"]["temporary"]["pools"] = serde_json::json!(9);
         }),
-        ("override expires after its primary", |b| {
-            b["budget"]["temporary_overrides"] = serde_json::json!([{
-                "drone_hours_per_day": 96.0,
-                "expires_at": "2027-01-17T00:00:00Z",
-                "approved_by": "founder",
-                "reason": "test",
-            }]);
+        ("above ceiling", |b| {
+            b["budget"]["temporary"]["drone_hours_per_day"] = serde_json::json!(49.0);
         }),
     ];
     for (why, edit) in rejected {
         assert!(with(edit).is_err(), "{why} must be rejected");
     }
+}
+
+#[test]
+fn every_temporary_raise_is_validated() {
+    let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
+    block["ceilings"] = serde_json::json!({
+        "max_drones": 3,
+        "drone_hours_per_day": 48,
+        "drone_hours_per_month": 150,
+    });
+    block["budget"]["temporary"] = serde_json::json!([
+        {
+            "drone_hours_per_day": 48.0,
+            "expires_at": "2027-01-16T12:00:00Z",
+            "approved_by": "founder",
+            "reason": "valid raise",
+        },
+        {
+            "drone_hours_per_day": 40.0,
+            "expires_at": "2027-01-16T18:00:00Z",
+            "approved_by": "founder",
+            "reason": " ",
+        },
+    ]);
+    let c: BurstSettings = serde_json::from_value(block).unwrap();
+    assert!(
+        c.validate()
+            .unwrap_err()
+            .contains("budget.temporary[1] needs approved_by and reason")
+    );
 }
 
 #[test]
@@ -1981,6 +2085,11 @@ fn a_temporary_max_drones_applies_until_it_expires() {
         "approved_by": "founder",
         "reason": "test",
     });
+    block["ceilings"] = serde_json::json!({
+        "max_drones": 5,
+        "drone_hours_per_day": 24,
+        "drone_hours_per_month": 150,
+    });
     let c: BurstSettings = serde_json::from_value(block).unwrap();
     c.validate().unwrap();
     assert_eq!(c.at(expires - 1).max_drones, 5);
@@ -1988,7 +2097,7 @@ fn a_temporary_max_drones_applies_until_it_expires() {
     assert_eq!(
         c.at(expires).budget,
         BudgetSettings {
-            temporary: None,
+            temporary: Vec::new(),
             ..c.budget.clone()
         }
     );
@@ -1998,6 +2107,11 @@ fn a_temporary_max_drones_applies_until_it_expires() {
 fn a_temporary_pool_max_drones_applies_until_it_expires() {
     let expires = T0 + 3600;
     let c = pools_with(|v| {
+        v["ceilings"] = serde_json::json!({
+            "max_drones": 12,
+            "drone_hours_per_day": 200,
+            "drone_hours_per_month": 5000,
+        });
         v["budget"]["temporary"] = serde_json::json!({
             "max_drones": 12,
             "pool_max_drones": {"shared": 7, "light": 5},
@@ -2068,10 +2182,7 @@ fn an_invalid_temporary_pool_max_drones_fails_validation() {
 }
 
 #[test]
-fn a_temporary_budget_above_the_ceilings_keeps_the_config_valid() {
-    // The ceilings bound the base budget and the control API; a dated,
-    // founder-approved raise above them must not make the config invalid
-    // (a rejected config is silent: the queen keeps its old one).
+fn a_temporary_budget_above_the_ceilings_fails_validation() {
     let mut block: serde_json::Value = serde_json::from_str(BLOCK).unwrap();
     block["ceilings"] = serde_json::json!({
         "max_drones": 3, "drone_hours_per_day": 24, "drone_hours_per_month": 150,
@@ -2084,9 +2195,9 @@ fn a_temporary_budget_above_the_ceilings_keeps_the_config_valid() {
         "reason": "test",
     });
     let c: BurstSettings = serde_json::from_value(block.clone()).unwrap();
-    assert_eq!(c.validate(), Ok(()));
-    assert_eq!(c.at(T0).max_drones, 6);
+    assert!(c.validate().unwrap_err().contains("configured ceilings"));
     // The base budget above the ceilings is still refused.
+    block["budget"]["temporary"] = serde_json::json!([]);
     block["budget"]["drone_hours_per_day"] = serde_json::json!(25.0);
     let c: BurstSettings = serde_json::from_value(block).unwrap();
     assert!(c.validate().unwrap_err().contains("ceilings"));
@@ -2523,13 +2634,11 @@ fn a_pool_reserve_keeps_light_gates_running_after_the_shared_pool_spends_its_lin
     assert!(pools_with(|v| v["pools"][1]["reserve_usd_per_day"] = json!(-1.0)).is_err());
 }
 
-/// The committed `config/borg/queen.json` carries the founder's 2026-12-10
-/// 300 USD/360 drone-hour year-end raise, with the one-day 450 USD/480
-/// drone-hour overlay expiring on 12-14; from 2027-01-01T08:00Z the base
-/// 140 USD/day and 192 drone-hours/day applies on its own.
+/// The committed config's day raise expires independently of the year-end
+/// raise; after both expire, the base budget applies without a cleanup edit.
 #[cfg(borg_mono)]
 #[test]
-fn the_committed_overlapping_raises_expire_independently() {
+fn the_committed_year_end_raise_expires_on_its_own() {
     let text = include_str!("../../../../../config/borg/queen.json");
     let c = crate::config::QueenConfig::from_json(text)
         .unwrap()
@@ -2558,8 +2667,9 @@ fn the_committed_overlapping_raises_expire_independently() {
     assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
     assert_eq!(b.usd_per_day_for(Trust::Shared), Some(425.0));
     assert_eq!((during.max_drones, shared(&during)), (16, Some(6)));
-    assert_eq!(b.temporary_overrides.len(), 1);
-    assert_eq!(b.temporary_overrides[0].expires_at, "2026-12-14T08:00:00Z");
+    assert_eq!(b.temporary.len(), 2);
+    assert_eq!(b.temporary[0].expires_at, "2027-01-01T08:00:00Z");
+    assert_eq!(b.temporary[1].expires_at, "2026-12-14T08:00:00Z");
     let light = during
         .pools()
         .into_iter()
@@ -2578,10 +2688,8 @@ fn the_committed_overlapping_raises_expire_independently() {
         (360.0, 9000.0)
     );
     assert!(b.temporary_overrides.is_empty());
-    assert_eq!(
-        b.temporary.as_ref().unwrap().expires_at,
-        "2027-01-01T08:00:00Z"
-    );
+    assert_eq!(b.temporary.len(), 1);
+    assert_eq!(b.temporary[0].expires_at, "2027-01-01T08:00:00Z");
     assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
     assert_eq!(
         (year_end_raise.max_drones, shared(&year_end_raise)),
@@ -2591,7 +2699,7 @@ fn the_committed_overlapping_raises_expire_independently() {
     for now in [year_end, year_end + 1, year_end + 30 * 86_400] {
         let after = c.at(now);
         let b = &after.budget;
-        assert!(b.temporary.is_none(), "at {now}");
+        assert!(b.temporary.is_empty(), "at {now}");
         assert!(b.temporary_overrides.is_empty(), "at {now}");
         assert_eq!(
             (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),

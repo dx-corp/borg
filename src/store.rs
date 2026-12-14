@@ -569,6 +569,7 @@ pub struct Store {
     pub(crate) pool: SqlitePool,
     authority_writer: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::authority::AuthorityWriter>>>>,
     authority_ready: Arc<AtomicBool>,
+    authority_failure: Arc<tokio::sync::Notify>,
     authority_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -612,6 +613,10 @@ impl Drop for AuthorityChange<'_> {
     fn drop(&mut self) {
         if !self.committed {
             self.store.set_authority_ready(true);
+        } else if !self.store.authority_ready() {
+            // Committed locally but not published. Stop renewing rather than
+            // serving stale authority or blocking a healthy replacement.
+            self.store.authority_failure.notify_one();
         }
     }
 }
@@ -809,6 +814,7 @@ impl Store {
             pool,
             authority_writer: Arc::new(tokio::sync::RwLock::new(None)),
             authority_ready: Arc::new(AtomicBool::new(true)),
+            authority_failure: Arc::new(tokio::sync::Notify::new()),
             authority_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -899,6 +905,10 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    pub async fn authority_failed(&self) {
+        self.authority_failure.notified().await;
     }
 
     pub fn authority_ready(&self) -> bool {
