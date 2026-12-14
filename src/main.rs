@@ -802,14 +802,28 @@ fn parse_env_pair(s: &str) -> Result<(String, String), String> {
         .ok_or_else(|| "expected KEY=VALUE".to_owned())
 }
 
-fn private_key(cfg: &QueenConfig) -> Result<Vec<u8>> {
+async fn private_key(cfg: &QueenConfig) -> Result<Vec<u8>> {
+    if let Some(resource) = &cfg.github.private_key_secret {
+        let credentials_path = cfg
+            .leadership
+            .as_ref()
+            .and_then(|settings| settings.credentials_path.as_deref());
+        let token = gcp_token_provider(credentials_path)?;
+        return borg::gcp_secret_manager::SecretManagerClient::new(token)?
+            .fetch(resource)
+            .await
+            .with_context(|| format!("read GitHub App key from Secret Manager resource {resource}"))
+            .map(String::into_bytes);
+    }
     match &cfg.github.private_key_path {
         Some(path) => {
             std::fs::read(path).with_context(|| format!("read private key {}", path.display()))
         }
         None => std::env::var("BORG_APP_PRIVATE_KEY")
             .map(String::into_bytes)
-            .context("set github.private_key_path or BORG_APP_PRIVATE_KEY"),
+            .context(
+                "set github.private_key_path, github.private_key_secret, or BORG_APP_PRIVATE_KEY",
+            ),
     }
 }
 
@@ -825,6 +839,7 @@ static JANITOR_READ_PERMISSIONS: std::sync::LazyLock<serde_json::Value> =
 fn janitor_token(
     token_path: Option<&std::path::Path>,
     cfg: &QueenConfig,
+    app_private_key: &[u8],
     rate_limit: borg::github::RateLimit,
 ) -> Result<TokenSource> {
     let raw = match token_path {
@@ -847,7 +862,7 @@ fn janitor_token(
                 &cfg.github.api_base,
                 &cfg.github.org,
                 &cfg.github.app_id,
-                &private_key(cfg)?,
+                app_private_key,
             )?
             .with_rate_limit(rate_limit),
         ))),
@@ -868,11 +883,11 @@ async fn open_store(cfg: &QueenConfig) -> Result<Store> {
     Ok(store)
 }
 
-fn gcs_object_store(settings: &borg::config::LeadershipSettings) -> Result<Arc<GcsObjectStore>> {
+fn gcp_token_provider(credentials_path: Option<&Path>) -> Result<Arc<dyn GcsTokenProvider>> {
     let metadata_auth = std::env::var("BORG_GCS_USE_METADATA")
         .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
     let env_path = std::env::var_os("BORG_GCS_CREDENTIALS_PATH").map(PathBuf::from);
-    let credentials_path = env_path.as_deref().or(settings.credentials_path.as_deref());
+    let credentials_path = env_path.as_deref().or(credentials_path);
     let token: Arc<dyn GcsTokenProvider> = match credentials_path {
         Some(path) if !metadata_auth => {
             Arc::new(borg::gce::GoogleAccessTokenProvider::from_key_file(
@@ -882,6 +897,11 @@ fn gcs_object_store(settings: &borg::config::LeadershipSettings) -> Result<Arc<G
         }
         _ => Arc::new(MetadataTokenProvider::new()?),
     };
+    Ok(token)
+}
+
+fn gcs_object_store(settings: &borg::config::LeadershipSettings) -> Result<Arc<GcsObjectStore>> {
+    let token = gcp_token_provider(settings.credentials_path.as_deref())?;
     Ok(Arc::new(
         GcsObjectStore::new(settings.bucket.clone(), token)
             .context("configure shared Queen GCS store")?,
@@ -923,11 +943,12 @@ async fn bootstrap_shared_authority(path: &Path) -> Result<()> {
 
 async fn run_queen(path: &Path) -> Result<()> {
     let cfg = QueenConfig::load(path)?;
+    let app_private_key = private_key(&cfg).await?;
     let github = GithubClient::new(
         &cfg.github.api_base,
         &cfg.github.org,
         &cfg.github.app_id,
-        &private_key(&cfg)?,
+        &app_private_key,
     )?;
     let store = open_store(&cfg).await?;
     let shared_leadership =
@@ -1011,6 +1032,7 @@ async fn run_queen(path: &Path) -> Result<()> {
             .as_ref()
             .and_then(|j| j.token_path.as_deref()),
         &cfg,
+        &app_private_key,
         github.rate_limit(),
     )?;
     let host_lost = {

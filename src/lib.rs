@@ -26,6 +26,7 @@ pub mod enroll;
 pub mod envcontract;
 pub mod explain;
 pub mod gce;
+pub mod gcp_secret_manager;
 pub mod gcs_store;
 pub mod github;
 pub mod health;

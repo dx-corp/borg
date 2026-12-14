@@ -28,7 +28,18 @@ for a single line.
 
 Create a GitHub App with organization self-hosted runners **read and write**
 and Actions **read** access to the repositories it will serve. Install the
-App on the organization and save its private key on the queen host.
+App on the organization. Standalone installs can save its private key on the
+queen host.
+
+Production fleets can set `github.private_key_secret` to a Google Secret Manager
+resource such as `projects/PROJECT_ID/secrets/SECRET_ID/versions/latest` instead
+of `github.private_key_path`. Regional resource names use their location-scoped
+Secret Manager endpoint. The Queen fetches the key at startup using its
+configured Google credentials and fails closed if access is unavailable; it
+does not fall back to a local file or environment variable. Grant the Queen
+service account `roles/secretmanager.secretAccessor` on that secret only.
+`borg config check` validates the reference format but does not test cloud
+access.
 
 Save this as `queen.toml`, replacing the organization, repository, App ID,
 and key path:

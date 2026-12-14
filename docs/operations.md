@@ -1615,10 +1615,19 @@ When the janitor is enabled, `GET /status` has a `janitor` object:
 passes since the queen started.
 
 The GitHub App needs organization self-hosted runners: read and write, plus
-read access to Actions on the listed repositories. Set
-`BORG_APP_PRIVATE_KEY` instead of `private_key_path` to pass the PEM in the
-environment. The queen speaks plain HTTP; bind it to a private interface or
-put a TLS terminator in front.
+read access to Actions on the listed repositories. For a production Queen,
+prefer `github.private_key_secret` with a Google Secret Manager resource name
+such as `projects/PROJECT_ID/secrets/SECRET_ID/versions/latest`. Regional
+resource names use the location-scoped Secret Manager endpoint. The service
+account needs the `cloud-platform` OAuth scope and
+`roles/secretmanager.secretAccessor` on that secret only. Use
+`BORG_GCS_CREDENTIALS_PATH` or `leadership.credentials_path` for a service
+account key file, or set `BORG_GCS_USE_METADATA=1` on a GCE VM with the
+required scope. Once `private_key_secret` is set, access or decoding failures
+stop Queen startup; no file or environment fallback is attempted. Local
+installations may continue to use `private_key_path` or
+`BORG_APP_PRIVATE_KEY`. The queen speaks plain HTTP; bind it to a private
+interface or put a TLS terminator in front.
 
 | Endpoint | Purpose |
 | --- | --- |
