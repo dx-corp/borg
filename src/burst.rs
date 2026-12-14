@@ -864,9 +864,6 @@ impl BurstSettings {
             return bad(&format!("budget {why}"));
         }
         let ceilings = self.ceilings();
-        let mut effective_budget = b.clone();
-        effective_budget.temporary.clear();
-        effective_budget.temporary_overrides.clear();
         for (index, t) in b
             .temporary
             .iter()
@@ -920,10 +917,6 @@ impl BurstSettings {
             {
                 return bad(&format!("{path} must stay within the configured ceilings"));
             }
-            effective_budget = t.applied_to(&effective_budget);
-        }
-        if let Some(why) = effective_budget.problem() {
-            return bad(&format!("budget with all temporary raises applied {why}"));
         }
         if let Some(c) = &self.ceilings {
             let ok = (self.max_drones..=MAX_TOTAL_DRONES).contains(&c.max_drones)
