@@ -38,7 +38,7 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GithubSettings {
     /// Organization that owns the self-hosted runners.
@@ -57,6 +57,16 @@ pub struct GithubSettings {
     pub api_base: String,
     #[serde(default = "default_runner_group")]
     pub runner_group_id: u64,
+}
+
+impl std::fmt::Debug for GithubSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubSettings")
+            .field("org", &self.org)
+            .field("app_id", &self.app_id)
+            .field("runner_group_id", &self.runner_group_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GithubSettings {
@@ -1093,7 +1103,8 @@ mod tests {
             r#""app_id":"1""#,
             r#""app_id":"1","private_key_secret":"projects/example-project/secrets/borg-app-key/versions/latest""#,
         );
-        assert!(QueenConfig::from_json(&valid).is_ok());
+        let settings = QueenConfig::from_json(&valid).unwrap().github;
+        assert!(!format!("{settings:?}").contains("borg-app-key"));
 
         for fields in [
             r#""private_key_secret":"projects/example-project/secrets/borg-app-key/versions/0""#,

@@ -22,6 +22,25 @@ pub(crate) fn borg_bin() -> String {
         })
 }
 
+pub(crate) async fn run_queen_ctl(
+    token: &str,
+    follower: &str,
+    trusted: Option<&str>,
+) -> std::process::Output {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture: run the built Borg CLI against the loopback redirect servers"
+    )]
+    let mut command = tokio::process::Command::new(borg_bin());
+    command
+        .args(["queen-ctl", "--queen", follower, "--json"])
+        .env("BORG_CONTROL_TOKEN", token);
+    if let Some(leader) = trusted {
+        command.args(["--queen-url", leader]);
+    }
+    command.arg("status").output().await.unwrap()
+}
+
 fn run(args: &[&str]) -> (bool, String) {
     let o = SystemExec.run(&borg_bin(), args).unwrap();
     (o.success, o.stdout)
