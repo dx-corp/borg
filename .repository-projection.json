@@ -3,7 +3,7 @@
   "projection": "borg",
   "projectionSchemaVersion": 1,
   "sourceRepository": "dx-corp/mono",
-  "sourceSha": "db50f27c462590a41fad67fe4d82611ffac91975",
+  "sourceSha": "a5fd90a6a577e6913e5d6d03b1dddefd74b94da5",
   "destinationRepository": "dx-corp/borg",
   "priorProjectedBase": "38ec9ef1085dbf490e3b49c6631c86b96d60cf63",
   "definitionDigest": "381b41703e8f00b7b5bb382a111d469a0fe36fd4c3f3d618d7e15fea3157d6a8",
