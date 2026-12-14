@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::gcs_store::{GcsError, GcsObjectStore};
 use crate::lead::{Generation, Precondition};
-use crate::store::{AuthorityData, Store, StoreError};
+use crate::store::{AuthorityData, Store};
 use crate::wake::BoxFuture;
 
 pub(crate) const AUTHORITY_SCHEMA_VERSION: u32 = 1;
@@ -344,16 +344,11 @@ pub async fn take_over(
     Err(AuthorityError::PreconditionFailed)
 }
 
-impl From<&StoreError> for AuthorityError {
-    fn from(error: &StoreError) -> Self {
-        Self::Local(error.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::classes::Scope;
+    use crate::store::StoreError;
 
     #[derive(Default)]
     struct MemoryObjects {
