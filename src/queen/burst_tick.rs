@@ -482,7 +482,11 @@ impl Queen {
         let mut requested_at = tick.now;
         let admit = || {
             requested_at = self.tick_clock(tick.now);
-            cfg.create_refusal_on_wall_clock(tick.now)
+            if !self.is_leader_epoch(tick.epoch) {
+                Some("leadership epoch changed".into())
+            } else {
+                cfg.create_refusal_on_wall_clock(tick.now)
+            }
         };
         if !self.is_leader_epoch(tick.epoch) {
             undo().await;

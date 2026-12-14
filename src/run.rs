@@ -14,10 +14,10 @@
 //! * An identical unit that is already running is joined (its output is
 //!   streamed); one that already succeeded is not run at all: the receipt is
 //!   reported and the exit code is 0.
-//! * A unit that fails for infrastructure reasons (cancelled, timed out, out of
-//!   attempts, or the queen lost track of it) uses local fallback by default
-//!   or returns 125 in remote-only mode. A command that ran and exited nonzero
-//!   on a drone is a real failure: its code is returned as is.
+//! * A failure before the queen accepts a unit uses local fallback by default
+//!   or returns 125 in remote-only mode. Once accepted, an uncertain remote
+//!   outcome returns 125 instead of risking duplicate local execution. A
+//!   command that ran and exited nonzero on a drone returns its code as is.
 //! * The drone must be able to get the tree. A tree from a pushed commit is in
 //!   its git mirror. Otherwise `--publish` uploads a `git bundle` of just the
 //!   missing objects (everything since the merge base with `origin/main`) to the
@@ -284,24 +284,45 @@ struct Submitted {
 
 struct Remote<'a> {
     http: reqwest::Client,
-    base: &'a str,
+    base: std::sync::Mutex<String>,
     token: &'a Secret,
     queen_urls: Vec<String>,
 }
 
 impl Remote<'_> {
     fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base.trim_end_matches('/'))
+        let base = self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        format!("{}{path}", base.trim_end_matches('/'))
+    }
+
+    fn base(&self) -> String {
+        self.base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
-        crate::queen_redirect::send_to_queen(
+        let response = crate::queen_redirect::send_to_queen(
             &self.http,
             request.bearer_auth(self.token.expose()),
             &self.queen_urls,
         )
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        if let Some(base) =
+            crate::queen_redirect::configured_endpoint(response.url(), &self.queen_urls)
+        {
+            let mut current = self
+                .base
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *current = base.to_owned();
+        }
+        Ok(response)
     }
 
     async fn cancel_created(&self, id: &str, created: bool) {
@@ -354,6 +375,8 @@ const UNPLACEABLE_CHECK_EVERY: Duration = Duration::from_secs(20);
 enum Fallback {
     /// Run it here, with this reason on stderr.
     Local(String),
+    /// A unit may still be executing remotely; never run it here.
+    Accepted(String),
 }
 
 /// Machine-readable execution result, separate from streamed command output.
@@ -466,9 +489,10 @@ impl RunResult {
 
 /// Run on the fleet only, never here. `Ok` is the command's own result
 /// (`exit_code`, and `provenance` says whether it ran, joined a running unit
-/// or reused a receipt). `Err` says why the fleet produced no result; the
-/// caller decides what, if anything, runs instead. `borg cargo` uses this so
-/// its fallback can take a local admission token first.
+/// or reused a receipt). `Err` means no unit was accepted and lets the caller
+/// decide whether to run locally. An accepted unit with an uncertain outcome
+/// returns exit 125 in `Ok`, preventing callers such as `borg cargo` from
+/// executing it a second time.
 pub async fn fleet_only(
     opts: &RunOptions,
     out: &mut dyn Write,
@@ -478,6 +502,14 @@ pub async fn fleet_only(
     match remote(opts, out, &mut result, reuse_only).await {
         Ok(code) => {
             result.exit_code = code;
+            Ok(result)
+        }
+        Err(Fallback::Accepted(why)) => {
+            let unit = result.unit_id.as_deref().unwrap_or("unknown");
+            let why = format!("{why}; remote unit {unit} was accepted, refusing local fallback");
+            eprintln!("borg run: {why}");
+            result.infrastructure_error = Some(why);
+            result.exit_code = 125;
             Ok(result)
         }
         Err(Fallback::Local(why)) => Err(why),
@@ -505,11 +537,12 @@ pub async fn run(opts: &RunOptions, out: &mut dyn Write) -> i32 {
     result.exit_code = match remote(opts, out, &mut result, false).await {
         Ok(code) => code,
         Err(Fallback::Local(why)) => {
-            result.infrastructure_error = Some(why.clone());
             if opts.remote_only {
+                result.infrastructure_error = Some(why.clone());
                 eprintln!("borg run: {why}; remote-only execution failed");
                 125
             } else {
+                result.infrastructure_error = Some(why.clone());
                 eprintln!("borg run: {why}; running locally");
                 result.execution = "local".into();
                 result.provenance = Some("fallback".into());
@@ -517,6 +550,13 @@ pub async fn run(opts: &RunOptions, out: &mut dyn Write) -> i32 {
                 result.receipt = None;
                 run_local(&opts.argv, &opts.dir)
             }
+        }
+        Err(Fallback::Accepted(why)) => {
+            let unit = result.unit_id.as_deref().unwrap_or("unknown");
+            let why = format!("{why}; remote unit {unit} was accepted, refusing local fallback");
+            result.infrastructure_error = Some(why.clone());
+            eprintln!("borg run: {why}");
+            125
         }
     };
     if let Some(mut file) = file
@@ -542,6 +582,7 @@ async fn remote(
     reuse_only: bool,
 ) -> Result<i32, Fallback> {
     let local = |why: &str| Fallback::Local(why.to_owned());
+    let accepted = |why: &str| Fallback::Accepted(why.to_owned());
     let (Some(base), Some(token)) = (&opts.queen, &opts.token) else {
         return Err(local("no queen configured"));
     };
@@ -571,7 +612,7 @@ async fn remote(
     }
     let q = Remote {
         http,
-        base,
+        base: std::sync::Mutex::new(base.trim_end_matches('/').to_owned()),
         token,
         queen_urls,
     };
@@ -604,12 +645,12 @@ async fn remote(
     let sub: Submitted = resp
         .json()
         .await
-        .map_err(|e| Fallback::Local(format!("unreadable queen answer ({e})")))?;
+        .map_err(|e| accepted(&format!("unreadable queen answer ({e})")))?;
     result.unit_id = Some(sub.unit_id.clone());
     if sub.outcome == "receipt" {
         let receipt = sub
             .receipt
-            .ok_or_else(|| local("queen returned no reusable receipt"))?;
+            .ok_or_else(|| accepted("queen returned no reusable receipt"))?;
         if receipt.unit_id != sub.unit_id
             || receipt.tree_sha != tree
             || receipt.argv != opts.argv
@@ -619,7 +660,7 @@ async fn remote(
             || receipt.exit_code != 0
             || !receipt.verifies()
         {
-            return Err(local(
+            return Err(accepted(
                 "queen returned a receipt that does not match the command",
             ));
         }
@@ -638,14 +679,14 @@ async fn remote(
     let created = match sub.outcome.as_str() {
         "new" => true,
         "joined" => false,
-        _ => return Err(local("queen returned an unknown submission outcome")),
+        _ => return Err(accepted("queen returned an unknown submission outcome")),
     };
     result.provenance = Some(if created { "new" } else { "joined" }.into());
     if created && needs_bundle {
         let sent = upload_bundle(&q, &opts.dir, &tree, &sub.unit_id).await;
         if let Err(why) = sent {
             q.cancel_created(&sub.unit_id, created).await;
-            return Err(Fallback::Local(why));
+            return Err(accepted(&why));
         }
     }
     eprintln!(
@@ -664,7 +705,7 @@ async fn remote(
             Ok(timeout) => Some(timeout),
             Err(why) => {
                 q.cancel_created(&sub.unit_id, created).await;
-                return Err(Fallback::Local(why));
+                return Err(accepted(&why));
             }
         }
     } else {
@@ -689,7 +730,7 @@ async fn remote(
             r = q.send(poll) => r,
             _ = wait_deadline(deadline.map(|d| if running { d } else { d.min(queued_deadline) })) => {
                 q.cancel_created(&sub.unit_id, created).await;
-                return Err(local(if running {
+                return Err(accepted(if running {
                     "remote execution exceeded the command deadline"
                 } else {
                     "no drone took the unit within the admission deadline"
@@ -714,9 +755,8 @@ async fn remote(
                     60
                 };
                 if since.elapsed() >= Duration::from_secs(loss_limit) {
-                    q.cancel_created(&sub.unit_id, created && opts.remote_only)
-                        .await;
-                    return Err(Fallback::Local(match other {
+                    q.cancel_created(&sub.unit_id, created).await;
+                    return Err(accepted(&match other {
                         Ok(r) => format!("queen answered {} while reading logs", r.status()),
                         Err(e) => format!("lost the queen ({e})"),
                     }));
@@ -743,13 +783,13 @@ async fn remote(
             bytes = resp.bytes() => match bytes {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    q.cancel_created(&sub.unit_id, created && opts.remote_only).await;
-                    return Err(Fallback::Local(format!("log read failed ({e})")));
+                    q.cancel_created(&sub.unit_id, created).await;
+                    return Err(accepted(&format!("log read failed ({e})")));
                 }
             },
             _ = wait_deadline(deadline.map(|d| if running { d } else { d.min(queued_deadline) })) => {
                 q.cancel_created(&sub.unit_id, created).await;
-                return Err(local("remote log exceeded the execution deadline"));
+                return Err(accepted("remote log exceeded the execution deadline"));
             },
         };
         if !bytes.is_empty()
@@ -758,7 +798,7 @@ async fn remote(
             let why = format!("cannot write remote log ({e})");
             if opts.remote_only {
                 q.cancel_created(&sub.unit_id, created).await;
-                return Err(Fallback::Local(why));
+                return Err(accepted(&why));
             }
             // A broken output consumer must never rerun a command that already
             // executed remotely. Preserve the default behavior: drain the log
@@ -794,7 +834,7 @@ async fn remote(
             }
             "failed" => {
                 let why = failure.unwrap_or_else(|| "failed".into());
-                return Err(Fallback::Local(format!(
+                return Err(accepted(&format!(
                     "the unit did not run to completion ({why})"
                 )));
             }
@@ -802,7 +842,7 @@ async fn remote(
                 if !running && started.elapsed() >= Duration::from_secs(opts.wait_secs) =>
             {
                 q.cancel_created(&sub.unit_id, created).await;
-                return Err(Fallback::Local(format!(
+                return Err(accepted(&format!(
                     "no drone took it within {}s",
                     opts.wait_secs
                 )));
@@ -816,11 +856,11 @@ async fn remote(
                 // A record the queen will not show (another client's unit
                 // this one joined) or cannot be reached for decides nothing.
                 if let Ok(explanation) =
-                    crate::explain::fetch(base, &sub.unit_id, Some(token)).await
+                    crate::explain::fetch(&q.base(), &sub.unit_id, Some(token)).await
                     && let Some(why) = crate::explain::unplaceable(&explanation)
                 {
                     q.cancel_created(&sub.unit_id, created).await;
-                    return Err(Fallback::Local(format!(
+                    return Err(accepted(&format!(
                         "no host can take it as things stand ({why})"
                     )));
                 }

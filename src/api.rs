@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 mod authority;
 mod burst;
 mod handoff;
+mod heartbeat_fence;
 mod job_memory;
 mod router;
 mod sanitize;
@@ -757,6 +758,14 @@ async fn heartbeat(
         },
         None => None,
     };
+    let cancel_leases =
+        heartbeat_fence::preempted_active_for_epoch(store.preempted_active(), || {
+            queen.is_leader_epoch(epoch)
+        })
+        .await?
+        .into_iter()
+        .filter_map(|(id, d)| (d == drone).then_some(id))
+        .collect();
     if !queen.is_leader_epoch(epoch) {
         return Err(ApiError::Unavailable);
     }
@@ -782,12 +791,7 @@ async fn heartbeat(
         cancel_units,
         desired_version: queen.desired_version(&drone),
         pressure: queen.snapshot().pressure,
-        cancel_leases: store
-            .preempted_active()
-            .await?
-            .into_iter()
-            .filter_map(|(id, d)| (d == drone).then_some(id))
-            .collect(),
+        cancel_leases,
         standby,
         start_standby,
         drop_standby,
@@ -2986,3 +2990,7 @@ async fn metrics(State(queen): State<Arc<Queen>>) -> Result<Response, ApiError> 
     )
         .into_response())
 }
+
+#[cfg(test)]
+#[path = "api/tests.rs"]
+mod tests;

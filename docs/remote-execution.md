@@ -3,7 +3,9 @@
 Use `borg run --remote-only` when the command must run on an approved fleet host.
 If Borg cannot complete remote execution, it returns exit code 125 and does not
 start the command locally. A command that runs remotely and exits nonzero keeps
-its command exit code. Without this option, the existing local fallback remains.
+its command exit code. Without this option, local fallback applies only before
+a unit is accepted; after acceptance, an uncertain outcome returns 125 rather
+than risk running the command twice.
 
 ```sh
 borg run --remote-only --platform linux-x86_64 --wait-secs 120 \
@@ -31,7 +33,8 @@ original execution host.
 
 An invocation that joins another unit does not cancel that unit when its own
 wait ends. Cancellation of a newly created unit is best effort; a client timeout
-does not establish that a disconnected drone has stopped executing it.
+does not establish that a disconnected drone has stopped executing it, so an
+accepted unit is never rerun locally on an uncertain outcome.
 
 An unwritable result destination fails before execution. A later write failure
 can return 125 after the command ran. If terminal metadata cannot be verified,

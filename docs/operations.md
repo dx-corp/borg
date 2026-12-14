@@ -469,9 +469,10 @@ A unit's toolchain (`rust_toolchain`) matches an installed `channel` or
 borg run [--index | --tree <sha>] [--publish] [--class medium] [--wait-secs 60] -- <command...>
 ```
 
-Runs a command on the fleet when a drone has capacity, and otherwise right here;
-the exit code is the command's either way. With no `BORG_QUEEN` set it just runs
-the command locally, so wrappers can call it unconditionally.
+Runs a command on the fleet when a drone has capacity. It falls back locally
+only when no fleet unit was accepted; with no `BORG_QUEEN` set it runs locally,
+so wrappers can call it unconditionally. An uncertain result after acceptance
+returns 125 rather than risk executing the same command twice.
 
 * Environment: `BORG_QUEEN` (queen URL), `BORG_CLIENT_TOKEN` or
   `BORG_CLIENT_TOKEN_FILE` (default `~/.config/borg/client-token`; the token comes
@@ -491,12 +492,13 @@ the command locally, so wrappers can call it unconditionally.
   merge base with `origin/main`, bundled without everything that merge base
   already reaches, so it is small. Nothing is pushed to any remote. Without
   `--publish`, an unpublished tree runs locally.
-* Falls back to running here when the queen is unset or unreachable, refuses the
-  unit, no drone takes it within `--wait-secs` (the unit is cancelled), the queen
-  is lost for 60 seconds mid-run, or the unit ends for infrastructure reasons
-  (cancelled, timed out, out of attempts). A command that ran on a drone and
-  exited nonzero is a real failure and its code is returned. Ctrl-C cancels a
-  unit this invocation created.
+* Falls back locally when the queen is unset or unreachable, refuses the unit,
+  or the requested tree is unpublished without `--publish`. After acceptance,
+  failure to observe completion (including pickup timeout, 60 seconds of Queen
+  loss, or an infrastructure failure) returns 125. Cancellation is best effort;
+  the client does not rerun work unless it can prove the remote unit stopped. A
+  command that ran on a drone and exited nonzero returns its code. Ctrl-C asks
+  the Queen to cancel a unit this invocation created.
 
 ### Work units (gate and hook runs)
 

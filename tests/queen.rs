@@ -65,13 +65,23 @@ async fn follower_without_a_known_leader_fails_closed() {
 
 #[tokio::test]
 async fn follower_with_a_known_leader_writes_update_health_without_drone_heartbeats() {
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+
+    let leader_app = axum::Router::new()
+        .route(
+            "/status",
+            get(|| async { Json(json!({"leadership": {"role": "leader", "epoch": 7}})) }),
+        )
+        .route("/v1/heartbeat", post(|| async { StatusCode::UNAUTHORIZED }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, leader_app).await.unwrap() });
+
     let dir = tempfile::tempdir().unwrap();
     let health_file = dir.path().join("health.json");
-    let h = Harness::start_follower_with(
-        json!({"health_file": health_file}),
-        "http://leader.example.test",
-    )
-    .await;
+    let h = Harness::start_follower_with(json!({"health_file": health_file}), &leader_url).await;
 
     h.tick().await;
 

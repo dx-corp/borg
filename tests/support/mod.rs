@@ -14,9 +14,11 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use borg::api;
+use borg::authority::{AuthorityError, AuthorityObjectStore, AuthoritySnapshot};
 use borg::config::QueenConfig;
 use borg::enroll;
 use borg::github::GithubClient;
+use borg::lead::{Generation, LeaseRecord, LeaseStore, LeaseStoreError, Precondition};
 use borg::probe::{Capacity, HostKind};
 use borg::queen::Queen;
 use borg::store::Store;
@@ -141,6 +143,7 @@ pub struct MockState {
     /// Labeled instance listings served.
     pub gce_lists: u32,
     pub gce_token_requests: u32,
+    pub gce_delayed_token_requests: u32,
     /// The fake token endpoint waits this long before it answers.
     pub gce_token_delay_ms: u64,
     /// Once the instance template is read, `gce_token_delay_ms` becomes this.
@@ -667,6 +670,116 @@ pub struct Harness {
     pub gce_url: String,
     /// Holds the live-burst input files for the harness's lifetime.
     _bootstrap: Option<tempfile::TempDir>,
+}
+
+#[derive(Default)]
+pub struct MemoryLeaseStore {
+    value: tokio::sync::Mutex<Option<(LeaseRecord, Generation)>>,
+}
+
+impl LeaseStore for MemoryLeaseStore {
+    fn read(
+        &self,
+    ) -> borg::wake::BoxFuture<'_, Result<Option<(LeaseRecord, Generation)>, LeaseStoreError>> {
+        Box::pin(async move { Ok(self.value.lock().await.clone()) })
+    }
+
+    fn write<'a>(
+        &'a self,
+        record: &'a LeaseRecord,
+        expected: Precondition,
+    ) -> borg::wake::BoxFuture<'a, Result<Generation, LeaseStoreError>> {
+        Box::pin(async move {
+            let mut current = self.value.lock().await;
+            let matches = match (&expected, current.as_ref()) {
+                (Precondition::Absent, None) => true,
+                (Precondition::Generation(expected), Some((_, actual))) => expected == actual,
+                _ => false,
+            };
+            if !matches {
+                return Err(LeaseStoreError::PreconditionFailed);
+            }
+            let next = current
+                .as_ref()
+                .map(|(_, generation)| generation.0.parse::<u64>().unwrap() + 1)
+                .unwrap_or(1);
+            let generation = Generation(next.to_string());
+            *current = Some((record.clone(), generation.clone()));
+            Ok(generation)
+        })
+    }
+}
+
+impl MemoryLeaseStore {
+    pub async fn install_successor(&self, record: LeaseRecord) {
+        let Some((_, generation)) = self.read().await.unwrap() else {
+            panic!("shared leader lease should be initialized");
+        };
+        self.write(&record, Precondition::Generation(generation))
+            .await
+            .unwrap();
+    }
+}
+
+pub struct MemoryAuthorityStore {
+    value: tokio::sync::Mutex<Option<(AuthoritySnapshot, Generation)>>,
+}
+
+impl Default for MemoryAuthorityStore {
+    fn default() -> Self {
+        let snapshot = serde_json::from_value(json!({
+            "schema_version": 1,
+            "leader_epoch": 0,
+            "drone_tokens": [],
+            "client_tokens": [{
+                "name": "bootstrap",
+                "token_hash": "bootstrap-hash",
+                "created_at": 0,
+                "max_scope": "pr",
+                "expires_at": null
+            }],
+            "control_overrides": [],
+            "burst_breaker": null
+        }))
+        .unwrap();
+        Self {
+            value: tokio::sync::Mutex::new(Some((snapshot, Generation("1".into())))),
+        }
+    }
+}
+
+impl AuthorityObjectStore for MemoryAuthorityStore {
+    fn read<'a>(
+        &'a self,
+    ) -> borg::wake::BoxFuture<'a, Result<Option<(AuthoritySnapshot, Generation)>, AuthorityError>>
+    {
+        Box::pin(async move { Ok(self.value.lock().await.clone()) })
+    }
+
+    fn write<'a>(
+        &'a self,
+        snapshot: &'a AuthoritySnapshot,
+        expected: Precondition,
+    ) -> borg::wake::BoxFuture<'a, Result<Generation, AuthorityError>> {
+        Box::pin(async move {
+            let mut current = self.value.lock().await;
+            let matches = match (&expected, current.as_ref()) {
+                (Precondition::Absent, None) => true,
+                (Precondition::Generation(expected), Some((_, actual))) => expected == actual,
+                _ => false,
+            };
+            if !matches {
+                return Err(AuthorityError::PreconditionFailed);
+            }
+            let next = current
+                .as_ref()
+                .map(|(_, generation)| generation.0.parse::<u64>().unwrap() + 1)
+                .unwrap_or(1);
+            let generation = Generation(next.to_string());
+            *current = Some((snapshot.clone(), generation.clone()));
+            Ok(generation)
+        })
+    }
 }
 
 pub const GCE_TOKEN: &str = "gce-token-for-tests";
@@ -1250,6 +1363,9 @@ async fn gce_token(State(s): State<Shared>, body: String) -> Result<Json<Value>,
     let (delay, ttl) = {
         let mut st = lock(&s);
         st.gce_token_requests += 1;
+        if st.gce_token_delay_ms > 0 {
+            st.gce_delayed_token_requests += 1;
+        }
         (st.gce_token_delay_ms, st.gce_token_ttl_secs.unwrap_or(3600))
     };
     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;

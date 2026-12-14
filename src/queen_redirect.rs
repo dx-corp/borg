@@ -72,6 +72,16 @@ fn matches_endpoint(target: &Url, endpoint: &Url) -> bool {
         && target.port_or_known_default() == endpoint.port_or_known_default()
 }
 
+pub(crate) fn configured_endpoint<'a>(
+    target: &Url,
+    allowed_queens: &'a [String],
+) -> Option<&'a str> {
+    allowed_queens.iter().find_map(|queen| {
+        let endpoint = Url::parse(queen).ok()?;
+        matches_endpoint(target, &endpoint).then_some(queen.as_str())
+    })
+}
+
 #[cfg(test)]
 fn parse_url(url: &str) -> Url {
     Url::parse(url).unwrap()
