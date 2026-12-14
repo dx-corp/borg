@@ -667,6 +667,12 @@ struct InstallArgs {
     /// Queen base URL, e.g. https://queen.example.test:8443
     #[arg(long)]
     queen: String,
+    /// Additional queen base URLs, tried after `--queen` fails repeatedly.
+    #[arg(long = "queen-url", action = clap::ArgAction::Append)]
+    queen_urls: Vec<String>,
+    /// Consecutive heartbeat failures before trying the next queen URL.
+    #[arg(long, default_value_t = 3)]
+    heartbeat_failures: u32,
     /// Enrollment token from `borg queen enroll`. Prefer `--token-file`: a
     /// token on the command line is visible in `ps`.
     #[arg(long, env = "BORG_DRONE_TOKEN", hide_env_values = true)]
@@ -902,7 +908,16 @@ async fn run_queen(path: &Path) -> Result<()> {
             let lease_store: Arc<dyn LeaseStore> = Arc::new(GcsLeaseStore::new(objects.clone()));
             let authority_store: Arc<dyn borg::authority::AuthorityObjectStore> =
                 Arc::new(borg::authority::GcsAuthorityObjectStore::new(objects));
-            Some((settings.lease_settings(), lease_store, authority_store))
+            let advertise_url = settings
+                .advertise_url
+                .clone()
+                .context("leadership.advertise_url")?;
+            Some((
+                settings.lease_settings(),
+                advertise_url,
+                lease_store,
+                authority_store,
+            ))
         } else {
             None
         };
@@ -1080,25 +1095,13 @@ async fn run_queen(path: &Path) -> Result<()> {
         queen = queen.with_mirror_auth(mirror);
     }
     let mut shutdown = Box::pin(wait_for_shutdown());
-    let leadership = if let Some((settings, lease_store, authority_store)) = shared_leadership {
-        let db_path = &queen.config().db_path;
-        let (guard, leader) = tokio::select! {
-            () = &mut shutdown => return Ok(()),
-            result = borg::local_lead::LocalLeader::acquire(
-                db_path,
-                lease_store.as_ref(),
-                &settings,
-            ) => result.context("acquire shared Queen leadership")?,
-        };
-        borg::authority::take_over(authority_store, queen.store(), guard.epoch)
-            .await
-            .context("load shared Queen authority before serving")?;
-        if !guard.is_current() {
-            bail!("shared Queen lease expired during authority restore");
-        }
-        let monitor = guard.monitor();
-        queen = queen.with_local_leader(guard);
-        Some((lease_store, leader, monitor))
+    let mut shared_runtime = None;
+    let leadership = if let Some((settings, advertise_url, lease_store, authority_store)) =
+        shared_leadership
+    {
+        queen = queen.with_shared_leadership(advertise_url.clone());
+        shared_runtime = Some((settings, advertise_url, lease_store, authority_store));
+        None
     } else if let Some(settings) = &queen.config().local_leader {
         let db_path = &queen.config().db_path;
         let lease_store: Arc<dyn LeaseStore> = Arc::new(queen.store().clone());
@@ -1117,12 +1120,26 @@ async fn run_queen(path: &Path) -> Result<()> {
         .await
         .with_context(|| format!("bind {}", queen.config().listen))?;
     tracing::info!("queen listening on {}", queen.config().listen);
+    let queen = Arc::new(queen);
     let store = queen.store().clone();
     let (failed, mut failure) = tokio::sync::oneshot::channel();
-    api::serve(Arc::new(queen), listener, async move {
-        if let Some((lease_store, leader, monitor)) = leadership {
+    api::serve(Arc::clone(&queen), listener, async move {
+        if let Some((settings, advertise_url, lease_store, authority_store)) = shared_runtime {
             let reason = tokio::select! {
-                () = shutdown => return,
+                () = &mut shutdown => return,
+                reason = borg::leadership::run_shared(
+                    Arc::clone(&queen),
+                    settings,
+                    advertise_url,
+                    lease_store,
+                    authority_store,
+                ) => reason,
+            };
+            store.set_authority_ready(false);
+            let _ = failed.send(reason);
+        } else if let Some((lease_store, leader, monitor)) = leadership {
+            let reason = tokio::select! {
+                () = &mut shutdown => return,
                 () = monitor.leadership_lost(lease_store, leader) => "Queen leadership lost",
                 () = store.authority_failed() => "Queen authority publication failed",
             };
@@ -1344,11 +1361,16 @@ fn install_drone(a: InstallArgs) -> Result<()> {
         (None, None) => bail!("pass --token-file (preferred) or --token"),
     };
     let job_user = (platform == Platform::Linux && !a.no_job_user).then(|| a.job_user.clone());
+    let queen_urls = std::iter::once(a.queen.clone())
+        .chain(a.queen_urls)
+        .collect();
     if platform == Platform::MacOs {
         eprintln!("note: macOS runs jobs as the same account as the drone (no separate job user)");
     }
     let opts = InstallOptions {
         queen_url: a.queen,
+        queen_urls,
+        heartbeat_failures: a.heartbeat_failures,
         token: borg::secret::Secret::new(token),
         ca_cert: a.ca_cert,
         allow_insecure: a.allow_insecure,

@@ -1947,6 +1947,11 @@ The queen needs, under `burst.gce`:
   directly; no `gcloud` on the queen.
 - `queen_url`: where drones reach this queen over the tailnet: the
   queen's `https://` MagicDNS name.
+- `queen_urls`: optional complete ordered list installed in burst drones;
+  when absent, drones use `queen_url`. The first configured list entry is the
+  initial heartbeat endpoint and later entries are tried after the drone's
+  `heartbeat_failures` threshold. `queen_url` remains the bootstrap download
+  source.
 - `tailscale_oauth_path`: a JSON file, `{"client_id", "client_secret"}`, owned
   by `borg` with mode 0600: the tailnet OAuth client (Secret Manager
   `tailscale-operator-client-id` and `-secret`). For each burst VM the queen

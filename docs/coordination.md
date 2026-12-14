@@ -130,6 +130,14 @@ The design keeps the single-authority property the allocator relies on and
 adds nothing a follower has to agree on. The fence is the store's generation
 check, which is why the store must offer one.
 
+Each shared Queen config publishes its routable `leadership.advertise_url`.
+Drone configs use a complete, ordered `queen_urls` list and a positive
+`heartbeat_failures` threshold; the legacy `queen_url` remains the first
+endpoint when no list is configured. `borg drone install --queen` selects
+the first endpoint and repeatable `--queen-url` options add fallbacks. Burst
+VMs receive the same list through `burst.gce.queen_urls`; `burst.gce.queen_url`
+remains the source for fetching the binary and toolchain during bootstrap.
+
 #### Shared-store rollout
 
 The shared lease and authority records are `queen-lead.json` and

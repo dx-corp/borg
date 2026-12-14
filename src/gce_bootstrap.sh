@@ -6,7 +6,8 @@
 set -uo pipefail
 MARK=/var/lib/borg-burst-bootstrapped
 [ -e "$MARK" ] && exit 0
-QUEEN_URL='__QUEEN_URL__'
+QUEEN_URL=__QUEEN_URL_SHELL__
+DRONE_QUEEN_URL=__DRONE_QUEEN_URL_SHELL__
 DRONE='__DRONE__'
 TAG='__TAG__'
 TRUST='__TRUST__'
@@ -118,7 +119,7 @@ fi
 echo "borg-burst: toolchain ok"
 begin enrollment
 install -m 755 ./borg /usr/local/bin/borg || exit 14
-/usr/local/bin/borg drone install --queen "$QUEEN_URL" --token-file "$W/drone.token" \
+/usr/local/bin/borg drone install --queen "$DRONE_QUEEN_URL" __QUEEN_URL_ARGS__ --token-file "$W/drone.token" \
   --trust "$TRUST" --max-vcpu "$MAX_VCPU" --max-mem-mib "$MAX_MEM_MIB" __EXTRA_LABEL_ARGS__
 rc=$?
 shred -u drone.token

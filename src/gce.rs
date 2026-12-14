@@ -755,11 +755,28 @@ fn render_bootstrap_with(gce: &GceSettings, spec: &VmSpec<'_>, (url, sha): (&str
         .filter(|l| crate::classes::valid_extra_label(l))
         .map(|l| format!(" --extra-label '{l}'"))
         .collect();
+    let drone_urls = if gce.queen_urls.is_empty() {
+        gce.queen_url.iter().map(String::as_str).collect::<Vec<_>>()
+    } else {
+        gce.queen_urls
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    };
+    let drone_queen_url = drone_urls.first().copied().unwrap_or_default();
+    let extra_queen_urls = drone_urls
+        .iter()
+        .skip(1)
+        .map(|url| format!("--queen-url {}", shell_quote(url)))
+        .collect::<Vec<_>>()
+        .join(" ");
     BOOTSTRAP
         .replace(
-            "__QUEEN_URL__",
-            gce.queen_url.as_deref().unwrap_or_default(),
+            "__QUEEN_URL_SHELL__",
+            &shell_quote(gce.queen_url.as_deref().unwrap_or_default()),
         )
+        .replace("__DRONE_QUEEN_URL_SHELL__", &shell_quote(drone_queen_url))
+        .replace("__QUEEN_URL_ARGS__", &extra_queen_urls)
         .replace("__BORG_URL__", url)
         .replace("__BORG_SHA256__", sha)
         .replace("__DRONE__", spec.drone)
@@ -768,6 +785,10 @@ fn render_bootstrap_with(gce: &GceSettings, spec: &VmSpec<'_>, (url, sha): (&str
         .replace("__MAX_VCPU__", &pool.drone_max_vcpu.to_string())
         .replace("__MAX_MEM_MIB__", &pool.drone_max_mem_mib.to_string())
         .replace(" __EXTRA_LABEL_ARGS__", &extra)
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// A POST with no body still states its length: Google's front end answers a
@@ -973,6 +994,29 @@ mod tests {
                 && mask < script.find("toolchain.sh --install").unwrap(),
             "apt-daily and unattended-upgrades stop before the boot's own apt work"
         );
+    }
+
+    #[test]
+    fn burst_bootstrap_installs_drones_with_the_ordered_queen_urls() {
+        let mut settings = gce();
+        settings.queen_urls = vec![
+            "https://queen-a.example.test".into(),
+            "https://queen-b.example.test".into(),
+        ];
+        let body = instance_body(&settings, &spec(), &template());
+        let script = body["metadata"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "startup-script")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap();
+
+        assert!(script.contains("DRONE_QUEEN_URL='https://queen-a.example.test'"));
+        assert!(script.contains("--queen-url 'https://queen-b.example.test'"));
+        assert!(script.contains("--queen \"$DRONE_QUEEN_URL\""));
+        assert!(!script.contains("__"), "every placeholder is rendered");
     }
 
     #[test]

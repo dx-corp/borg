@@ -282,6 +282,7 @@ fn spend_bids(drones: &mut [DroneState], granted: &[ActiveLease]) {
 pub struct Queen {
     pub(crate) cfg: QueenConfig,
     local_leader: Option<crate::local_lead::LocalLeader>,
+    shared_leadership: Option<leadership::SharedLeadership>,
     build: Option<QueenBuild>,
     pub(crate) store: Store,
     github: GithubClient,
@@ -424,6 +425,7 @@ impl Queen {
         Self {
             cfg,
             local_leader: None,
+            shared_leadership: None,
             build: None,
             store,
             github,
@@ -452,14 +454,6 @@ impl Queen {
             gce: None,
             control_token_hash: None,
             control_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    fn mint_runner_name(&self, prefix: &str, drone: &str, lease: &str) -> String {
-        if let Some(leader) = &self.local_leader {
-            crate::lead::runner_name(prefix, drone, leader.epoch, lease)
-        } else {
-            format!("{prefix}{drone}-{lease}")
         }
     }
 
@@ -662,6 +656,9 @@ impl Queen {
 
     /// One reconciliation pass.
     pub async fn tick(&self, now: OffsetDateTime) -> Result<(), QueenError> {
+        if !self.is_leader() {
+            return Ok(());
+        }
         if authority::record_unready_tick(self, now) {
             return Ok(());
         }
@@ -2974,6 +2971,7 @@ mod families;
 mod hostlost;
 mod idle_pending;
 mod job_memory;
+mod leadership;
 mod pinned;
 mod rollout_pass;
 mod static_runners;
@@ -2986,6 +2984,7 @@ pub use capacity_alarm::DeployCoverage;
 pub(crate) use coverage::as_active;
 use coverage::{less_freed, placed, promotions, served_ages, standby_hosts, standbys_to_yield};
 use families::{families_by_class, placement_profiles};
+pub use leadership::LeadershipStatus;
 pub use pinned::jit_labels;
 pub use static_runners::{OfflineRunner, StaticRunners};
 use static_runners::{offline_static_runners, static_runners};

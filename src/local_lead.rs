@@ -127,6 +127,7 @@ impl LeaseStore for Store {
             row.map(|row| {
                 let record = LeaseRecord {
                     holder: row.get("holder"),
+                    leader_url: None,
                     epoch: u64::try_from(row.get::<i64, _>("epoch"))
                         .map_err(|e| LeaseStoreError::Unavailable(e.to_string()))?,
                     expires_at: row.get("expires_at"),
@@ -218,5 +219,16 @@ mod tests {
         assert!(guard.valid_at(120));
         drop(monitor);
         assert!(!guard.valid_at(120));
+    }
+
+    #[test]
+    fn expired_local_leadership_is_not_current() {
+        let expired_at = OffsetDateTime::now_utc().unix_timestamp().saturating_sub(1);
+        let guard = LocalLeader {
+            _guard: tempfile::tempfile().unwrap(),
+            deadline: Arc::new(AtomicI64::new(expired_at)),
+            epoch: 1,
+        };
+        assert!(!guard.is_current());
     }
 }

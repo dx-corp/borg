@@ -15,11 +15,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -27,9 +26,11 @@ mod authority;
 mod burst;
 mod handoff;
 mod job_memory;
+mod router;
 mod sanitize;
 mod serve;
 mod wire;
+pub use router::router;
 pub use serve::{RUNTIME_SHUTDOWN, SHUTDOWN_GRACE, block_on_bounded, serve, serve_with_grace};
 pub use wire::{LeaseGrant, LeaseReserve, ResultRequest};
 
@@ -187,6 +188,9 @@ pub struct UpdateReport {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HeartbeatResponse {
+    /// Leader epoch that fenced the grants in this response.
+    #[serde(default)]
+    pub epoch: u64,
     /// Existing Queen disk floor; older Queens omit it and drones use 10 GiB.
     #[serde(default = "crate::envcontract::default_min_disk_free_bytes")]
     pub min_free_disk_bytes: u64,
@@ -287,32 +291,6 @@ impl IntoResponse for ApiError {
             }
         }
     }
-}
-
-pub fn router(queen: Arc<Queen>) -> Router {
-    Router::new()
-        .route("/status", get(status))
-        .route("/metrics", get(metrics))
-        .route("/bootstrap/borg", get(bootstrap_borg))
-        .route("/bootstrap/toolchain.sh", get(bootstrap_toolchain))
-        .route("/report", get(report))
-        .route("/explain", get(explain))
-        .route("/jobs/{job_id}", get(job_host))
-        .route("/runs/{run_id}", get(run_hosts))
-        .route("/v1/enroll", post(tailnet_enroll))
-        .route("/v1/heartbeat", post(heartbeat))
-        .route("/v1/leases/{id}/result", post(lease_result))
-        .route(
-            "/v1/control/burst",
-            get(control_burst_read).post(control_burst_write),
-        )
-        .route(
-            "/v1/control/burst/reset-breaker",
-            post(control_reset_breaker),
-        )
-        .route("/v1/control/audit", get(control_audit))
-        .merge(crate::units_api::routes())
-        .with_state(queen)
 }
 
 /// The toolchain installer a non-dry-run burst config serves to new drones.
@@ -776,6 +754,7 @@ async fn heartbeat(
         None => None,
     };
     Ok(Json(HeartbeatResponse {
+        epoch: queen.leadership_epoch(),
         min_free_disk_bytes: queen.config().env_contract.min_cache_dir_free_bytes,
         reclaim_floor_bytes: req.takes_leases.unwrap_or(req.accepting).then(|| {
             let cfg = queen.config();
@@ -1115,6 +1094,8 @@ pub struct Status {
     github_rate_limit: crate::github::RateLimitView,
     pub now: i64,
     pub authority_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leadership: Option<crate::queen::LeadershipStatus>,
     pub last_tick_at: Option<i64>,
     pub last_error: Option<String>,
     pub classes: BTreeMap<Class, ClassStatus>,
@@ -1581,6 +1562,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
     Ok(Status {
         now,
         authority_ready: queen.store().authority_ready(),
+        leadership: queen.leadership_status(),
         last_tick_at: snap.last_tick_at,
         last_error: snap.last_error,
         github_rate_limit: queen.github_rate_limit(),

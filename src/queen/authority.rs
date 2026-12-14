@@ -9,6 +9,9 @@ impl Queen {
     }
 
     pub(super) fn check_mint_authority(&self) -> Result<(), crate::store::StoreError> {
+        if self.shared_leadership.is_some() && !self.is_leader() {
+            return Err(crate::store::StoreError::AuthorityNotReady);
+        }
         if self
             .local_leader
             .as_ref()
@@ -22,7 +25,7 @@ impl Queen {
             .as_ref()
             .is_some_and(|settings| settings.enabled)
         {
-            if self.local_leader.is_none() {
+            if self.local_leader.is_none() && self.shared_leadership.is_none() {
                 return Err(crate::store::StoreError::AuthorityNotReady);
             }
             self.store.require_authority_ready()?;

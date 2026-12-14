@@ -999,6 +999,9 @@ pub(crate) fn spawn_passes(
             // is never requested without being recorded.
             tokio::select! {
                 _ = every.tick() => {
+                    if !queen.is_leader() {
+                        continue;
+                    }
                     let now = time::OffsetDateTime::now_utc().unix_timestamp();
                     if let Err(e) = rerunner.pass(queen.store(), now).await {
                         tracing::warn!("host-lost pass failed: {e}");

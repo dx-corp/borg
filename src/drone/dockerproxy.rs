@@ -471,10 +471,10 @@ impl LeasePolicy {
 
     fn protected_path(&self, resolved: &Path) -> bool {
         resolved == Path::new("/")
-            || self
-                .protected
-                .iter()
-                .any(|p| resolved.starts_with(p) || p.starts_with(resolved))
+            || self.protected.iter().any(|p| {
+                let protected = resolve(p).unwrap_or_else(|_| p.clone());
+                resolved.starts_with(&protected) || protected.starts_with(resolved)
+            })
     }
 
     /// Check one bind source: the path to give dockerd, or `None` for a
@@ -1401,6 +1401,20 @@ mod tests {
         );
         assert_eq!(out["HostConfig"]["Binds"][1], format!("{sock}:/d.sock:ro"));
         assert_eq!(out["HostConfig"]["Mounts"][0]["Source"], sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_roots_are_resolved_before_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = dir.path().join("protected");
+        std::fs::create_dir(&protected).unwrap();
+        let alias = dir.path().join("protected-alias");
+        std::os::unix::fs::symlink(&protected, &alias).unwrap();
+        let mut p = policy(dir.path(), false);
+        p.protected = vec![alias];
+
+        assert!(p.protected_path(&protected.join("secret")));
     }
 
     #[test]
