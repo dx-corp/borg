@@ -66,6 +66,9 @@ impl Platform {
 
 pub struct InstallOptions {
     pub queen_url: String,
+    /// Ordered failover URLs, including the primary `queen_url` when set.
+    pub queen_urls: Vec<String>,
+    pub heartbeat_failures: u32,
     pub token: Secret,
     pub ca_cert: Option<PathBuf>,
     pub allow_insecure: bool,
@@ -865,6 +868,11 @@ impl Installer<'_> {
             });
         let cfg = DroneConfig {
             queen_url: o.queen_url.clone(),
+            queen_urls: if o.queen_urls.is_empty() {
+                vec![o.queen_url.clone()]
+            } else {
+                o.queen_urls.clone()
+            },
             token_file: Some(self.layout.token_file()),
             ca_cert_path: o.ca_cert.as_ref().map(|_| self.layout.ca_cert()),
             allow_insecure: o.allow_insecure,
@@ -874,6 +882,7 @@ impl Installer<'_> {
             docker_bin: "docker".to_owned(),
             capability_probe: Default::default(),
             heartbeat_secs: 10,
+            heartbeat_failures: o.heartbeat_failures,
             fail_open_after_secs: o.fail_open_after_secs,
             max_job_secs: 6 * 3600,
             preempt_grace_secs: 30,
@@ -1139,6 +1148,8 @@ mod tests {
     fn opts(e: &Env) -> InstallOptions {
         InstallOptions {
             queen_url: "https://queen.example.test:8443".into(),
+            queen_urls: Vec::new(),
+            heartbeat_failures: 3,
             token: Secret::new("borg_testtoken"),
             ca_cert: None,
             allow_insecure: false,
@@ -1247,6 +1258,23 @@ mod tests {
         ] {
             assert!(plist.contains(s), "{s}");
         }
+    }
+
+    #[test]
+    fn install_writes_the_ordered_queen_urls_and_failure_threshold() {
+        let e = env();
+        let mut options = opts(&e);
+        options.queen_urls = vec![
+            options.queen_url.clone(),
+            "https://queen-backup.example.test".into(),
+        ];
+        options.heartbeat_failures = 4;
+        install(&options, &with_downloads(exec())).unwrap();
+
+        let path = e.root.join("etc/borg/drone.json");
+        let config = DroneConfig::from_json(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(config.queen_urls, options.queen_urls);
+        assert_eq!(config.heartbeat_failures, 4);
     }
 
     #[test]

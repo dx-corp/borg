@@ -671,10 +671,13 @@ pub struct GceSettings {
     /// Compute API base; tests point it at a fake.
     #[serde(default = "default_api_base")]
     pub api_base: String,
-    /// The URL drones reach this queen at (over the tailnet). The bootstrap
-    /// script fetches the drone binary from it. Required unless `dry_run`.
+    /// Bootstrap download URL; also the drone endpoint when `queen_urls` is empty.
+    /// Required unless `dry_run`.
     #[serde(default)]
     pub(crate) queen_url: Option<String>,
+    /// Complete ordered drone endpoint list; empty uses `queen_url` alone.
+    #[serde(default)]
+    pub(crate) queen_urls: Vec<String>,
     /// Accepted and ignored, for configs written before per-VM keys: the
     /// queen never puts a reusable tailnet key in a VM's metadata.
     #[serde(default, rename = "tailscale_authkey_path")]
@@ -1006,11 +1009,7 @@ impl BurstSettings {
                     return bad(&format!("gce.{name} is required when dry_run is false"));
                 }
             }
-            if !gce
-                .queen_url
-                .as_deref()
-                .is_some_and(|u| u.starts_with("https://") || u.starts_with("http://"))
-            {
+            if !gce.queen_url.as_deref().is_some_and(valid_http_base_url) {
                 return bad("gce.queen_url must be an http(s) URL");
             }
             if self.enabled && pools.iter().any(|p| p.instance_template.is_none()) {
@@ -1018,6 +1017,14 @@ impl BurstSettings {
                     "gce.instance_template is required to run burst live: burst VMs are created from the CI host template, never from settings in this file",
                 );
             }
+        }
+        if gce
+            .queen_url
+            .as_deref()
+            .is_some_and(|url| !valid_http_base_url(url))
+            || gce.queen_urls.iter().any(|url| !valid_http_base_url(url))
+        {
+            return bad("gce.queen_url and gce.queen_urls must be absolute http(s) base URLs");
         }
         Ok(())
     }
@@ -1303,6 +1310,18 @@ impl BurstSettings {
     pub fn gce(&self) -> &GceSettings {
         &self.gce
     }
+}
+
+fn valid_http_base_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 /// One VM the queen created (or, in dry-run, would have).

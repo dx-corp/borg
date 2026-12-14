@@ -35,6 +35,7 @@ pub mod hostlost;
 pub mod janitor;
 pub mod jobmem;
 pub mod lead;
+pub mod leadership;
 pub mod local_lead;
 pub mod mirror_auth;
 pub mod placement;

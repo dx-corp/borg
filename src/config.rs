@@ -722,6 +722,9 @@ pub struct LeadershipSettings {
     pub bucket: String,
     pub renew_secs: u64,
     pub ttl_secs: u64,
+    /// Base URL drones and sibling queens can reach this instance at.
+    #[serde(default)]
+    pub advertise_url: Option<String>,
     #[serde(default)]
     pub credentials_path: Option<PathBuf>,
 }
@@ -748,6 +751,24 @@ impl LeadershipSettings {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
         {
             return Err("leadership.bucket must be a valid lowercase GCS bucket name".into());
+        }
+        if self.enabled {
+            let Some(url) = self.advertise_url.as_deref() else {
+                return Err(
+                    "leadership.advertise_url is required when shared leadership is enabled".into(),
+                );
+            };
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|_| "leadership.advertise_url must be an absolute http(s) URL")?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err("leadership.advertise_url must be an absolute http(s) base URL without credentials, query or fragment".into());
+            }
         }
         if self
             .credentials_path
@@ -1052,7 +1073,7 @@ mod tests {
 
     #[test]
     fn shared_leadership_defaults_enabled_and_can_be_staged_off() {
-        let leadership = r#"{"bucket":"borg-leadership","renew_secs":10,"ttl_secs":30}"#;
+        let leadership = r#"{"bucket":"borg-leadership","renew_secs":10,"ttl_secs":30,"advertise_url":"https://queen.example.test"}"#;
         let enabled = MIN.replace(
             "\"repos\"",
             &format!("\"leadership\":{leadership},\"repos\""),

@@ -194,6 +194,9 @@ impl Default for CachesConfig {
 pub struct DroneConfig {
     /// Base URL of the queen. Must be `https://` unless `allow_insecure`.
     pub queen_url: String,
+    /// Ordered failover endpoints. Empty keeps the legacy `queen_url` behavior.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queen_urls: Vec<String>,
     /// File holding the enrollment token. If absent, `BORG_DRONE_TOKEN`.
     #[serde(default)]
     pub token_file: Option<PathBuf>,
@@ -220,6 +223,9 @@ pub struct DroneConfig {
     pub capability_probe: crate::drone::capabilities::ProbeSettings,
     #[serde(default = "default_heartbeat")]
     pub heartbeat_secs: u64,
+    /// Consecutive heartbeat failures before trying the next Queen.
+    #[serde(default = "default_heartbeat_failures")]
+    pub heartbeat_failures: u32,
     /// A drone holding standby deploy runners starts them all once the queen
     /// has not answered a heartbeat for this long. 0 disables fail-open.
     #[serde(default = "default_fail_open")]
@@ -353,6 +359,9 @@ fn default_docker() -> String {
 fn default_heartbeat() -> u64 {
     10
 }
+fn default_heartbeat_failures() -> u32 {
+    3
+}
 fn default_fail_open() -> u64 {
     120
 }
@@ -402,16 +411,31 @@ impl DroneConfig {
         {
             return bad("host_metrics_url must be http(s)");
         }
-        let https = self.queen_url.starts_with("https://");
-        let http = self.queen_url.starts_with("http://");
-        let scheme_ok = https || (http && self.allow_insecure);
-        if !scheme_ok {
-            return bad(
-                "queen_url must start with https:// (set allow_insecure for plain http on a trusted network)",
-            );
+        let mut urls = vec![self.queen_url.as_str()];
+        urls.extend(self.queen_urls.iter().map(String::as_str));
+        let mut has_http_url = false;
+        for url in urls {
+            let parsed = match reqwest::Url::parse(url) {
+                Ok(parsed) => parsed,
+                Err(_) => return bad("queen URLs must be absolute http(s) base URLs"),
+            };
+            let https = parsed.scheme() == "https";
+            let http = parsed.scheme() == "http";
+            has_http_url |= http;
+            if !(https || (http && self.allow_insecure))
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return bad(
+                    "queen URLs must be https:// (or http:// with allow_insecure), without credentials, query or fragment",
+                );
+            }
         }
-        if self.heartbeat_secs == 0 || self.max_job_secs == 0 {
-            return bad("heartbeat_secs and max_job_secs must be positive");
+        if self.heartbeat_secs == 0 || self.heartbeat_failures == 0 || self.max_job_secs == 0 {
+            return bad("heartbeat_secs, heartbeat_failures and max_job_secs must be positive");
         }
         if self.preempt_grace_secs == 0 {
             return bad("preempt_grace_secs must be positive");
@@ -422,7 +446,7 @@ impl DroneConfig {
         if self.max_vcpu == Some(0) || self.max_mem_mib == Some(0) || self.max_leases == Some(0) {
             return bad("owner caps must be positive when set");
         }
-        if self.ca_cert_path.is_some() && http {
+        if self.ca_cert_path.is_some() && has_http_url {
             return bad("ca_cert_path only applies to an https:// queen_url");
         }
         if let Some(user) = &self.job_user {
@@ -696,6 +720,32 @@ FOO = "bar"
         let allowed = http.replace('}', r#","allow_insecure":true}"#);
         assert!(DroneConfig::from_json(&allowed).is_ok());
         assert!(DroneConfig::from_json(&BASE.replace("https://queen", "ftp://queen")).is_err());
+    }
+
+    #[test]
+    fn queen_urls_are_ordered_and_validated_with_a_positive_failure_threshold() {
+        let configured = BASE.replace(
+            '}',
+            r#","queen_urls":["https://queen-a.example","https://queen-b.example"],"heartbeat_failures":2}"#,
+        );
+        let cfg = DroneConfig::from_json(&configured).unwrap();
+        assert_eq!(
+            cfg.queen_urls,
+            ["https://queen-a.example", "https://queen-b.example"]
+        );
+        assert_eq!(cfg.heartbeat_failures, 2);
+        assert_eq!(DroneConfig::from_json(BASE).unwrap().heartbeat_failures, 3);
+
+        for invalid in [
+            BASE.replace(
+                '}',
+                r#","queen_urls":["https://queen.example/path?token=x"]}"#,
+            ),
+            BASE.replace('}', r#","queen_urls":["https://user:pass@queen.example"]}"#),
+            BASE.replace('}', r#","heartbeat_failures":0}"#),
+        ] {
+            assert!(DroneConfig::from_json(&invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

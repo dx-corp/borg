@@ -43,6 +43,9 @@ use crate::wake::BoxFuture;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRecord {
     pub holder: String,
+    /// Routable base URL of the holder. Older lease objects omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_url: Option<String>,
     pub epoch: u64,
     /// Unix seconds. The lease is expired when `now >= expires_at`.
     pub expires_at: i64,
@@ -141,6 +144,7 @@ pub enum Decision {
     },
     Follow {
         leader: String,
+        leader_url: Option<String>,
         epoch: u64,
     },
     Hold,
@@ -148,8 +152,14 @@ pub enum Decision {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
-    Leader { epoch: u64 },
-    Follower { leader: Option<String>, epoch: u64 },
+    Leader {
+        epoch: u64,
+    },
+    Follower {
+        leader: Option<String>,
+        leader_url: Option<String>,
+        epoch: u64,
+    },
 }
 
 impl Role {
@@ -171,6 +181,7 @@ pub fn decide(
         return Decision::Acquire {
             record: LeaseRecord {
                 holder: me.to_string(),
+                leader_url: None,
                 epoch: held.map_or(0, |h| h.epoch).saturating_add(1),
                 expires_at: expires,
             },
@@ -184,6 +195,7 @@ pub fn decide(
         return Decision::Acquire {
             record: LeaseRecord {
                 holder: me.to_string(),
+                leader_url: None,
                 epoch: rec.epoch.saturating_add(1),
                 expires_at: expires,
             },
@@ -193,6 +205,7 @@ pub fn decide(
     if rec.holder != me {
         return Decision::Follow {
             leader: rec.holder.clone(),
+            leader_url: rec.leader_url.clone(),
             epoch: rec.epoch,
         };
     }
@@ -204,6 +217,7 @@ pub fn decide(
         Decision::Renew {
             record: LeaseRecord {
                 holder: me.to_string(),
+                leader_url: rec.leader_url.clone(),
                 epoch: rec.epoch,
                 expires_at: expires,
             },
@@ -250,6 +264,7 @@ pub fn parse_runner_epoch(name: &str) -> Option<u64> {
 #[derive(Debug)]
 pub struct Leader {
     me: String,
+    leader_url: Option<String>,
     settings: LeadSettings,
     held: Option<Held>,
     seen_epoch: u64,
@@ -265,14 +280,21 @@ impl Leader {
         settings.validate()?;
         Ok(Self {
             me,
+            leader_url: None,
             settings,
             held: None,
             seen_epoch: 0,
             role: Role::Follower {
                 leader: None,
+                leader_url: None,
                 epoch: 0,
             },
         })
+    }
+
+    pub fn with_leader_url(mut self, leader_url: impl Into<String>) -> Self {
+        self.leader_url = Some(leader_url.into());
+        self
     }
 
     pub fn role(&self) -> &Role {
@@ -290,11 +312,12 @@ impl Leader {
             .map(|h| h.renewed_at.saturating_add(self.settings.ttl()))
     }
 
-    fn follow(&mut self, leader: Option<String>, epoch: u64) -> Role {
+    fn follow(&mut self, leader: Option<String>, leader_url: Option<String>, epoch: u64) -> Role {
         self.held = None;
         self.seen_epoch = self.seen_epoch.max(epoch);
         self.role = Role::Follower {
             leader,
+            leader_url,
             epoch: self.seen_epoch,
         };
         self.role.clone()
@@ -315,7 +338,7 @@ impl Leader {
     fn keep_or_step_down(&mut self, now: i64) -> Role {
         match (&self.role, self.held_expires_at()) {
             (Role::Leader { .. }, Some(exp)) if now < exp => self.role.clone(),
-            (Role::Leader { .. }, _) => self.follow(None, 0),
+            (Role::Leader { .. }, _) => self.follow(None, None, 0),
             _ => self.role.clone(),
         }
     }
@@ -328,12 +351,12 @@ impl Leader {
                     let renewed_at = rec.expires_at.saturating_sub(self.settings.ttl());
                     self.lead(rec.epoch, generation, renewed_at)
                 } else {
-                    self.follow(Some(rec.holder), rec.epoch)
+                    self.follow(Some(rec.holder), rec.leader_url, rec.epoch)
                 }
             }
-            Some((rec, _)) if rec.epoch >= self.seen_epoch => self.follow(None, rec.epoch),
+            Some((rec, _)) if rec.epoch >= self.seen_epoch => self.follow(None, None, rec.epoch),
             Some(_) => self.keep_or_step_down(now),
-            None => self.follow(None, 0),
+            None => self.follow(None, None, 0),
         }
     }
 
@@ -355,18 +378,26 @@ impl Leader {
             self.held.as_ref(),
         ) {
             Decision::Hold => self.keep_or_step_down(now),
-            Decision::Follow { leader, epoch } => self.follow(Some(leader), epoch),
+            Decision::Follow {
+                leader,
+                leader_url,
+                epoch,
+            } => self.follow(Some(leader), leader_url, epoch),
             Decision::Acquire {
                 mut record,
                 precondition,
             } => {
                 record.epoch = record.epoch.max(self.seen_epoch.saturating_add(1));
+                record.leader_url.clone_from(&self.leader_url);
                 self.write(store, now, record, precondition).await
             }
             Decision::Renew {
-                record,
+                mut record,
                 precondition,
-            } => self.write(store, now, record, precondition).await,
+            } => {
+                record.leader_url.clone_from(&self.leader_url);
+                self.write(store, now, record, precondition).await
+            }
         }
     }
 
@@ -494,6 +525,7 @@ mod tests {
     fn lease(holder: &str, epoch: u64, expires_at: i64) -> LeaseRecord {
         LeaseRecord {
             holder: holder.into(),
+            leader_url: None,
             epoch,
             expires_at,
         }
@@ -502,6 +534,7 @@ mod tests {
     fn follower(leader: &str, epoch: u64) -> Role {
         Role::Follower {
             leader: Some(leader.into()),
+            leader_url: None,
             epoch,
         }
     }
@@ -514,6 +547,28 @@ mod tests {
         assert_eq!(a.step(&store, 100).await, Role::Leader { epoch: 1 });
         assert_eq!(b.step(&store, 100).await, follower("a", 1));
         assert_eq!(store.writes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn followers_learn_the_leaders_advertised_url_from_the_lease() {
+        let store = FakeStore::default();
+        let leader_url = "https://queen-a.example.test";
+        let mut a = queen("a").with_leader_url(leader_url);
+        let mut b = queen("b");
+
+        assert_eq!(a.step(&store, 100).await, Role::Leader { epoch: 1 });
+        assert_eq!(
+            store.record().unwrap().leader_url.as_deref(),
+            Some(leader_url)
+        );
+        assert_eq!(
+            b.step(&store, 100).await,
+            Role::Follower {
+                leader: Some("a".into()),
+                leader_url: Some(leader_url.into()),
+                epoch: 1,
+            }
+        );
     }
 
     #[tokio::test]
@@ -702,6 +757,7 @@ mod tests {
             decide("me", 105, &s, Some(&rec("x", 3, 130)), Some(&held)),
             Decision::Follow {
                 leader: "x".into(),
+                leader_url: None,
                 epoch: 3
             }
         );

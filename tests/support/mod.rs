@@ -697,6 +697,16 @@ impl Harness {
         Self::start_with(extra, borg::tailnet::StaticIdentities::default()).await
     }
 
+    pub async fn start_follower(leader_url: &str) -> Self {
+        Self::start_with_store_role(
+            json!({}),
+            borg::tailnet::StaticIdentities::default(),
+            Store::open_in_memory().await.unwrap(),
+            Some(leader_url.to_owned()),
+        )
+        .await
+    }
+
     /// Like `start`, with a fake tailnet identity table (callers all connect
     /// from 127.0.0.1) behind `tailnet_enroll` when the config enables it.
     pub async fn start_with(extra: Value, identities: borg::tailnet::StaticIdentities) -> Self {
@@ -716,6 +726,15 @@ impl Harness {
         extra: Value,
         identities: borg::tailnet::StaticIdentities,
         store: Store,
+    ) -> Self {
+        Self::start_with_store_role(extra, identities, store, None).await
+    }
+
+    async fn start_with_store_role(
+        extra: Value,
+        identities: borg::tailnet::StaticIdentities,
+        store: Store,
+        follower_leader_url: Option<String>,
     ) -> Self {
         let mock: Shared = Arc::default();
         let (private_pem, public_pem) = generate_key();
@@ -967,6 +986,14 @@ impl Harness {
             )
             .unwrap();
             queen = queen.with_gce(client);
+        }
+        if let Some(leader_url) = follower_leader_url {
+            queen = queen.with_shared_leadership("http://follower.example.test".into());
+            queen.set_shared_role(&borg::lead::Role::Follower {
+                leader: Some("leader-1".into()),
+                leader_url: Some(leader_url),
+                epoch: 7,
+            });
         }
         let queen = Arc::new(queen);
 

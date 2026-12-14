@@ -833,6 +833,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_wrapper_raises_its_own_score_before_running_the_job() {
         let root = tempfile::tempdir().unwrap();

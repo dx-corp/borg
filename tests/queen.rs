@@ -5,6 +5,65 @@ use support::Harness;
 use time::OffsetDateTime;
 
 #[tokio::test]
+async fn follower_status_names_leader_and_redirects_writes_without_allocating() {
+    let leader_url = "http://leader.example.test";
+    let h = Harness::start_follower(leader_url).await;
+
+    let status = h.status().await;
+    assert_eq!(status["leadership"]["role"], "follower");
+    assert_eq!(status["leadership"]["leader"], leader_url);
+    assert_eq!(status["leadership"]["epoch"], 7);
+
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = no_redirect
+        .post(format!("{}/v1/heartbeat", h.url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()[reqwest::header::LOCATION]
+            .to_str()
+            .unwrap(),
+        format!("{leader_url}/v1/heartbeat")
+    );
+
+    h.tick().await;
+    assert!(
+        h.state().http_requests.is_empty(),
+        "follower tick calls no GitHub allocator APIs"
+    );
+    assert!(h.queen.store().drones().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn follower_without_a_known_leader_fails_closed() {
+    let h = Harness::start_follower("http://leader.example.test").await;
+    h.queen.set_shared_role(&borg::lead::Role::Follower {
+        leader: Some("leader-1".into()),
+        leader_url: None,
+        epoch: 7,
+    });
+
+    let response = h
+        .http
+        .post(format!("{}/v1/heartbeat", h.url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+    h.tick().await;
+    assert!(h.state().http_requests.is_empty());
+    assert!(h.queen.store().drones().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn queue_stages_use_github_identity_and_preserve_drone_telemetry() {
     use time::format_description::well_known::Rfc3339;
 

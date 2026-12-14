@@ -481,6 +481,7 @@ mod tests {
         let store = GcsLeaseStore::new(objects);
         let first = LeaseRecord {
             holder: "queen-a".into(),
+            leader_url: None,
             epoch: 1,
             expires_at: 200,
         };
@@ -494,6 +495,7 @@ mod tests {
 
         let second = LeaseRecord {
             holder: "queen-b".into(),
+            leader_url: None,
             epoch: 2,
             expires_at: 300,
         };

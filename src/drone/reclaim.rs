@@ -1702,6 +1702,7 @@ mod tests {
     /// candidate; the `slots` directory itself and dot entries are not. A
     /// slot's last use is its stamp when the drone left one, else what it
     /// holds.
+    #[cfg(target_os = "linux")]
     #[test]
     fn slot_listing_and_last_use_follow_the_stamp() {
         use crate::drone::exec::SystemExec;
@@ -1976,6 +1977,7 @@ mod tests {
     /// A `_diag` candidate is dated by its oldest log, sized by the logs
     /// older than the age, and its deletion removes only those: the current
     /// log stays. `/tmp` offers only the regenerable CI entries.
+    #[cfg(target_os = "linux")]
     #[test]
     fn diag_logs_go_by_age_only_and_tmp_offers_regenerable_entries_only() {
         use crate::drone::exec::SystemExec;
@@ -2267,6 +2269,7 @@ mod tests {
         assert!(!idle.busy && idle.unknown.is_none(), "{idle:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn target_listing_finds_ci_slot_weekly_targets() {
         let root = std::env::temp_dir().join(format!("borg-reclaim-slots-{}", std::process::id()));
@@ -2282,6 +2285,7 @@ mod tests {
         assert_eq!(found, vec![week]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn runner_work_listing_offers_checkouts_never_the_runner_s_own_dirs() {
         let root = std::env::temp_dir().join(format!("borg-reclaim-work-{}", std::process::id()));
