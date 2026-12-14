@@ -360,6 +360,8 @@ impl LeaseStatus {
 #[derive(Debug, Clone)]
 pub struct DroneRow {
     pub name: String,
+    /// When the drone's token was issued.
+    pub(crate) enrolled_at: i64,
     pub last_heartbeat: Option<i64>,
     pub(crate) first_heartbeat: Option<i64>,
     pub capacity: Option<Capacity>,
@@ -639,6 +641,7 @@ fn breaker_row(
                             .unwrap_or(u32::MAX),
                         tripped_at: r.try_get("tripped_at")?,
                         reason: r.try_get("reason")?,
+                        ..crate::burst::Breaker::default()
                     };
                     pools
                         .iter()
@@ -1274,7 +1277,7 @@ impl Store {
     pub async fn drones(&self) -> Result<Vec<DroneRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT name, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, extra_labels, bids, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
+            "SELECT name, enrolled_at, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, extra_labels, bids, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1286,6 +1289,7 @@ impl Store {
                 let labels: Option<String> = r.get("extra_labels");
                 Ok(DroneRow {
                     name: r.get("name"),
+                    enrolled_at: r.get("enrolled_at"),
                     last_heartbeat: r.get("last_heartbeat"),
                     first_heartbeat: r.get("first_heartbeat"),
                     capacity: capacity.as_deref().map(from_text).transpose()?,

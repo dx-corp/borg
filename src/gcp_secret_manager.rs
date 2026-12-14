@@ -120,7 +120,7 @@ pub fn validate_resource(resource: &str) -> Result<(), SecretManagerError> {
     parse_resource_parts(&parts).map(|_| ())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct SecretResource<'a> {
     project: &'a str,
     location: Option<&'a str>,

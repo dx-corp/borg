@@ -36,6 +36,14 @@
 //!   has held no lease for `scale_down.idle_secs`. It is drained first (it
 //!   takes no new lease) and deleted on a later pass, and only when it holds
 //!   no lease. A drone is never deleted with a lease, whatever else is true.
+//! * **Replace a broken drone**: a drone whose heartbeats report a failing
+//!   host invariant (any but `disk`) for `INVARIANT_REPLACE_SECS` while it
+//!   holds no lease is drained, never undrained while it still fails, and
+//!   deleted on a later pass; the scale-up rule then replaces it. The drone
+//!   restarts Docker itself before then when the container network probe is
+//!   what fails (`drone::invariants::DockerHeal`). Each such delete counts
+//!   toward the pool's enrollment breaker, so drones that keep breaking stop
+//!   being created.
 //! * **Retire**: a drone within `retire_margin_secs` of its hard maximum run
 //!   time is drained, so it does not take a job the cloud will cut short.
 //!   Replacements follow the scale-up rule only: a drone is replaced while
@@ -87,6 +95,16 @@ const MAX_TOTAL_DRONES: u32 = 20;
 pub(super) const SIMULATED_PROVISION_SECS: i64 = 720;
 /// After a failed create, prefer other zones for this long.
 pub(crate) const ZONE_COOLDOWN_SECS: i64 = 900;
+/// A burst drone whose host invariants have failed this long while it holds
+/// no lease is drained and deleted, so a working drone replaces it under the
+/// pool's cap. The drone tries a Docker restart first
+/// (`drone::invariants::DOCKER_HEAL_AFTER`). On 2026-12-14
+/// `gcp-shared-q1c90e65` reported `container_network` failing with 190 GB
+/// and 16 vCPU free while heavy jobs queued, and nothing replaced it.
+pub(crate) const INVARIANT_REPLACE_SECS: i64 = 600;
+/// The `why` of a drain and delete for failing host invariants; the breaker
+/// counts these deletes.
+pub(crate) const INVARIANTS_FAILING: &str = "host invariants failing";
 
 fn yes() -> bool {
     true
@@ -1184,6 +1202,11 @@ impl BurstSettings {
         Ok(())
     }
 
+    /// How long a created drone has to enroll before its VM is deleted.
+    pub(crate) fn provision_grace_secs(&self) -> i64 {
+        self.scale_down.provision_grace_secs
+    }
+
     /// Every pool with its defaults resolved, in config order. Without
     /// `pools`, the single pool from the top-level fields, with shared trust;
     /// none when that has no `scale_up` (which validation rejects).
@@ -1349,6 +1372,20 @@ pub struct ObservedDrone {
     pub(super) alive: bool,
     /// Pending and running leases.
     pub(super) leases: u32,
+    /// The drone's last heartbeat reported a broken host invariant that
+    /// keeps it from taking leases (any but `disk`, which reclaim handles).
+    pub(super) invariants_failing: bool,
+}
+
+impl ObservedDrone {
+    pub(super) fn new(name: impl Into<String>, alive: bool, leases: u32) -> Self {
+        Self {
+            name: name.into(),
+            alive,
+            leases,
+            invariants_failing: false,
+        }
+    }
 }
 
 pub(super) struct Observed<'a> {
@@ -1380,6 +1417,9 @@ pub struct BurstState {
     /// Per pool and zone, avoid the zone until the given time, after a
     /// failed create there (a stockout is per machine type).
     zone_cooldown: BTreeMap<(String, String), i64>,
+    /// Per drone, since when its heartbeats have reported a failing host
+    /// invariant without a break.
+    invariants_failing_since: BTreeMap<String, i64>,
 }
 
 impl BurstState {
@@ -1767,6 +1807,10 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
     let live_vms: Vec<&BurstVm> = obs.vms.iter().filter(|v| live(v, max_run, now)).collect();
     st.idle_since
         .retain(|name, _| live_vms.iter().any(|v| &v.drone == name));
+    st.invariants_failing_since.retain(|name, _| {
+        drone(name).is_some_and(|d| d.alive && d.invariants_failing)
+            && live_vms.iter().any(|v| &v.drone == name)
+    });
 
     let n_pools = pools.len();
     // A pool above its cap (the cap was lowered, or a temporary raise in
@@ -1817,6 +1861,17 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
         let seen = drone(&vm.drone);
         let alive = seen.is_some_and(|d| d.alive);
         let leases = seen.map_or(0, |d| d.leases);
+        let failing = alive && seen.is_some_and(|d| d.invariants_failing);
+        if failing {
+            st.invariants_failing_since
+                .entry(vm.drone.clone())
+                .or_insert(now);
+        }
+        let broken = failing
+            && st
+                .invariants_failing_since
+                .get(&vm.drone)
+                .is_some_and(|since| now - since >= INVARIANT_REPLACE_SECS);
         let age = now - vm.created_at;
         let retiring = age >= max_run - down.retire_margin_secs;
         if let Some(i) = pool {
@@ -1855,6 +1910,7 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                     && !vm_over_budget
                     && !retiring
                     && alive
+                    && !failing
                     && pool.is_some_and(|i| pool_active[i] < pool_cap[i]) =>
             {
                 if let Some(i) = pool {
@@ -1866,7 +1922,11 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             }
             Some(at) if leases == 0 && at < now => actions.push(Action::Delete {
                 drone: vm.drone.clone(),
-                why: "drained and empty",
+                why: if failing {
+                    INVARIANTS_FAILING
+                } else {
+                    "drained and empty"
+                },
             }),
             Some(_) => {}
             None if !alive && age >= down.provision_grace_secs && leases == 0 => {
@@ -1875,6 +1935,13 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                     why: "never enrolled or gone silent",
                 });
             }
+            // A drone that cannot take a lease holds a place under the cap
+            // and bills by the hour: drain it once empty so the delete makes
+            // room for a replacement. Its running leases always finish.
+            None if broken && leases == 0 => actions.push(Action::Drain {
+                drone: vm.drone.clone(),
+                why: INVARIANTS_FAILING,
+            }),
             None if disabled => actions.push(Action::Drain {
                 drone: vm.drone.clone(),
                 why: "burst disabled",
@@ -1956,7 +2023,7 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             } else {
                 (
                     breaker.tripped()
-                        || failures >= cfg.breaker_failures.saturating_sub(breaker.failures),
+                        || failures >= cfg.breaker_failures.saturating_sub(breaker.counted()),
                     None,
                 )
             }
@@ -2384,6 +2451,12 @@ pub struct Breaker {
     pub(super) tripped_at: Option<i64>,
     /// Why it tripped, with the last VM that failed.
     pub(super) reason: Option<String>,
+    /// Consecutive enrolled VMs deleted for failing host invariants
+    /// ([`INVARIANTS_FAILING`]). A replacement enrolling does not clear it, so
+    /// an image or zone whose drones keep breaking after enrollment trips the
+    /// breaker too; a VM of the pool that ends any other way clears it.
+    #[serde(default)]
+    pub(super) unhealthy: u32,
 }
 
 pub(crate) type Breakers = BTreeMap<String, Breaker>;
@@ -2401,6 +2474,11 @@ pub(crate) fn breaker_summary(breakers: &Breakers) -> Breaker {
 impl Breaker {
     pub(super) fn tripped(&self) -> bool {
         self.tripped_at.is_some()
+    }
+
+    /// Failures that count toward the trip threshold.
+    pub(super) fn counted(&self) -> u32 {
+        self.failures.saturating_add(self.unhealthy)
     }
 
     /// When a tripped breaker next lets a probe VM through.
@@ -2430,20 +2508,30 @@ fn never_enrolled_deletes(actions: &[Action], live_vms: &[&BurstVm], pool: &Pool
 }
 
 /// Fold one live pass into the breaker. `before` is the VM list the pass
-/// started from and `after` the list once its actions were carried out; a
-/// failure is a VM deleted this pass as never enrolled (no heartbeat, no drain),
-/// a success a first heartbeat. A success closes a tripped breaker; a
-/// failure while tripped (a probe that never enrolled) restarts its wait.
+/// started from and `after` the list once its actions were carried out;
+/// `unhealthy` names the drones this pass deleted for [`INVARIANTS_FAILING`].
+/// A failure is a VM deleted this pass as never enrolled (no heartbeat, no
+/// drain) or one of `unhealthy`. A first heartbeat closes a tripped breaker
+/// and clears the never-enrolled count; the unhealthy count is cleared only
+/// when an enrolled VM of the pool ends any other way, so drones that keep
+/// breaking after enrollment still trip it. A failure while tripped (a probe
+/// that never enrolled) restarts its wait.
 /// Returns whether this pass tripped it or re-tripped it.
 pub(super) fn update_breaker(
     b: &mut Breaker,
     pool: &Pool,
     threshold: u32,
-    before: &[BurstVm],
-    after: &[BurstVm],
+    (before, after): (&[BurstVm], &[BurstVm]),
+    unhealthy: &[String],
     now: i64,
 ) -> bool {
     let was = |drone: &str| before.iter().find(|v| v.drone == drone);
+    let ended_now = |v: &&BurstVm| {
+        pool.owns(&v.drone)
+            && v.ended_at == Some(now)
+            && v.created_at < now
+            && was(&v.drone).is_some_and(|o| o.ended_at.is_none())
+    };
     if after.iter().any(|v| {
         pool.owns(&v.drone)
             && v.enrolled_at.is_some()
@@ -2453,21 +2541,29 @@ pub(super) fn update_breaker(
         b.tripped_at = None;
         b.reason = None;
     }
+    if after
+        .iter()
+        .filter(ended_now)
+        .any(|v| v.enrolled_at.is_some() && !unhealthy.contains(&v.drone))
+    {
+        b.unhealthy = 0;
+    }
     let mut tripped_now = false;
-    for v in after.iter().filter(|v| {
-        pool.owns(&v.drone)
-            && v.ended_at == Some(now)
-            && v.created_at < now
-            && v.enrolled_at.is_none()
-            && v.draining_at.is_none()
-            && was(&v.drone).is_some_and(|o| o.ended_at.is_none())
-    }) {
-        b.failures = b.failures.saturating_add(1);
-        if b.failures >= threshold {
+    for v in after.iter().filter(ended_now) {
+        let why = if unhealthy.contains(&v.drone) {
+            b.unhealthy = b.unhealthy.saturating_add(1);
+            "failed host invariants"
+        } else if v.enrolled_at.is_none() && v.draining_at.is_none() {
+            b.failures = b.failures.saturating_add(1);
+            "never enrolled"
+        } else {
+            continue;
+        };
+        if b.counted() >= threshold {
             b.tripped_at = Some(now);
             b.reason = Some(format!(
-                "{} consecutive burst VMs never enrolled (last: {} in {}, deleted after {}s, bootstrap: {})",
-                b.failures,
+                "{} consecutive burst VMs never enrolled or failed host invariants (last: {} in {}, {why}, deleted after {}s, bootstrap: {})",
+                b.counted(),
                 v.vm,
                 v.zone,
                 now - v.created_at,

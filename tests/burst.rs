@@ -643,6 +643,10 @@ async fn demotion_during_insert_authentication_sends_no_burst_vm_create() {
         h.state().gce_instances.is_empty(),
         "demoted epoch must not send the instance insert"
     );
+    assert!(
+        h.queen.store().drones().await.unwrap().is_empty(),
+        "the insert authenticates before the drone is enrolled, so a demotion leaves no enrollment"
+    );
 }
 
 #[tokio::test]
@@ -871,4 +875,64 @@ async fn an_unrecorded_vm_whose_drone_is_enrolled_is_adopted_not_deleted() {
     assert_eq!(s["burst"]["drones"]["managed"], 1, "{}", s["burst"]);
     assert_eq!(s["burst"]["vms"][0]["vm"], vm);
     assert_eq!(s["burst"]["vms"][0]["zone"], "us-central1-a");
+}
+
+/// A Queen demoted after enrolling a burst drone but before its insert leaves
+/// an enrollment no VM will ever present. Once the provisioning grace passes
+/// with no VM listed or recorded for it, the leader removes it; a drone still
+/// inside the grace, or one whose VM exists, keeps its enrollment.
+#[tokio::test]
+async fn an_enrollment_with_no_vm_is_removed_after_the_provisioning_grace() {
+    let h = Harness::start(live_config()).await;
+    let enrolled_at = OffsetDateTime::now_utc();
+    let enroll_at = |name: &str, at: OffsetDateTime| {
+        let token = borg::enroll::new_token();
+        let queen = h.queen.clone();
+        let name = name.to_owned();
+        async move {
+            queen
+                .store()
+                .enroll(
+                    &name,
+                    &borg::enroll::hash_token(&token),
+                    at.unix_timestamp(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    enroll_at("gcp-burst-abandoned", enrolled_at).await;
+    enroll_at("gcp-burst-q1c7f304", enrolled_at).await;
+    h.state().gce_instances = vec![orphan("borg-burst-q1c7f304", "us-central1-a")];
+    let names = |s: &Value| -> Vec<String> {
+        let mut names: Vec<String> = s["drones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // Inside the grace a create may still be on its way: nothing is removed.
+    let early = enrolled_at + time::Duration::seconds(60);
+    h.queen.tick(early).await.unwrap();
+    let s = status_at(&h, early).await;
+    assert_eq!(names(&s), ["gcp-burst-abandoned", "gcp-burst-q1c7f304"]);
+
+    let late = enrolled_at + time::Duration::seconds(1500);
+    h.queen.tick(late).await.unwrap();
+    let s = status_at(&h, late).await;
+    assert_eq!(
+        names(&s),
+        ["gcp-burst-q1c7f304"],
+        "only the enrollment without a VM is removed"
+    );
+    assert!(
+        burst_events(&s).contains(&"burst_remove_enrollment".to_owned()),
+        "{:?}",
+        burst_events(&s)
+    );
+    assert!(h.state().gce_deleted.is_empty());
 }

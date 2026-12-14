@@ -13,6 +13,12 @@ impl Queen {
     /// drone is not enrolled can never serve (its token is gone or never
     /// existed) and is deleted now; it stays recorded, and counted, until a
     /// delete succeeds, and a failed delete is retried on the next pass.
+    ///
+    /// The reverse is an abandoned enrollment: a burst drone enrolled longer
+    /// than the provisioning grace ago that never heartbeated, with no VM
+    /// listed or recorded for it. A Queen demoted between enrolling a drone
+    /// and sending its insert leaves one; nothing can ever present its token
+    /// legitimately, so it is removed.
     pub(super) async fn discover_burst_vms(
         &self,
         cfg: &BurstSettings,
@@ -36,8 +42,26 @@ impl Queen {
         let mut doomed: Vec<(String, crate::gce::ListedVm)> = Vec::new();
         let pools = cfg.pools();
         let owned = |drone: &str| crate::burst::pool_of(&pools, drone).is_some();
+        let listed_drones: std::collections::HashSet<String> =
+            listed.iter().map(|l| l.drone.clone()).collect();
+        let abandoned: Vec<String>;
         {
             let mut sim = self.lock_burst();
+            abandoned = rows
+                .iter()
+                .filter(|r| {
+                    owned(&r.name)
+                        && r.last_heartbeat.is_none()
+                        && r.first_heartbeat.is_none()
+                        && tick.now - r.enrolled_at >= cfg.provision_grace_secs()
+                        && !listed_drones.contains(&r.name)
+                        && !sim
+                            .vms
+                            .iter()
+                            .any(|v| v.drone == r.name && v.ended_at.is_none())
+                })
+                .map(|r| r.name.clone())
+                .collect();
             for l in listed {
                 let tracked = sim.vms.iter().any(|v| v.vm == l.vm && v.ended_at.is_none());
                 let ours = !l.drone.is_empty() && owned(&l.drone);
@@ -65,6 +89,28 @@ impl Queen {
             }
         }
         let mut out = Vec::new();
+        for drone in abandoned {
+            if !self.is_leader_epoch(tick.epoch) {
+                return out;
+            }
+            let (action, detail) = match self.store.remove_drone(&drone).await {
+                Ok(_) => (
+                    "remove_enrollment",
+                    "abandoned enrollment: no VM was created for it".to_owned(),
+                ),
+                Err(e) => (
+                    "remove_enrollment_failed",
+                    e.to_string().chars().take(300).collect(),
+                ),
+            };
+            out.push(BurstDecision::new(
+                tick.now,
+                false,
+                action,
+                Some(drone),
+                detail,
+            ));
+        }
         for (drone, l) in doomed {
             if !self.is_leader_epoch(tick.epoch) {
                 break;

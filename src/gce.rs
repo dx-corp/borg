@@ -263,6 +263,14 @@ impl GceClient {
         format!("/projects/{}/zones/{zone}/{rest}", self.project)
     }
 
+    /// Refresh the access token now when it is near expiry, so the next
+    /// request authenticates from cache. A create calls this before it
+    /// enrolls the drone: a slow refresh then happens before any enrollment
+    /// is published, not between the enrollment and the insert.
+    pub(crate) async fn prepare_auth(&self) -> Result<(), GceError> {
+        self.auth.access_token().await.map(drop)
+    }
+
     async fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, GceError> {
         let token = self.auth.access_token().await?;
         Ok(self

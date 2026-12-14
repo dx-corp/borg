@@ -730,8 +730,20 @@ pub fn render_status(v: &Value) -> Vec<String> {
     if let Some(cap) = v["capacity"].as_object() {
         out.push("capacity per class:".to_owned());
         for (class, c) in cap {
+            // `fits` is what a waiting job of each scope can actually take;
+            // `free` alone counts slots on drones that shed or refuse it.
+            let fits = if c["placeable"].is_object() {
+                format!(
+                    " fits main={} pr={} deploy={}",
+                    plain(&c["placeable"]["main"]),
+                    plain(&c["placeable"]["pr"]),
+                    plain(&c["placeable"]["deploy"]),
+                )
+            } else {
+                String::new()
+            };
             out.push(format!(
-                "  {class:<8} slots={} free={} unmet main={} pr={} deploy={}{}",
+                "  {class:<8} slots={} free={}{fits} unmet main={} pr={} deploy={}{}",
                 plain(&c["schedulable_slots"]),
                 plain(&c["free_slots"]),
                 plain(&c["unmet_main"]),
@@ -1048,7 +1060,10 @@ mod tests {
                       },
                       "over_budget": false},
             "capacity": {"heavy": {"schedulable_slots": 4, "free_slots": 1, "unmet_main": 0,
-                                   "unmet_pr": 2, "unmet_deploy": 0, "alarm": false}},
+                                   "unmet_pr": 2, "unmet_deploy": 0, "alarm": false},
+                         "medium": {"schedulable_slots": 9, "free_slots": 4, "unmet_main": 0,
+                                    "unmet_pr": 3, "unmet_deploy": 0, "alarm": false,
+                                    "placeable": {"main": 2, "pr": 0, "deploy": 4}}},
             "recent_audit": [{"at": 0, "actor": "lead", "key": "burst.enabled", "old_value": true,
                               "old_source": "config", "new_value": true, "new_source": "override",
                               "reason": "re-enable"}]
@@ -1072,8 +1087,14 @@ mod tests {
             text.contains("budget: temporary until 2026-12-14T08:00:00Z (approved by haasonsaas: one-day raise)"),
             "{text}"
         );
+        // An older queen sends no `placeable`: the line keeps its old shape.
         assert!(
             text.contains("heavy    slots=4 free=1 unmet main=0 pr=2"),
+            "{text}"
+        );
+        // Four free, but none a waiting pull-request job can take.
+        assert!(
+            text.contains("medium   slots=9 free=4 fits main=2 pr=0 deploy=4 unmet main=0 pr=3"),
             "{text}"
         );
         assert!(

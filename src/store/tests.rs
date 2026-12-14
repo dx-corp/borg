@@ -192,6 +192,7 @@ async fn breaker_reset_keeps_scoped_version_and_fences_in_flight_pass() {
             failures: 2,
             tripped_at: Some(100),
             reason: Some("missed heartbeat".into()),
+            ..crate::burst::Breaker::default()
         },
     )]);
     assert!(

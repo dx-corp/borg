@@ -62,17 +62,6 @@ async fn redirect_fixture() -> (String, String, Arc<AtomicUsize>) {
     (leader_url, follower_url, requests)
 }
 
-async fn run_queen_ctl(follower: &str, trusted: Option<&str>) -> std::process::Output {
-    let mut command = tokio::process::Command::new(crate::admin_cli::borg_bin());
-    command
-        .args(["queen-ctl", "--queen", follower, "--json"])
-        .env("BORG_CONTROL_TOKEN", TOKEN);
-    if let Some(leader) = trusted {
-        command.args(["--queen-url", leader]);
-    }
-    command.arg("status").output().await.unwrap()
-}
-
 fn config(token_path: &std::path::Path) -> Value {
     json!({
         "drone_expiry": {"burst_prefixes": ["gcp-burst-"]},
@@ -144,7 +133,7 @@ async fn control_api_is_absent_without_a_control_block() {
 async fn queen_ctl_forwards_credentials_only_to_configured_queen_redirects() {
     let (leader, follower, requests) = redirect_fixture().await;
 
-    let trusted = run_queen_ctl(&follower, Some(&leader)).await;
+    let trusted = crate::admin_cli::run_queen_ctl(TOKEN, &follower, Some(&leader)).await;
     assert!(
         trusted.status.success(),
         "{}",
@@ -153,7 +142,7 @@ async fn queen_ctl_forwards_credentials_only_to_configured_queen_redirects() {
     assert!(String::from_utf8_lossy(&trusted.stdout).contains("\"status\": \"ok\""));
     assert_eq!(requests.load(Ordering::Relaxed), 1);
 
-    let untrusted = run_queen_ctl(&follower, None).await;
+    let untrusted = crate::admin_cli::run_queen_ctl(TOKEN, &follower, None).await;
     assert!(!untrusted.status.success());
     assert_eq!(requests.load(Ordering::Relaxed), 1);
 }
