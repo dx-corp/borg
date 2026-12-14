@@ -864,6 +864,7 @@ impl BurstSettings {
             return bad(&format!("budget {why}"));
         }
         let ceilings = self.ceilings();
+        let mut by_expiry = BTreeMap::new();
         for (index, t) in b
             .temporary
             .iter()
@@ -878,9 +879,9 @@ impl BurstSettings {
             if t.approved_by.trim().is_empty() || t.reason.trim().is_empty() {
                 return bad(&format!("{path} needs approved_by and reason"));
             }
-            if t.expires_unix().is_none() {
+            let Some(expiry) = t.expires_unix() else {
                 return bad(&format!("{path}.expires_at must be an RFC 3339 time"));
-            }
+            };
             if t.max_drones
                 .is_some_and(|m| !(1..=MAX_TOTAL_DRONES).contains(&m))
             {
@@ -905,9 +906,6 @@ impl BurstSettings {
                 return bad(&format!("{path} {why}"));
             }
             let applied = t.applied_to(b);
-            if let Some(why) = applied.problem() {
-                return bad(&format!("budget with {path} applied {why}"));
-            }
             let max_drones = t
                 .max_drones
                 .map_or(self.max_drones, |raise| self.max_drones.max(raise));
@@ -916,6 +914,19 @@ impl BurstSettings {
                 || applied.drone_hours_per_month > ceilings.drone_hours_per_month
             {
                 return bad(&format!("{path} must stay within the configured ceilings"));
+            }
+            by_expiry.entry(expiry).or_insert_with(Vec::new).push(t);
+        }
+        // Walk time backwards. Raises with a common expiry disappear together.
+        // Check each reachable budget, including the intervals after shorter
+        // approvals expire, without requiring a shorter raise to work alone.
+        let mut effective_budget = b.clone();
+        for (expiry, group) in by_expiry.into_iter().rev() {
+            for raise in group {
+                effective_budget = raise.applied_to(&effective_budget);
+            }
+            if let Some(why) = effective_budget.problem() {
+                return bad(&format!("budget before expiry {expiry} {why}"));
             }
         }
         if let Some(c) = &self.ceilings {
