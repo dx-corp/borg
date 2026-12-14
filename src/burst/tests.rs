@@ -1819,6 +1819,72 @@ fn the_base_budget_applies_once_the_temporary_one_expires() {
 }
 
 #[test]
+fn a_shorter_temporary_override_reveals_the_primary_layer() {
+    let primary_end = T0 + 7200;
+    let override_end = T0 + 3600;
+    let c = pools_with(|v| {
+        v["budget"]["temporary"] = serde_json::json!({
+            "drone_hours_per_day": 48.0,
+            "max_drones": 10,
+            "pool_max_drones": {"shared": 6},
+            "expires_at": rfc3339(primary_end),
+            "approved_by": "founder",
+            "reason": "primary test layer",
+        });
+        v["budget"]["temporary_overrides"] = serde_json::json!([{
+            "drone_hours_per_day": 96.0,
+            "max_drones": 12,
+            "pool_max_drones": {"shared": 7, "light": 5},
+            "expires_at": rfc3339(override_end),
+            "approved_by": "founder",
+            "reason": "shorter test layer",
+        }]);
+    })
+    .unwrap();
+    let caps = |now: i64| {
+        c.at(now)
+            .pools()
+            .into_iter()
+            .map(|p| (p.name, p.max_drones))
+            .collect::<Vec<_>>()
+    };
+
+    let layered = c.at(override_end - 1);
+    assert_eq!(layered.budget.drone_hours_per_day, 96.0);
+    assert_eq!(layered.max_drones, 12);
+    assert_eq!(
+        caps(override_end - 1),
+        vec![
+            ("shared".to_owned(), 7),
+            ("light".to_owned(), 5),
+            ("deploy".to_owned(), 2),
+        ]
+    );
+    assert_eq!(layered.budget.temporary_overrides.len(), 1);
+
+    let primary = c.at(override_end);
+    assert_eq!(primary.budget.drone_hours_per_day, 48.0);
+    assert_eq!(primary.max_drones, 10);
+    assert_eq!(
+        caps(override_end),
+        vec![
+            ("shared".to_owned(), 6),
+            ("light".to_owned(), 3),
+            ("deploy".to_owned(), 2),
+        ]
+    );
+    assert!(primary.budget.temporary_overrides.is_empty());
+
+    let base = c.at(primary_end);
+    assert_eq!(
+        base.budget.drone_hours_per_day,
+        c.budget.drone_hours_per_day
+    );
+    assert_eq!(base.max_drones, 8);
+    assert!(base.budget.temporary.is_none());
+}
+
+#[test]
 fn without_a_temporary_budget_the_base_budget_applies_as_before() {
     let c = cfg();
     assert!(c.budget.temporary.is_none());
@@ -1851,7 +1917,7 @@ fn an_invalid_temporary_budget_fails_validation() {
         c.validate()
     };
     assert_eq!(with(|_| {}), Ok(()));
-    let rejected: [(&str, Edit); 11] = [
+    let rejected: [(&str, Edit); 12] = [
         ("no drones", |b| {
             b["budget"]["temporary"]["max_drones"] = serde_json::json!(0);
         }),
@@ -1890,6 +1956,14 @@ fn an_invalid_temporary_budget_fails_validation() {
         }),
         ("unknown key", |b| {
             b["budget"]["temporary"]["pools"] = serde_json::json!(9);
+        }),
+        ("override expires after its primary", |b| {
+            b["budget"]["temporary_overrides"] = serde_json::json!([{
+                "drone_hours_per_day": 96.0,
+                "expires_at": "2027-01-17T00:00:00Z",
+                "approved_by": "founder",
+                "reason": "test",
+            }]);
         }),
     ];
     for (why, edit) in rejected {
@@ -2450,19 +2524,19 @@ fn a_pool_reserve_keeps_light_gates_running_after_the_shared_pool_spends_its_lin
 }
 
 /// The committed `config/borg/queen.json` carries the founder's 2026-12-10
-/// raise (300 USD/day, 9,000 USD/month, 16 drones, shared pool 6) only
-/// through 2026-12-31 Pacific; from 2027-01-01T08:00Z the base 140 USD/day
-/// and 3,500 USD/month applies on its own, with the 25 USD/day deploy
-/// reserve in both.
+/// 300 USD/360 drone-hour year-end raise, with the one-day 450 USD/480
+/// drone-hour overlay expiring on 12-14; from 2027-01-01T08:00Z the base
+/// 140 USD/day and 192 drone-hours/day applies on its own.
 #[cfg(borg_mono)]
 #[test]
-fn the_committed_year_end_raise_expires_on_its_own() {
+fn the_committed_overlapping_raises_expire_independently() {
     let text = include_str!("../../../../../config/borg/queen.json");
     let c = crate::config::QueenConfig::from_json(text)
         .unwrap()
         .burst
         .expect("burst settings");
-    let end = rfc3339_unix("2027-01-01T08:00:00Z").unwrap();
+    let one_day_end = rfc3339_unix("2026-12-14T08:00:00Z").unwrap();
+    let year_end = rfc3339_unix("2027-01-01T08:00:00Z").unwrap();
     let shared = |s: &BurstSettings| {
         s.pools
             .iter()
@@ -2471,15 +2545,21 @@ fn the_committed_year_end_raise_expires_on_its_own() {
             .map(|p| p.max_drones)
     };
 
-    let during = c.at(end - 1);
+    let during = c.at(one_day_end - 1);
     let b = &during.budget;
     assert_eq!(
         (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
-        (Some(300.0), Some(9000.0))
+        (Some(450.0), Some(9000.0))
+    );
+    assert_eq!(
+        (b.drone_hours_per_day, b.drone_hours_per_month),
+        (480.0, 9000.0)
     );
     assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
-    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
+    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(425.0));
     assert_eq!((during.max_drones, shared(&during)), (16, Some(6)));
+    assert_eq!(b.temporary_overrides.len(), 1);
+    assert_eq!(b.temporary_overrides[0].expires_at, "2026-12-14T08:00:00Z");
     let light = during
         .pools()
         .into_iter()
@@ -2487,14 +2567,40 @@ fn the_committed_year_end_raise_expires_on_its_own() {
         .expect("light pool");
     assert_eq!(light.reserve_usd_per_day, 40.0, "light gates keep a floor");
 
-    for now in [end, end + 1, end + 30 * 86_400] {
+    let year_end_raise = c.at(one_day_end);
+    let b = &year_end_raise.budget;
+    assert_eq!(
+        (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
+        (Some(300.0), Some(9000.0))
+    );
+    assert_eq!(
+        (b.drone_hours_per_day, b.drone_hours_per_month),
+        (360.0, 9000.0)
+    );
+    assert!(b.temporary_overrides.is_empty());
+    assert_eq!(
+        b.temporary.as_ref().unwrap().expires_at,
+        "2027-01-01T08:00:00Z"
+    );
+    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
+    assert_eq!(
+        (year_end_raise.max_drones, shared(&year_end_raise)),
+        (16, Some(6))
+    );
+
+    for now in [year_end, year_end + 1, year_end + 30 * 86_400] {
         let after = c.at(now);
         let b = &after.budget;
         assert!(b.temporary.is_none(), "at {now}");
+        assert!(b.temporary_overrides.is_empty(), "at {now}");
         assert_eq!(
             (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
             (Some(140.0), Some(3500.0)),
             "at {now}"
+        );
+        assert_eq!(
+            (b.drone_hours_per_day, b.drone_hours_per_month),
+            (192.0, 5000.0)
         );
         assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0), "at {now}");
         assert_eq!(b.usd_per_day_for(Trust::Shared), Some(115.0), "at {now}");

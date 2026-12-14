@@ -1742,19 +1742,49 @@ from the first pass at or after it, on the base budget alone. Nothing needs
 restarting or editing when it ends. Control-API overrides of the drone-hour
 budgets still apply on top.
 
-Config validation rejects a `temporary` block that sets no value, lacks
-`approved_by`, `reason` or a parseable `expires_at`, or makes a budget that
-would fail the base rules (day above month, one dollar limit without the
-other, a nonpositive value, `max_drones` outside 1 to 20). `burst.ceilings` bounds the base budget and the
-control API, not `temporary`, so a raise above the ceilings is valid. A
-unit test validates the committed `config/borg/queen.json`, because a queen
-that fetches an invalid config keeps its old one without a visible error. An expired block is still valid; delete it at
-the next config edit.
+For overlapping approvals with different end times, keep the longer-lived
+raise in `temporary` and add shorter-lived layers in
+`temporary_overrides`, in order from longest-lived to shortest-lived:
 
-While it applies, `/status` `burst.budget` shows the values in force and a
-`temporary` object with its `expires_at`, `approved_by` and `reason`, and
-`borg queen-ctl status` prints `budget: temporary until <expires_at>`. Once
-it ends, `temporary` disappears and the values are the base ones again.
+```json
+"budget": {
+  "temporary": {
+    "max_estimated_usd_per_day": 300, "drone_hours_per_day": 360,
+    "expires_at": "2027-01-01T08:00:00Z",
+    "approved_by": "haasonsaas", "reason": "year-end raise"
+  },
+  "temporary_overrides": [{
+    "max_estimated_usd_per_day": 450, "drone_hours_per_day": 480,
+    "expires_at": "2026-12-14T08:00:00Z",
+    "approved_by": "haasonsaas", "reason": "one-day raise"
+  }]
+}
+```
+
+Each override must expire strictly before the layer before it, and requires
+its own `approved_by`, `reason`, `expires_at` and at least one value. Later
+layers replace only the values they set; when one expires, the preceding
+layer takes effect again. With this example the values step from 450/480 to
+300/360 on Dec 14, then to the base budget on Jan 1. A single `temporary`
+object keeps its existing behavior. `/status` exposes active
+`temporary_overrides` alongside `temporary`, and `borg queen-ctl status` prints
+each active layer's expiry.
+
+Config validation rejects a temporary layer that sets no value, lacks
+`approved_by`, `reason` or a parseable `expires_at`, violates the expiry
+ordering, or makes a budget that would fail the base rules (day above month,
+one dollar limit without the other, a nonpositive value, `max_drones` outside
+1 to 20). `burst.ceilings` bounds the base budget and the control API, not
+temporary layers, so a raise above the ceilings is valid. A unit test
+validates the committed `config/borg/queen.json`, because a queen that fetches
+an invalid config keeps its old one without a visible error. An expired block
+is still valid; delete it at the next config edit.
+
+While they apply, `/status` `burst.budget` shows the values in force and the
+active `temporary` object plus `temporary_overrides` with each layer's
+`expires_at`, `approved_by` and `reason`. `borg queen-ctl status` prints one
+`budget: temporary until <expires_at>` line per active layer. When a layer
+ends it disappears and the preceding layer's values take effect.
 
 #### Burst rule (`burst`)
 

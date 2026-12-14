@@ -266,10 +266,15 @@ pub struct BudgetSettings {
     pub(super) deploy_reserve_usd_per_day: Option<f64>,
     /// A founder-approved raise (or cut) that ends on its own: before its
     /// `expires_at` the values it sets replace these, after it the queen
-    /// runs on these again with no restart and no config edit. See
-    /// [`BudgetSettings::at`].
+    /// runs on these again with no restart and no config edit. Any
+    /// `temporary_overrides` are applied on top and expire independently.
+    /// See [`BudgetSettings::at`].
     #[serde(default)]
     pub(super) temporary: Option<TemporaryBudget>,
+    /// Additional overlays on `temporary`, ordered from longest-lived to
+    /// shortest-lived. Each expires before the preceding layer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) temporary_overrides: Vec<TemporaryBudget>,
 }
 
 /// `burst.budget.temporary`: any subset of the budget's values, in force
@@ -336,26 +341,30 @@ impl TemporaryBudget {
             reserve_hours: self.reserve_hours.unwrap_or(base.reserve_hours),
             deploy_reserve_usd_per_day: base.deploy_reserve_usd_per_day,
             temporary: None,
+            temporary_overrides: Vec::new(),
         }
     }
 }
 
 impl BudgetSettings {
-    /// The budget in force at `now`. Before `temporary.expires_at` it is
-    /// this budget with the temporary values applied, and keeps `temporary`
-    /// so `/status` shows the override and its end; from `expires_at` on it
-    /// is this budget alone, with `temporary` cleared.
+    /// The budget in force at `now`. Expiring overlays are applied in config
+    /// order; a shorter-lived layer falls away to reveal the prior layer.
     pub(super) fn at(&self, now: i64) -> BudgetSettings {
-        match &self.temporary {
-            Some(t) if t.expires_unix().is_some_and(|end| now < end) => BudgetSettings {
-                temporary: Some(t.clone()),
-                ..t.applied_to(self)
-            },
-            _ => BudgetSettings {
-                temporary: None,
-                ..self.clone()
-            },
+        let mut effective = self.clone();
+        effective.temporary = None;
+        effective.temporary_overrides.clear();
+        let mut active = Vec::new();
+        for layer in self.temporary.iter().chain(self.temporary_overrides.iter()) {
+            if layer.expires_unix().is_some_and(|end| now < end) {
+                effective = layer.applied_to(&effective);
+                active.push(layer.clone());
+            }
         }
+        if let Some((primary, overrides)) = active.split_first() {
+            effective.temporary = Some(primary.clone());
+            effective.temporary_overrides = overrides.to_vec();
+        }
+        effective
     }
 
     /// Why this budget's values are invalid, if they are.
@@ -782,37 +791,57 @@ impl BurstSettings {
         if let Some(why) = b.problem() {
             return bad(&format!("budget {why}"));
         }
-        // The temporary values are checked as the budget they make; the
-        // ceilings bound the control API, not this founder-approved block.
-        if let Some(t) = &b.temporary {
+        if b.temporary.is_none() && !b.temporary_overrides.is_empty() {
+            return bad("budget.temporary_overrides requires budget.temporary");
+        }
+        // Each layer is checked against the preceding one. Expiry order makes
+        // every possible active set a prefix of this list.
+        let mut effective_budget = b.clone();
+        let mut previous_expiry = None;
+        for (index, t) in b
+            .temporary
+            .iter()
+            .chain(b.temporary_overrides.iter())
+            .enumerate()
+        {
+            let path = if index == 0 {
+                "budget.temporary".to_owned()
+            } else {
+                format!("budget.temporary_overrides[{}]", index - 1)
+            };
             if t.approved_by.trim().is_empty() || t.reason.trim().is_empty() {
-                return bad("budget.temporary needs approved_by and reason");
+                return bad(&format!("{path} needs approved_by and reason"));
             }
-            if t.expires_unix().is_none() {
-                return bad("budget.temporary.expires_at must be an RFC 3339 time");
+            let Some(expires) = t.expires_unix() else {
+                return bad(&format!("{path}.expires_at must be an RFC 3339 time"));
+            };
+            if previous_expiry.is_some_and(|previous| expires >= previous) {
+                return bad("budget.temporary_overrides must expire before the preceding layer");
             }
+            previous_expiry = Some(expires);
             if t.max_drones
                 .is_some_and(|m| !(1..=MAX_TOTAL_DRONES).contains(&m))
             {
-                return bad("budget.temporary.max_drones must be between 1 and 20");
+                return bad(&format!("{path}.max_drones must be between 1 and 20"));
             }
             for (name, &m) in t.pool_max_drones.iter().flatten() {
                 if !self.pools.iter().flatten().any(|p| &p.name == name) {
                     return bad(&format!(
-                        "budget.temporary.pool_max_drones names {name:?}, which is not a configured pool"
+                        "{path}.pool_max_drones names {name:?}, which is not a configured pool"
                     ));
                 }
                 if !(1..=10).contains(&m) {
                     return bad(&format!(
-                        "budget.temporary.pool_max_drones[{name}] must be between 1 and 10"
+                        "{path}.pool_max_drones[{name}] must be between 1 and 10"
                     ));
                 }
             }
             if t.sets_nothing() {
-                return bad("budget.temporary must set at least one budget value");
+                return bad(&format!("{path} must set at least one budget value"));
             }
-            if let Some(why) = t.applied_to(b).problem() {
-                return bad(&format!("budget with budget.temporary applied {why}"));
+            effective_budget = t.applied_to(&effective_budget);
+            if let Some(why) = effective_budget.problem() {
+                return bad(&format!("budget with {path} applied {why}"));
             }
         }
         if let Some(c) = &self.ceilings {
@@ -936,7 +965,12 @@ impl BurstSettings {
             return Ok(());
         }
         let b = &self.budget;
-        let budgets = std::iter::once(b.clone()).chain(b.temporary.iter().map(|t| t.applied_to(b)));
+        let mut budgets = vec![b.clone()];
+        let mut effective = b.clone();
+        for layer in b.temporary.iter().chain(b.temporary_overrides.iter()) {
+            effective = layer.applied_to(&effective);
+            budgets.push(effective.clone());
+        }
         for budget in budgets {
             match budget.usd_per_day_for(Trust::Shared) {
                 Some(line) if total < line => {}
@@ -1137,25 +1171,31 @@ impl BurstSettings {
     }
 
     /// These settings with the budget, and `max_drones`, in force at `now`
-    /// (see [`BudgetSettings::at`]). The queen calls it every pass, so an expired
-    /// `budget.temporary` stops applying at the next pass.
+    /// (see [`BudgetSettings::at`]). Each expired temporary layer reveals the
+    /// preceding one at the next pass.
     pub(super) fn at(&self, now: i64) -> BurstSettings {
         let budget = self.budget.at(now);
-        let max_drones = budget
+        let layers = budget
             .temporary
-            .as_ref()
-            .and_then(|t| t.max_drones)
+            .iter()
+            .chain(budget.temporary_overrides.iter());
+        let max_drones = layers
+            .clone()
+            .filter_map(|t| t.max_drones)
+            .next_back()
             .unwrap_or(self.max_drones);
-        let pool_max = budget
-            .temporary
-            .as_ref()
-            .and_then(|t| t.pool_max_drones.as_ref());
         let pools = self.pools.as_ref().map(|pools| {
             pools
                 .iter()
                 .map(|p| PoolSettings {
-                    max_drones: pool_max
-                        .and_then(|m| m.get(&p.name).copied())
+                    max_drones: layers
+                        .clone()
+                        .filter_map(|t| {
+                            t.pool_max_drones
+                                .as_ref()
+                                .and_then(|m| m.get(&p.name).copied())
+                        })
+                        .next_back()
                         .unwrap_or(p.max_drones),
                     ..p.clone()
                 })
@@ -2345,8 +2385,8 @@ pub struct SpendUsd {
     month: f64,
 }
 
-/// The budget in force this pass (`burst.budget.temporary` applied while it
-/// lasts, then any control override).
+/// The budget in force this pass (temporary layers applied while they last,
+/// then any control override).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BudgetView {
     pub(super) drone_hours_per_day: f64,
@@ -2355,10 +2395,14 @@ pub struct BudgetView {
     hourly_cost_usd: f64,
     pub(super) max_estimated_usd_per_day: Option<f64>,
     pub(super) max_estimated_usd_per_month: Option<f64>,
-    /// The unexpired `burst.budget.temporary` behind these values, with its
-    /// `expires_at`; absent when the base budget applies.
+    /// The unexpired primary `burst.budget.temporary` behind these values,
+    /// with its `expires_at`; absent when the base budget applies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) temporary: Option<TemporaryBudget>,
+    /// Shorter-lived overlays that expire independently and reveal the prior
+    /// layer again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) temporary_overrides: Vec<TemporaryBudget>,
 }
 
 /// The view after `p`'s actions were applied to `vms`: drone counts include
@@ -2426,6 +2470,7 @@ pub(super) fn view(
             max_estimated_usd_per_day: cfg.budget.max_estimated_usd_per_day,
             max_estimated_usd_per_month: cfg.budget.max_estimated_usd_per_month,
             temporary: cfg.budget.temporary.clone(),
+            temporary_overrides: cfg.budget.temporary_overrides.clone(),
         },
         spend: p.spend,
         spend_usd: p.spend_usd,
