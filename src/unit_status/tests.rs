@@ -204,6 +204,7 @@ async fn placement_uses_the_leader_capacity_reported_by_a_follower() {
         Some("workstation"),
         "linux-x86_64",
         Class::Medium,
+        Scope::Pr,
     )
     .await
     .expect("the active leader has an eligible Linux drone");
@@ -300,21 +301,21 @@ fn a_class_the_queen_can_never_place_on_this_host_is_known_before_submitting() {
         {"name": "mac", "hostname": "mac-studio",
          "theoretical_slots": {"light": 8, "medium": 0, "heavy": 0}},
     ]});
-    assert!(placeable_in(&status, "mac-studio", Class::Light).is_ok());
-    let medium = placeable_in(&status, "mac-studio", Class::Medium).unwrap_err();
+    assert!(placeable_in(&status, "mac-studio", Class::Light, Scope::Pr).is_ok());
+    let medium = placeable_in(&status, "mac-studio", Class::Medium, Scope::Pr).unwrap_err();
     assert!(
         medium.starts_with("the queen cannot place medium work on this host"),
         "{medium}"
     );
     // Another host's room is not this host's.
-    assert!(placeable_in(&status, "mac-studio", Class::Heavy).is_err());
-    assert!(placeable_in(&status, "build-heavy-1", Class::Heavy).is_ok());
+    assert!(placeable_in(&status, "mac-studio", Class::Heavy, Scope::Pr).is_err());
+    assert!(placeable_in(&status, "build-heavy-1", Class::Heavy, Scope::Pr).is_ok());
     // A drone the queen does not list cannot be given the unit either.
     assert_eq!(
-        placeable_in(&status, "other-mac", Class::Light).unwrap_err(),
+        placeable_in(&status, "other-mac", Class::Light, Scope::Pr).unwrap_err(),
         "the queen lists no drone on other-mac"
     );
-    assert!(placeable_in(&json!({}), "mac-studio", Class::Light).is_err());
+    assert!(placeable_in(&json!({}), "mac-studio", Class::Light, Scope::Pr).is_err());
 }
 
 #[test]
@@ -324,8 +325,8 @@ fn work_unit_restrictions_override_positive_runner_slots() {
         {"hostname": "mac-studio", "runs_units": true, "disallowed_unit_classes": ["light"],
          "theoretical_slots": {"light": 8, "medium": 1}},
     ]});
-    assert!(placeable_in(&status, "mac-studio", Class::Light).is_err());
-    assert!(placeable_in(&status, "mac-studio", Class::Medium).is_ok());
+    assert!(placeable_in(&status, "mac-studio", Class::Light, Scope::Pr).is_err());
+    assert!(placeable_in(&status, "mac-studio", Class::Medium, Scope::Pr).is_ok());
 }
 
 #[test]
@@ -342,20 +343,70 @@ fn another_linux_drone_can_take_what_this_host_does_not() {
          "fresh": false, "theoretical_slots": {"light": 8, "medium": 4, "heavy": 2}},
     ]});
     let here = Some("dev-desktop");
-    assert!(placeable_elsewhere_in(&status, here, "linux-x86_64", Class::Medium).is_ok());
+    assert!(
+        placeable_elsewhere_in(&status, here, "linux-x86_64", Class::Medium, Scope::Pr).is_ok()
+    );
     // The only Linux drone with a heavy slot does not run heavy units, a
     // bare host may be a Mac, and a drone that stopped heartbeating counts
     // for nothing.
-    let heavy = placeable_elsewhere_in(&status, here, "linux-x86_64", Class::Heavy).unwrap_err();
+    let heavy =
+        placeable_elsewhere_in(&status, here, "linux-x86_64", Class::Heavy, Scope::Pr).unwrap_err();
     assert!(
         heavy.starts_with("no other linux-x86_64 drone can take heavy work"),
         "{heavy}"
     );
     // This host's own entry never counts, however many slots it lists.
     assert!(
-        placeable_elsewhere_in(&status, Some("wsl-host"), "linux-x86_64", Class::Medium).is_err()
+        placeable_elsewhere_in(
+            &status,
+            Some("wsl-host"),
+            "linux-x86_64",
+            Class::Medium,
+            Scope::Pr
+        )
+        .is_err()
     );
     // The status names no platform, so a Mac never sends its work away.
-    assert!(placeable_elsewhere_in(&status, here, "macos-aarch64", Class::Light).is_err());
-    assert!(placeable_elsewhere_in(&json!({}), here, "linux-x86_64", Class::Light).is_err());
+    assert!(
+        placeable_elsewhere_in(&status, here, "macos-aarch64", Class::Light, Scope::Pr).is_err()
+    );
+    assert!(
+        placeable_elsewhere_in(&json!({}), here, "linux-x86_64", Class::Light, Scope::Pr).is_err()
+    );
+}
+
+#[test]
+fn cargo_placement_respects_drone_trust_on_this_host_and_elsewhere() {
+    for (trust, allowed) in [
+        ("deploy-only", vec![Scope::Deploy]),
+        ("deploy", vec![Scope::Main, Scope::Deploy]),
+        ("shared", vec![Scope::Main, Scope::Pr]),
+        ("pr-only", vec![]),
+        ("unrecognized", vec![]),
+    ] {
+        let status = json!({"drones": [{
+            "hostname": "worker", "kind": "vm", "trust": trust, "runs_units": true,
+            "accepting": true, "fresh": true, "theoretical_slots": {"medium": 1}
+        }]});
+        for scope in [Scope::Pr, Scope::Main, Scope::Deploy] {
+            let here = placeable_in(&status, "worker", Class::Medium, scope);
+            let away = placeable_elsewhere_in(
+                &status,
+                Some("other"),
+                "linux-x86_64",
+                Class::Medium,
+                scope,
+            );
+            assert_eq!(
+                here.is_ok(),
+                allowed.contains(&scope),
+                "here {trust} {scope:?}"
+            );
+            assert_eq!(
+                away.is_ok(),
+                allowed.contains(&scope),
+                "away {trust} {scope:?}"
+            );
+        }
+    }
 }

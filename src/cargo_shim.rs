@@ -969,13 +969,14 @@ async fn run_fleet(
     let socket = admission::default_socket();
     let placement = match (admission::status(&socket).await, queen.as_deref()) {
         (Ok(drone), Some(queen)) if drone.fleet_ready() => {
-            crate::unit_status::placeable_here(queen, drone.hostname.as_deref(), class).await
+            crate::unit_status::placeable_here(queen, drone.hostname.as_deref(), class, scope).await
         }
         (Ok(drone), Some(queen)) => crate::unit_status::placeable_elsewhere(
             queen,
             drone.hostname.as_deref(),
             &crate::run::local_platform(),
             class,
+            scope,
         )
         .await
         .map_err(|why| format!("this host's drone is not taking fleet work now, and {why}")),
