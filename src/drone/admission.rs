@@ -878,7 +878,7 @@ impl Ledger {
     /// Grant `ticket` its token if it is first in line and fits. The order is
     /// `deploy`, `main`, `pr`, then arrival. A smaller request may pass one
     /// of its own scope that only its larger reservation holds back, for
-    /// [`BACKFILL_WINDOW_SECS`] of that request's wait (see [`may_pass`]):
+    /// `BACKFILL_WINDOW_SECS` of that request's wait (see `may_pass`):
     /// a 16-core host is not left running one build because the head of the
     /// queue waits for room only a heavy build needs, and the head is not
     /// starved by the smaller ones behind it.
