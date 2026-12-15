@@ -1,5 +1,7 @@
 use super::*;
 
+mod reserve;
+
 const BLOCK: &str = r#"{
   "enabled": true, "max_drones": 3,
   "allowance": {"approved_by": "founder", "approval": "test", "expires_at": "2030-01-01T00:00:00Z"},
@@ -2692,7 +2694,7 @@ fn the_committed_year_end_raise_expires_on_its_own() {
         .unwrap()
         .burst
         .expect("burst settings");
-    let one_day_end = rfc3339_unix("2026-12-14T08:00:00Z").unwrap();
+    let one_day_end = rfc3339_unix("2026-12-15T08:00:00Z").unwrap();
     let year_end = rfc3339_unix("2027-01-01T08:00:00Z").unwrap();
     let shared = |s: &BurstSettings| {
         s.pools
@@ -2714,16 +2716,17 @@ fn the_committed_year_end_raise_expires_on_its_own() {
     );
     assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
     assert_eq!(b.usd_per_day_for(Trust::Shared), Some(425.0));
-    assert_eq!((during.max_drones, shared(&during)), (16, Some(6)));
+    assert_eq!((during.max_drones, shared(&during)), (20, Some(6)));
     assert_eq!(b.temporary.len(), 2);
     assert_eq!(b.temporary[0].expires_at, "2027-01-01T08:00:00Z");
-    assert_eq!(b.temporary[1].expires_at, "2026-12-14T08:00:00Z");
+    assert_eq!(b.temporary[1].expires_at, "2026-12-15T08:00:00Z");
     let light = during
         .pools()
         .into_iter()
         .find(|p| p.name == "light")
         .expect("light pool");
     assert_eq!(light.reserve_usd_per_day, 40.0, "light gates keep a floor");
+    assert_eq!(light.max_drones, 10, "the one-day light pool raise");
 
     let year_end_raise = c.at(one_day_end);
     let b = &year_end_raise.budget;
