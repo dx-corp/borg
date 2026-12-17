@@ -2112,8 +2112,6 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
     let db = dir.path().join("queen.sqlite");
     let h = Harness::start_file(json!({}), &db).await;
     let token = h.enroll("d1").await;
-    h.heartbeat(&token, &[]).await.error_for_status().unwrap();
-    h.queue_job(80, "borg-ci-light-pr", 5);
 
     let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen = address.local_addr().unwrap();
@@ -2150,8 +2148,41 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
     };
     let mut primary = spawn();
     let store = h.queen.store();
+    // The child opens the database, hashes its executable and acquires
+    // leadership before it listens. Keep that work outside the mint deadline.
+    // A heartbeat through the child proves it can actually serve this drone.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(status) = primary.try_wait().unwrap() {
+                panic!("primary exited before accepting a heartbeat: {status}");
+            }
+            let response = h
+                .http
+                .post(format!("http://{listen}/v1/heartbeat"))
+                .bearer_auth(&token)
+                .json(&json!({"capacity": support::capacity(), "active_leases": [], "runs_units": true}))
+                .send()
+                .await;
+            match response {
+                Ok(response) => {
+                    response.error_for_status().unwrap();
+                    break;
+                }
+                Err(error) if error.is_connect() => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("primary heartbeat failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("primary accepted the first heartbeat");
+    h.queue_job(80, "borg-ci-light-pr", 5);
     let lease = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            if let Some(status) = primary.try_wait().unwrap() {
+                panic!("primary exited before minting: {status}");
+            }
             if let Some(lease) = store.active_leases().await.unwrap().into_iter().next() {
                 break lease;
             }
