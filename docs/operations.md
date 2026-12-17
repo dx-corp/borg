@@ -602,6 +602,46 @@ runner leases use: `deploy` before `main` before `pr`, older first within a
 scope, and `pr` units are the first held back when a drone is under CPU
 pressure (see [Admission by CPU pressure](#admission-by-cpu-pressure)).
 
+### The board
+
+`borg board` shows and adds short notes between clients working in one
+repository: what is being changed, tested or known broken. It is advice. No
+command waits for a note, and without a queen or an answer it says so on
+standard error and exits 0.
+
+The queen fills most of it from work units. `borg run` and `borg cargo` send
+`POST /v1/board/runs` with the lane (`BORG_LANE`, else the checkout's directory
+name) and, when the unit runs a commit that is on the default branch, that
+commit. When a unit ends, the queen
+reads its log for libtest and nextest results and rustc and clippy errors, and
+keeps names only: never a panic message or program output.
+
+| Kept | Until |
+| --- | --- |
+| A failure and the trees it was seen on | 1 day |
+| A failure in a `main`-scope unit | a `main`-scope unit of the same or a newer commit passes it, or 1 day unseen |
+| A note | its expiry (2 to 24 hours by kind, at most 72), its author ends it, or for `broken`, every test it names passes on a commit newer than the note |
+
+"Newer" compares commit times, so a slow run of an older commit neither closes
+nor reopens a failure. A pass whose commit was not sent closes nothing, and a
+fix branch tested in `main` scope neither opens nor closes one. A
+compiler error closes when the same command passes, or the same subcommand with
+`--all-targets` for the crate that did not compile.
+
+Any client token reads and writes notes; the author is the token's client. A
+temporary client sees notes and known failures but only its own units. Text is
+at most 280 characters, control and invisible characters are removed when a
+note is stored and again when it is shown, and text shaped like a credential is
+refused. A client holds at most 150 live notes and the board 500. Notes are not
+part of the shared authority object: a queen that takes over starts without
+them.
+
+| Endpoint | Use |
+| --- | --- |
+| `POST /v1/board/about` | What concerns these PRs, commit, paths, crates, tests or finished unit |
+| `POST /v1/board/posts`, `DELETE /v1/board/posts/{id}` | Add a note, end your own |
+| `POST /v1/board/runs` | Name the lane and commit behind a unit |
+
 ### Builds on a shared workstation
 
 A workstation where people and agents run `cargo` by hand needs every build

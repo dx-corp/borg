@@ -8,6 +8,7 @@
 mod support;
 
 mod admin_cli;
+mod board;
 mod breaker;
 mod burst;
 mod capacity;

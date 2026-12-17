@@ -43,7 +43,7 @@ pub fn routes() -> Router<Arc<Queen>> {
         .route("/v1/units/{id}/result", post(result))
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
@@ -74,7 +74,11 @@ pub(crate) async fn authenticate_client(
         .ok_or(ApiError::Unauthorized)
 }
 
-async fn authorize_unit(queen: &Queen, client: &str, unit: &Unit) -> Result<(), ApiError> {
+pub(crate) async fn authorize_unit(
+    queen: &Queen,
+    client: &str,
+    unit: &Unit,
+) -> Result<(), ApiError> {
     if unit.client != client
         && crate::client_registration::is_temporary(queen.store(), client).await?
     {
@@ -362,6 +366,14 @@ async fn result(
         .finish_unit(&id, &drone, req.exit_code, req.duration_secs, now())
         .await?
     {
+        // Advice for other clients; the result stands whatever it says.
+        if let Err(e) = queen
+            .store()
+            .board_observe(&unit, req.exit_code, now())
+            .await
+        {
+            tracing::warn!("board: reading unit {id}: {e}");
+        }
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)

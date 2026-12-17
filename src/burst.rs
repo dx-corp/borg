@@ -558,10 +558,15 @@ pub struct PoolSettings {
     /// `deploy_reserve_usd_per_day`) kept for this pool: every other shared
     /// pool stops that much sooner, less what this pool has already spent
     /// today, so the reserve is a floor for this pool and never idles money it
-    /// used. On 2026-12-10 the shared pool's n2d-highmem-32 drones spent the
-    /// line by 20:30Z and the light pool was drained with them, so every
-    /// pull request's light gate (`pr-gates` `scope`, `rust-compile` `route`)
-    /// queued until the next UTC day. It moves a line inside the cap and never
+    /// used. Once this pool has spent its reserve, the others still stop early
+    /// by what this pool's running drones cost to the end of the UTC day (at
+    /// most the reserve), so a busy day's cheap drones are not drained with
+    /// the expensive ones when the line is reached. On 2026-12-10 the shared
+    /// pool's n2d-highmem-32 drones spent the line by 20:30Z and the light
+    /// pool was drained with them, so every pull request's light gate
+    /// (`pr-gates` `scope`, `rust-compile` `route`) queued until the next UTC
+    /// day; on 2026-12-14 it happened again at 22:51Z after the light pool had
+    /// spent its 40 USD reserve early in the day. It moves a line inside the cap and never
     /// raises it. Shared trust only; needs `max_estimated_usd_per_day`.
     #[serde(default)]
     reserve_usd_per_day: Option<f64>,
@@ -1770,8 +1775,11 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             .is_some_and(|cap| spent_usd.month >= cap);
     // Shared pools also stop at the cap less the deploy reserve; deploy-only
     // pools keep the whole day (see `deploy_reserve_usd_per_day`).
-    // A shared pool's line also leaves room for the unspent part of every
-    // other shared pool's own reserve (see `reserve_usd_per_day`).
+    // A shared pool's line also leaves room for every other shared pool's
+    // own reserve (see `reserve_usd_per_day`): its unspent part, or, once
+    // spent, what that pool's running drones cost to the end of the UTC day,
+    // whichever is more, never above the reserve.
+    let day_end = windows(now).0 + 86_400;
     let unspent_reserve: Vec<f64> = pools
         .iter()
         .map(|p| {
@@ -1781,7 +1789,16 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             let own = spend_usd(obs.vms, max_run, now, |d| {
                 if p.owns(d) { p.hourly_cost_usd } else { 0.0 }
             });
-            (p.reserve_usd_per_day - own.day).max(0.0)
+            let running = obs
+                .vms
+                .iter()
+                .filter(|v| p.owns(&v.drone) && v.draining_at.is_none() && live(v, max_run, now))
+                .count();
+            let to_day_end = f64::from(u32::try_from(day_end - now).unwrap_or(0)) / HOUR;
+            let keep_running = count_f64(running) * p.hourly_cost_usd * to_day_end;
+            (p.reserve_usd_per_day - own.day)
+                .max(keep_running)
+                .clamp(0.0, p.reserve_usd_per_day)
         })
         .collect();
     let held_back: f64 = unspent_reserve.iter().sum();

@@ -694,6 +694,15 @@ async fn remote(
         sub.unit_id,
         if created { "queued" } else { "joined" }
     );
+    crate::board::cli::before_run(
+        &q.base(),
+        &q.queen_urls,
+        token,
+        &opts.dir,
+        &tree,
+        &sub.unit_id,
+    )
+    .await;
 
     let timeout_secs = if opts.remote_only {
         // Use the admitted timeout, including the queen's configured default
@@ -825,6 +834,16 @@ async fn remote(
                                 result.infrastructure_error = Some(why);
                             }
                         }
+                    }
+                    if code != 0 {
+                        crate::board::cli::after_failure(
+                            &q.base(),
+                            &q.queen_urls,
+                            token,
+                            &opts.dir,
+                            &sub.unit_id,
+                        )
+                        .await;
                     }
                     return Ok(code);
                 }
