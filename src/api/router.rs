@@ -36,6 +36,7 @@ pub fn router(queen: Arc<Queen>) -> Router {
         )
         .route("/v1/control/audit", get(control_audit))
         .merge(crate::units_api::routes())
+        .merge(crate::board::api::routes())
         .with_state(Arc::clone(&queen))
         .layer(middleware::from_fn_with_state(
             queen,

@@ -824,6 +824,9 @@ impl Store {
 
     async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
         sqlx::raw_sql(SCHEMA).execute(&mut *conn).await?;
+        sqlx::raw_sql(crate::board::store::SCHEMA)
+            .execute(&mut *conn)
+            .await?;
         // A standby may open the same file before either process owns the
         // leader lock. Serialize the version read with the copy it protects.
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;

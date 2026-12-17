@@ -81,6 +81,9 @@ enum Command {
     /// Show what is queued and running, how long it has waited, and why a
     /// unit is not admitted.
     Status(StatusArgs),
+    /// What other agents are working on, testing or already know is broken.
+    /// Advice only: nothing waits for it.
+    Board(borg::board::cli::Args),
     /// Prepare a hash-only registration request; does not grant fleet access.
     RegisterClient {
         #[arg(long)]
@@ -1638,6 +1641,12 @@ async fn borg_main() -> Result<std::process::ExitCode> {
                 borg::cargo_shim::main(args).await,
             )));
         }
+        Command::Board(a) => {
+            let token = client_token(a.token_file());
+            return Ok(std::process::ExitCode::from(
+                borg::board::cli::main(a, token).await,
+            ));
+        }
         command => dispatch(command).await?,
     }
     Ok(std::process::ExitCode::SUCCESS)
@@ -1646,7 +1655,7 @@ async fn borg_main() -> Result<std::process::ExitCode> {
 async fn dispatch(command: Command) -> Result<()> {
     match command {
         Command::Explain(a) => explain(a).await,
-        Command::Run(_) | Command::Cargo { .. } => Ok(()),
+        Command::Run(_) | Command::Cargo { .. } | Command::Board(_) => Ok(()),
         Command::Status(a) => status(a).await,
         Command::RegisterClient {
             name,

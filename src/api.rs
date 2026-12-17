@@ -32,6 +32,7 @@ mod job_memory;
 mod router;
 mod sanitize;
 mod serve;
+mod stuck_metric;
 mod wire;
 pub use router::router;
 pub use serve::{RUNTIME_SHUTDOWN, SHUTDOWN_GRACE, block_on_bounded, serve, serve_with_grace};
@@ -1903,6 +1904,11 @@ pub fn render_metrics(status: &Status) -> String {
                 )
             })
             .collect(),
+    );
+    gauge(
+        "borg_stuck_job_waited_seconds",
+        "Seconds each stuck main or deploy job has waited, naming it and the queen's reason it is still queued.",
+        stuck_metric::rows(&status.stuck_jobs),
     );
     gauge(
         "borg_deploy_live_drones",

@@ -701,6 +701,39 @@ impl Queen {
         let (queue, demand, queue_ages, queued_families) = self.summarize(&jobs, now);
         self.release_idle_pending(&ours, &mut active, &demand, now, epoch)
             .await?;
+        // The runners of pending leases GitHub reports online with no job:
+        // the stuck pass tells GitHub not assigning a job from no runner.
+        let idle_runners: Vec<stuck_jobs::IdleRunner> = active
+            .iter()
+            .filter(|l| l.state == LeaseStatus::Pending)
+            .filter_map(|l| {
+                let r = ours.get(l.runner_name.as_str())?;
+                (r.status == "online" && !r.busy).then(|| stuck_jobs::IdleRunner {
+                    name: r.name.clone(),
+                    labels: r.labels.iter().map(|x| x.name.clone()).collect(),
+                    class: l.class,
+                    scope: l.scope,
+                    minted_at: l.created_at,
+                })
+            })
+            .collect();
+        // Jobs a runner took: a stuck job whose newer twins ran was skipped.
+        let picked_jobs: Vec<stuck_jobs::PickedJob> = observed
+            .iter()
+            .filter(|(_, j)| j.runner_id.is_some() && j.status != "queued")
+            .filter_map(|(_, j)| {
+                Some(stuck_jobs::PickedJob {
+                    name: j.name.clone(),
+                    labels: j.labels.clone()?,
+                    created_at: time::OffsetDateTime::parse(
+                        &j.created_at,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()?
+                    .unix_timestamp(),
+                })
+            })
+            .collect();
         if !self.is_leader_epoch(epoch) {
             return Ok(());
         }
@@ -1009,7 +1042,7 @@ impl Queen {
                 &fresh_names,
                 (&idle_after, &preempt_ages, &unmet_placeable),
                 deploy_live,
-                &jobs,
+                (&jobs, &idle_runners, &picked_jobs),
             )
             .await;
         let mut mint_error = None;
@@ -2451,7 +2484,11 @@ impl Queen {
         fresh: &BTreeSet<String>,
         (idle, queue_ages, unmet): (&[ClassIdle], &[QueueAge], &[Unmet]),
         deploy_live: Vec<String>,
-        jobs: &[QueuedJob],
+        (jobs, idle_runners, picked_jobs): (
+            &[QueuedJob],
+            &[stuck_jobs::IdleRunner],
+            &[stuck_jobs::PickedJob],
+        ),
     ) -> (
         BTreeMap<Class, i64>,
         BTreeSet<Class>,
@@ -2509,7 +2546,7 @@ impl Queen {
                 alarm,
                 &self.cfg.classes,
                 now,
-                jobs,
+                (jobs, idle_runners, picked_jobs),
                 &mut events,
             );
             (
@@ -2580,7 +2617,7 @@ pub use leadership::LeadershipStatus;
 pub use pinned::jit_labels;
 pub use static_runners::{OfflineRunner, StaticRunners};
 use static_runners::{offline_static_runners, static_runners};
-pub use stuck_jobs::StuckJob;
+pub use stuck_jobs::{StuckJob, StuckReason};
 
 #[cfg(test)]
 mod tests;

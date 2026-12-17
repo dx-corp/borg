@@ -14,6 +14,7 @@ pub mod allocator;
 pub mod api;
 pub mod authority;
 pub mod bid;
+pub mod board;
 pub mod burst;
 pub mod cargo_shim;
 pub mod classes;
