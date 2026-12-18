@@ -61,8 +61,8 @@ pub enum StuckReason {
     /// Jobs queued after it, asking for the same labels, were picked up by
     /// runners while it waited: GitHub routed them and skipped this one.
     GithubSkipping,
-    /// An idle runner carrying every label the job asks for has been online
-    /// past [`GITHUB_ASSIGN_GRACE_SECS`] and GitHub has not assigned the job.
+    /// An idle runner matched every label for the full assignment grace
+    /// period, but GitHub has yet to assign the job.
     GithubNotAssigning,
     /// Idle runners of the job's class and scope exist, but none carries
     /// every label the job asks for.
