@@ -196,25 +196,47 @@ impl Board {
     }
 }
 
-async fn output(dir: &Path, program: &str, args: &[&str], limit: Duration) -> Option<String> {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "fixed git and gh read commands in the user's own checkout"
-    )]
-    let out = tokio::process::Command::new(program)
+async fn output(dir: &Path, mut command: tokio::process::Command, args: &[&str]) -> Option<String> {
+    let out = command
         .args(args)
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
-    let out = tokio::time::timeout(limit, out).await.ok()?.ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(10), out)
+        .await
+        .ok()?
+        .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    output(dir, "git", args, Duration::from_secs(10)).await
+    if !board_git_read(args) {
+        return None;
+    }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "read checkout metadata with a fixed git query"
+    )]
+    let command = tokio::process::Command::new("git");
+    output(dir, command, args).await
+}
+
+fn board_git_read(args: &[&str]) -> bool {
+    match args {
+        ["rev-parse", "--show-toplevel" | "HEAD"]
+        | ["log", "origin/main", "--since=4.days", "--format=%s"]
+        | ["log", "-1", "--format=%H %ct %T", "HEAD"]
+        | ["merge-base", "HEAD", "origin/main"]
+        | ["rev-list", "--count", "HEAD", "^origin/main"] => true,
+        ["diff", "--name-only", base] => !base.is_empty() && !base.starts_with('-'),
+        ["rev-parse", "--verify", "-q", tree] => {
+            !tree.starts_with('-') && tree.ends_with("^{tree}")
+        }
+        _ => false,
+    }
 }
 
 /// `BORG_LANE`, else the checkout's directory name.
@@ -313,7 +335,12 @@ struct GhFile {
 async fn pull(dir: &Path, number: u64) -> Option<GhPull> {
     let number = number.to_string();
     let args = ["pr", "view", &number, "--json", "state,headRefOid,files"];
-    let text = output(dir, "gh", &args, Duration::from_secs(10)).await?;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "read pull request state, head and paths with gh pr view and a numeric PR number"
+    )]
+    let command = tokio::process::Command::new("gh");
+    let text = output(dir, command, &args).await?;
     serde_json::from_str(&text).ok()
 }
 
@@ -585,6 +612,28 @@ pub async fn after_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_git_queries_cannot_write_or_substitute_options_for_revisions() {
+        assert!(board_git_read(&["rev-parse", "--show-toplevel"]));
+        assert!(board_git_read(&["diff", "--name-only", "abc123"]));
+        assert!(board_git_read(&[
+            "rev-parse",
+            "--verify",
+            "-q",
+            "abc123^{tree}"
+        ]));
+        for args in [
+            &["push", "origin", "HEAD"][..],
+            &["checkout", "main"],
+            &["log", "--output=other"],
+            &["diff", "--name-only", "--output=other"],
+            &["rev-parse", "--verify", "-q", "--output=other^{tree}"],
+            &["rev-parse", "HEAD", "extra"],
+        ] {
+            assert!(!board_git_read(args), "{args:?}");
+        }
+    }
 
     #[test]
     fn many_changed_files_become_the_directories_that_hold_them() {

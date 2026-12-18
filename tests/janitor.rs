@@ -281,41 +281,57 @@ async fn a_delivery_run_whose_job_starts_before_the_cancel_is_kept() {
     assert!(h.state().cancelled.is_empty());
 }
 
+#[tokio::test]
+async fn queued_publish_runs_are_not_cancelled_before_their_start_checks() {
+    // The deployed queen supersedes platform-ci runs, but publish.yml uses
+    // unique workflow groups and must reach its per-service start checks.
+    let h = Harness::start(with(json!({
+        "superseded_push_branches": ["main"],
+        "superseded_push_workflows": [".github/workflows/platform-ci.yml"]
+    })))
+    .await;
+    {
+        let mut st = h.state();
+        st.pr_runs.push(publish_run(1, "queued", "a"));
+        st.pr_runs.push(publish_run(2, "queued", "b"));
+    }
+    let r = h.janitor_pass().await;
+    assert_eq!((r.superseded_push, r.cancelled), (0, 0), "{r:?}");
+    assert!(h.state().cancelled.is_empty());
+}
+
 #[cfg(borg_mono)]
 #[test]
-fn the_deployed_queen_config_supersedes_unstarted_publish_runs() {
-    // config/borg/queen.json must list Publish Images, and every light job it
-    // names must be a job of publish.yml: a renamed job would silently count
-    // as started again and the backlog rule would stop applying.
+fn the_deployed_queen_config_does_not_supersede_unstarted_publish_runs() {
+    // A queued publish must reach its per-service start checks; cancelling an
+    // unstarted whole workflow can replace the newest queued run indefinitely.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let text = std::fs::read_to_string(root.join("config/borg/queen.json")).unwrap();
     // The queen rejects unknown keys: this binary must accept the file.
     borg::config::QueenConfig::from_json(&text).expect("queen.json parses as a queen config");
     let config: serde_json::Value = serde_json::from_str(&text).unwrap();
     let janitor = &config["supersede_janitor"];
-    assert_eq!(janitor["superseded_unstarted_workflows"], json!([PUBLISH]));
-    let light = janitor["superseded_unstarted_light_jobs"][PUBLISH]
+    let publish = json!(PUBLISH);
+    assert!(
+        !janitor["superseded_push_workflows"]
+            .as_array()
+            .unwrap()
+            .contains(&publish)
+    );
+    let unstarted = janitor["superseded_unstarted_workflows"]
         .as_array()
-        .expect("light jobs for publish.yml");
-    assert!(!light.is_empty());
-    let workflow = std::fs::read_to_string(root.join(PUBLISH)).unwrap();
-    for name in light {
-        let name = name.as_str().unwrap();
-        let job = workflow
-            .split(&format!("\n  {name}:\n"))
-            .nth(1)
-            .unwrap_or_else(|| panic!("{name} is not a job of {PUBLISH}"));
-        let body = job.split("\n    steps:").next().unwrap();
-        assert!(
-            !body.contains("\n    name:"),
-            "{name} has a display name; list that name instead"
-        );
-        assert!(!name.starts_with("publish"), "{name} publishes");
-    }
+        .cloned()
+        .unwrap_or_default();
+    assert!(!unstarted.contains(&publish));
+    assert!(
+        janitor["superseded_unstarted_light_jobs"]
+            .get(PUBLISH)
+            .is_none()
+    );
 }
 
-/// The delivery rule as config/borg/queen.json sets it for Publish Images:
-/// the selection jobs do not count as the run having started.
+/// An opt-in unstarted-delivery rule used to exercise the janitor's generic
+/// supersession behavior. Production publish.yml is deliberately not listed.
 fn light_delivery_rule(force_after_mins: Option<u64>) -> serde_json::Value {
     let mut rule = json!({"superseded_push_branches": ["main"],
         "superseded_unstarted_workflows": [PUBLISH],
