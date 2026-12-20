@@ -157,6 +157,18 @@ pub fn group_rss_kib(proc_root: &Path, pgid: u32) -> Option<u64> {
     seen.then_some(total)
 }
 
+/// Memory a lease holds now, KiB: its cgroup's working set when it has one,
+/// which also covers the job's containers and charges a page once. Only a
+/// lease without a cgroup is read as its group's summed resident memory: that
+/// counts a page once for every process that maps it, so a job running many
+/// test binaries at once reads as several times what it uses.
+fn used_kib(working_set_bytes: Option<u64>, group_rss: impl FnOnce() -> Option<u64>) -> u64 {
+    working_set_bytes
+        .map(|bytes| bytes / 1024)
+        .or_else(group_rss)
+        .unwrap_or(0)
+}
+
 /// `spawn`, retrying briefly on ETXTBSY: the script was hard-linked from an
 /// install another thread may still hold open for writing.
 pub(crate) async fn spawn_retrying(command: &mut Command) -> io::Result<tokio::process::Child> {
@@ -316,7 +328,7 @@ pub(crate) struct Limits<'a> {
     /// `/proc` (a different root is used by tests).
     pub proc_root: &'a Path,
     /// The lease cgroup, whose working set (the job and its containers)
-    /// counts toward the reported peak.
+    /// is the reported peak.
     pub cgroup: Option<&'a LeaseCgroup>,
 }
 
@@ -370,15 +382,11 @@ pub(crate) async fn supervise(
                 }
             }
             _ = sample.tick() => {
-                if let Some(pgid) = pgid {
-                    peak_kib = peak_kib.max(group_rss_kib(spec.proc_root, pgid).unwrap_or(0));
-                }
-                // The cgroup also holds the job's containers when the lease
-                // has its own Docker endpoint, so `borg report` sizes slots
-                // by what the whole job used.
-                if let Some(ws) = spec.cgroup.and_then(LeaseCgroup::working_set_bytes) {
-                    peak_kib = peak_kib.max(ws / 1024);
-                }
+                let working_set = spec.cgroup.and_then(LeaseCgroup::working_set_bytes);
+                let used = used_kib(working_set, || {
+                    pgid.and_then(|pgid| group_rss_kib(spec.proc_root, pgid))
+                });
+                peak_kib = peak_kib.max(used);
             }
         }
     };
@@ -700,6 +708,14 @@ mod tests {
         fs::create_dir_all(dir.path().join("self")).unwrap();
         assert_eq!(group_rss_kib(dir.path(), 100), Some(4000));
         assert_eq!(group_rss_kib(dir.path(), 999), None);
+    }
+
+    #[test]
+    fn a_lease_with_a_cgroup_is_never_sized_by_summed_rss() {
+        let gib = 1u64 << 20;
+        assert_eq!(used_kib(Some(12 << 30), || Some(181 * gib)), 12 * gib);
+        assert_eq!(used_kib(None, || Some(4 * gib)), 4 * gib);
+        assert_eq!(used_kib(None, || None), 0);
     }
 
     #[tokio::test]
