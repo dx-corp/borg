@@ -2925,6 +2925,17 @@ actions-runner). `https://` is required unless the config sets `allow_insecure`.
 There are no signatures: the trust anchor is HTTPS to the configured manifest
 URL plus the pinned digests.
 
+The `runner` block is the only source an enrolled drone has for its
+actions-runner; the pins compiled into the binary (`src/drone/pins.rs`) are what
+`borg drone install` uses. The release workflow fills the block from those pins
+with `borg drone runner-pins`, so a pin bump reaches the fleet in the same
+rollout as the binary that carries it. The updater replaces the runner before it
+stops the drone, and a failed download or checksum leaves the binary, the runner
+and the service as they were. A rollback restores `borg.prev` and not the
+earlier runner, and a downgrade to a release whose manifest has no `runner` block
+leaves the runner alone: to go back to an older runner, release a build that
+pins it.
+
 The installed version is the build version of the binary at `bin`
 (`0.1.0+` and its first 12 SHA-256 hex digits), so a manifest naming the same
 build is up to date and a periodic `borg update` changes nothing. With

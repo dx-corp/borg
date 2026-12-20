@@ -692,6 +692,9 @@ enum DroneCommand {
     Run(DroneConfigArg),
     /// Install this host as a drone (systemd unit or LaunchDaemon).
     Install(InstallArgs),
+    /// Print the actions-runner this build pins, as the `runner` block of a
+    /// release manifest.
+    RunnerPins,
 }
 
 #[derive(Args)]
@@ -1737,6 +1740,11 @@ async fn dispatch(command: Command) -> Result<()> {
             match command {
                 DroneCommand::Run(c) => run_drone(&c.config, c.token_file).await,
                 DroneCommand::Install(a) => install_drone(a),
+                DroneCommand::RunnerPins => {
+                    let release = update::manifest::RunnerRelease::pinned();
+                    println!("{}", serde_json::to_string(&release)?);
+                    Ok(())
+                }
             }
         }
         Command::Queen { command } => {

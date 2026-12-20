@@ -60,6 +60,18 @@ pub struct RunnerRelease {
     pub sha256: BTreeMap<String, String>,
 }
 
+impl RunnerRelease {
+    /// The actions-runner this build pins, as a manifest's `runner` block.
+    pub fn pinned() -> Self {
+        Self {
+            version: crate::drone::pins::RUNNER_VERSION.to_owned(),
+            sha256: crate::drone::pins::digests()
+                .map(|(platform, sha)| (platform.to_owned(), sha.to_owned()))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -224,6 +236,27 @@ mod tests {
             "no digest for that platform"
         );
         assert!(m.runner_pin_for("plan9", "mips").is_none());
+    }
+
+    /// The release workflow puts this block in every manifest; an updater must
+    /// read back from it the pin `borg drone install` uses on each host.
+    #[test]
+    fn the_pinned_block_gives_every_host_the_install_pin() {
+        let block = serde_json::to_string(&RunnerRelease::pinned()).unwrap();
+        let m = Manifest::parse(&format!(
+            r#"{{"schema":1,"version":"0.5.0","targets":{{"linux-x64-musl":{{"url":"https://example.test/borg","sha256":"{SHA}"}}}},"runner":{block}}}"#
+        ))
+        .unwrap();
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("macos", "x86_64"),
+            ("macos", "aarch64"),
+        ] {
+            let pin = m.runner_pin_for(os, arch);
+            assert!(pin.is_some(), "{os}-{arch}");
+            assert_eq!(pin, crate::drone::pins::pin_for(os, arch), "{os}-{arch}");
+        }
     }
 
     #[test]

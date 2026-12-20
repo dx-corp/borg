@@ -1368,7 +1368,7 @@ mod tests {
             "added user borg to group docker",
             "added user borg-job to group docker",
             "created /usr/local/bin/borg",
-            "installed actions-runner 2.337.0",
+            "installed actions-runner 2.339.1",
             "created /etc/borg/drone.token",
             "created /etc/borg/drone.json",
             "created /etc/systemd/system/borg-drone.service",
