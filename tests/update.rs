@@ -423,6 +423,48 @@ async fn check_reports_what_would_change_and_changes_nothing() {
     );
 }
 
+/// Every released manifest pins a runner. A host without a runner directory
+/// (the queen, and the release workflow's read-back) is up to date on the same
+/// build; a drone on that build that lacks the pinned runner is offered it.
+#[tokio::test]
+async fn a_manifests_runner_concerns_only_hosts_that_have_one() {
+    let (base, _) = serve().await;
+    let rig = Rig::new();
+    let mut m = manifest(&base, "0.5.0", &sha(NEW_BINARY), None);
+    m.runner = Some(RunnerRelease::pinned());
+    let runner_dir = rig.dir.path().join("jobhome/runner");
+    for (dir, want) in [
+        (
+            None,
+            Outcome::UpToDate {
+                version: "0.5.0".into(),
+            },
+        ),
+        (
+            Some(runner_dir.as_path()),
+            Outcome::Available {
+                current: "0.5.0".into(),
+                target: "0.5.0".into(),
+                runner: Some(RunnerRelease::pinned().version),
+            },
+        ),
+    ] {
+        let mut opts = rig.options("0.5.0");
+        opts.check = true;
+        opts.runner_dir = dir;
+        let out = borg::update::run(
+            &opts,
+            &m,
+            &rig.service(),
+            &FakeHealth { healthy_for: None },
+            &NoExec,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, want);
+    }
+}
+
 #[tokio::test]
 async fn a_requested_version_must_match_the_manifest() {
     let (base, _) = serve().await;

@@ -258,7 +258,7 @@ pub async fn run_lease(
     }
     command
         // The runner reads `ACTIONS_RUNNER_INPUT_<ARG>` as a fallback for each
-        // command-line argument (Runner.Listener `CommandSettings`, v2.337.0),
+        // command-line argument (Runner.Listener `CommandSettings`, v2.339.1),
         // masks `jitconfig` as a secret and removes the variable from its own
         // environment. Passing it here keeps it out of argv, which any local
         // user can read from `ps` or `/proc/<pid>/cmdline`.
