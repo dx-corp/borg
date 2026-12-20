@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{OnceCell, OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{Notify, OnceCell, OwnedRwLockReadGuard, RwLock};
 
 use crate::api::{CacheStat, Counters, SizeStatus};
 use crate::drone::config::DroneConfig;
@@ -70,6 +70,7 @@ pub struct Caches {
     host: Arc<dyn Host + Send + Sync>,
     sccache_size: OnceCell<String>,
     git: GitMirrors,
+    refresh_requested: Notify,
     /// Leases hold the read side for their whole life; garbage collection only
     /// runs when it can take the write side, so it never overlaps a lease.
     gate: Arc<RwLock<()>>,
@@ -102,6 +103,7 @@ impl Caches {
             host,
             sccache_size: OnceCell::new(),
             git,
+            refresh_requested: Notify::new(),
             gate: Arc::default(),
             tracks: Mutex::new(BTreeMap::new()),
         }
@@ -217,11 +219,13 @@ impl Caches {
         Arc::clone(&self.gate).read_owned().await
     }
 
-    /// Refresh stale git mirrors, then return the cache environment for a new
-    /// lease running in `lease_dir`.
+    /// Populate missing mirrors and let the background worker refresh warm
+    /// ones. Concurrent lease starts share one pending notification.
     pub async fn prepare_lease(&self, lease_dir: &Path) -> Vec<(String, String)> {
         let size = self.init().await.to_owned();
-        self.git.refresh_stale().await;
+        if self.git.populate_missing().await {
+            self.refresh_requested.notify_one();
+        }
         let mut env = Vec::new();
         for kind in Kind::ALL.into_iter().filter(|k| self.enabled(*k)) {
             env.extend(kind.env(&self.cfg.cache_root, lease_dir, &size));
@@ -413,7 +417,16 @@ impl Caches {
             loop {
                 caches.git.refresh_all().await;
                 caches.maintain().await;
-                tokio::time::sleep(every).await;
+                // Lease arrivals must not push back the next maintenance pass.
+                let timer = tokio::time::sleep(every);
+                tokio::pin!(timer);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut timer => break,
+                        () = caches.refresh_requested.notified() => caches.git.refresh_stale().await,
+                    }
+                }
             }
         })
     }
@@ -631,6 +644,9 @@ mod tests {
         std::fs::create_dir_all(&present).unwrap();
         std::fs::write(present.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let env = c.prepare_lease(Path::new("/work/a")).await;
+        tokio::time::timeout(Duration::from_secs(1), c.refresh_requested.notified())
+            .await
+            .expect("a warm lease should wake the background worker");
         assert!(env.contains(&(
             "BORG_GIT_MIRROR_EXAMPLE_ORG_APP".to_owned(),
             present.display().to_string()
