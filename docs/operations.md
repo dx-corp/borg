@@ -2734,8 +2734,9 @@ Notes on each kind:
 * **git mirrors**: for each `caches.git.mirrors` entry (`owner/name`) the drone
   keeps a bare mirror of the branches and tags at
   `<cache_root>/git/<owner>/<name>.git`, refreshed every
-  `caches.git.interval_secs` (default 600) and before a lease starts (at most
-  once per 15 seconds). The variable name is upper-cased with every other
+  `caches.git.interval_secs` (default 600). A lease waits for initial population
+  of a missing mirror and requests a background refresh of existing mirrors
+  (at most once per 15 seconds after success). The variable name is upper-cased with every other
   character replaced by `_`, and it is set only while the mirror exists, so a job
   can test it and fall back to a normal clone:
 

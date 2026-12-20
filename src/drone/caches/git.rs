@@ -1,6 +1,6 @@
 //! Bare git mirrors: one per configured repository under
-//! `<cache_root>/git/<owner>/<repo>.git`, refreshed on a timer and before a
-//! lease starts. Jobs learn the path from `BORG_GIT_MIRROR_<OWNER>_<REPO>`,
+//! `<cache_root>/git/<owner>/<repo>.git`, refreshed on a timer and at lease
+//! startup. Jobs learn the path from `BORG_GIT_MIRROR_<OWNER>_<REPO>`,
 //! set only while the mirror exists, so they can fall back to a plain clone.
 //!
 //! A work unit's repository gets a mirror on first use when it is not
@@ -332,6 +332,20 @@ impl GitMirrors {
             Ok(Err(e)) => tracing::warn!("git mirror {} refresh failed: {e}", mirror.repo),
             Err(e) => tracing::warn!("git mirror {} refresh task failed: {e}", mirror.repo),
         }
+    }
+
+    /// Only wait for the initial population. An existing mirror can supply
+    /// objects while checkout fetches the exact job revision from origin.
+    pub async fn populate_missing(&self) -> bool {
+        let mut warm = false;
+        for m in &self.mirrors {
+            if self.usable(m) {
+                warm = true;
+            } else {
+                self.refresh(m, false).await;
+            }
+        }
+        warm
     }
 
     pub async fn refresh_stale(&self) {
@@ -764,6 +778,30 @@ mod tests {
         );
         assert_eq!(m.env().len(), 1);
         assert_eq!(m.hit_counts(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_lease_borrows_a_populated_mirror_while_another_fetch_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let exec = Arc::new(FakeExec::default());
+        let m = GitMirrors::new(
+            &cfg(&["example-org/app"]),
+            root.path(),
+            exec.clone(),
+            Arc::new(LocalFs),
+        );
+        assert!(!m.populate_missing().await);
+        assert!(exec.calls().iter().any(|call| call.contains("fetch ")));
+        let mirror = &m.mirrors[0];
+        std::fs::create_dir_all(&mirror.path).unwrap();
+        std::fs::write(mirror.path.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let _fetch = mirror.refreshed.lock().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), m.populate_missing())
+                .await
+                .expect("a warm lease must not wait for the refresh lock")
+        );
+        assert_eq!(m.env().len(), 1);
     }
 
     #[test]
