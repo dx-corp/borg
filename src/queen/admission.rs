@@ -138,9 +138,9 @@ impl Queen {
         budget_mib: u64,
     ) -> LiveFacts {
         LiveFacts {
-            mem_used_mib: facts.mem_available_mib.map(|a| {
-                used_within_budget(cap.mem_mib, a, drone.caps.reserve_mem_mib, budget_mib)
-            }),
+            mem_used_mib: facts
+                .mem_available_mib
+                .map(|a| used_within_budget(cap.mem_mib, a, budget_mib)),
             host: facts
                 .host_key
                 .clone()
@@ -158,23 +158,21 @@ impl Queen {
 }
 
 /// Host memory in use that eats into a drone's budget. The reading is the
-/// whole host's (total less available), but a capped drone lends only part
-/// of the host: what the host uses up to the memory the budget leaves free
-/// beyond the OS reserve (`total - reserve - budget`) costs the budget
-/// nothing. An uncapped drone leaves nothing free, so all of it counts.
+/// whole host's (total less available), and the budget is only part of the
+/// host: the OS reserve and, on a capped drone, the memory the cap lends to
+/// nothing (`total - budget` together) are there for the host's own use, so
+/// host use up to that much costs the budget nothing. Only use beyond it
+/// shrinks the room leases can take.
 /// (2026-11-16: wsl-desktop, 48 GiB VM, 15 GiB budget, 3.3 GiB of VM-wide use
-/// charged against the budget left 12 GiB, so a heavy job never fit.)
-pub(crate) fn used_within_budget(
-    total_mib: u64,
-    available_mib: u64,
-    reserve_mib: u64,
-    budget_mib: u64,
-) -> u64 {
+/// charged against the budget left 12 GiB, so a heavy job never fit.
+/// 2026-12-21: build-heavy-1, 23023 MiB VM, 2048 MiB reserve, 20975 MiB
+/// budget, 1783 MiB of system use charged against the budget left an idle
+/// drone 19192 MiB, under the 20480 MiB heavy class, so it held no heavy lease
+/// for hours while 300+ heavy jobs queued.)
+pub(crate) fn used_within_budget(total_mib: u64, available_mib: u64, budget_mib: u64) -> u64 {
     let used = total_mib.saturating_sub(available_mib);
-    let slack = total_mib
-        .saturating_sub(reserve_mib)
-        .saturating_sub(budget_mib);
-    used.saturating_sub(slack)
+    let outside_budget = total_mib.saturating_sub(budget_mib);
+    used.saturating_sub(outside_budget)
 }
 
 #[cfg(test)]
@@ -183,19 +181,26 @@ mod tests {
 
     #[test]
     fn a_capped_drone_is_charged_only_host_use_beyond_what_its_budget_leaves_free() {
-        // wsl-desktop on 2026-11-16: 48174 MiB VM, 2048 MiB reserve, 15360 MiB
-        // budget, 3323 MiB in use VM-wide. All of it fits in the 30766 MiB the
-        // budget leaves free, so the budget keeps its full room.
-        assert_eq!(used_within_budget(48174, 48174 - 3323, 2048, 15360), 0);
-        // Host use beyond that slack is charged: 34766 MiB in use, 4000 over.
-        assert_eq!(used_within_budget(48174, 48174 - 34766, 2048, 15360), 4000);
+        // wsl-desktop on 2026-11-16: 48174 MiB VM, 15360 MiB budget, 3323 MiB
+        // in use VM-wide. All of it fits in the 32814 MiB outside the budget,
+        // so the budget keeps its full room.
+        assert_eq!(used_within_budget(48174, 48174 - 3323, 15360), 0);
+        // Host use beyond what lies outside the budget is charged: 36814 MiB
+        // in use, 4000 over.
+        assert_eq!(used_within_budget(48174, 48174 - 36814, 15360), 4000);
     }
 
     #[test]
-    fn an_uncapped_drone_is_charged_all_host_use_as_before() {
-        // Budget = total - reserve leaves no slack: the reading counts in full.
-        assert_eq!(used_within_budget(32768, 32768 - 9000, 2048, 30720), 9000);
-        // A reserve or cap larger than the host never underflows.
-        assert_eq!(used_within_budget(4096, 0, 8192, 30720), 4096);
+    fn an_uncapped_drone_keeps_its_budget_while_the_system_stays_in_its_reserve() {
+        // build-heavy-1 on 2026-12-21: 23023 MiB VM, 2048 MiB reserve, so a
+        // 20975 MiB budget. Idle, its system used 1783 MiB, inside the
+        // reserve: the budget keeps its whole room and an idle drone holds
+        // the 20480 MiB heavy class.
+        assert_eq!(used_within_budget(23023, 23023 - 1783, 20975), 0);
+        // System and job use beyond the reserve is charged: 9000 MiB in use
+        // with a 2048 MiB reserve leaves 6952 MiB against the budget.
+        assert_eq!(used_within_budget(32768, 32768 - 9000, 30720), 6952);
+        // A budget larger than the host never underflows.
+        assert_eq!(used_within_budget(4096, 0, 30720), 4096);
     }
 }

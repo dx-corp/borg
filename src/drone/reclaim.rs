@@ -26,7 +26,7 @@ use crate::drone::exec::Exec;
 use crate::drone::slots::{Slots, slot_dir};
 use crate::reclaim::{
     Candidate, Cycle, DeletionRecord, Disk, Kind, Mode, Outcome, ReclaimHost, ReclaimSettings,
-    ReclaimStats, Root, Safety, run_cycle, slot_target_over_cap,
+    ReclaimStats, Root, Safety, min_age_for, run_cycle, slot_target_over_cap,
 };
 
 /// Seconds a single probe or listing command may take.
@@ -663,12 +663,6 @@ pub struct LiveHost<'a> {
     /// Any path on the filesystem the group shares.
     anchor: PathBuf,
     now: i64,
-    /// Below this idle age a non-regenerable candidate is never eligible, so
-    /// its size is not measured. Critical mode can evict a cache slot at any age.
-    size_floor_secs: u64,
-    /// Regenerable candidates can have a shorter age policy, so they use this
-    /// threshold when deciding whether size measurement can be skipped.
-    regenerable_size_floor_secs: u64,
     sizes: &'a Mutex<HashMap<PathBuf, (i64, u64)>>,
     /// Common git dir of each worktree probed, for `worktree prune`.
     common: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -707,18 +701,17 @@ impl LiveHost<'_> {
         kind: Kind,
         within: Option<PathBuf>,
         cache: Option<PathBuf>,
+        mode: Mode,
+        settings: &ReclaimSettings,
     ) -> Option<Candidate> {
         if kind == Kind::RunnerDiag {
             return self.diag_candidate(path);
         }
         let newest = self.newest(&path, kind)?;
         let idle_secs = u64::try_from(self.now.saturating_sub(newest)).unwrap_or(0);
-        let size_floor_secs = if kind.is_regenerable() {
-            self.regenerable_size_floor_secs
-        } else {
-            self.size_floor_secs
-        };
-        let size_bytes = if kind != Kind::CacheSlot && idle_secs < size_floor_secs {
+        let eligible_by_age =
+            min_age_for(settings, mode, kind).is_some_and(|min_age_secs| idle_secs >= min_age_secs);
+        let size_bytes = if kind != Kind::CacheSlot && !eligible_by_age {
             0
         } else {
             let cached = self
@@ -894,7 +887,12 @@ impl ReclaimHost for LiveHost<'_> {
         self.floor
     }
 
-    fn scan(&self, roots: &[Root]) -> Result<Vec<Candidate>, String> {
+    fn scan(
+        &self,
+        roots: &[Root],
+        mode: Mode,
+        settings: &ReclaimSettings,
+    ) -> Result<Vec<Candidate>, String> {
         let mut out = Vec::new();
         for root in roots {
             let script = match root.kind {
@@ -936,9 +934,14 @@ impl ReclaimHost for LiveHost<'_> {
                         .and_then(|o| listed(&o))
                         .unwrap_or_default();
                     for i in incr {
-                        if let Some(c) =
-                            self.candidate(i, Kind::CargoIncremental, Some(p.clone()), None)
-                        {
+                        if let Some(c) = self.candidate(
+                            i,
+                            Kind::CargoIncremental,
+                            Some(p.clone()),
+                            None,
+                            mode,
+                            settings,
+                        ) {
                             out.push(c);
                         }
                     }
@@ -948,7 +951,8 @@ impl ReclaimHost for LiveHost<'_> {
                 let within = (root.kind != Kind::CacheSlot)
                     .then(|| slot_containing(&p).filter(|s| *s != p))
                     .flatten();
-                if let Some(c) = self.candidate(p, root.kind, within, cache.clone()) {
+                if let Some(c) = self.candidate(p, root.kind, within, cache.clone(), mode, settings)
+                {
                     out.push(c);
                 }
             }
@@ -1406,8 +1410,6 @@ impl Reclaimer {
                 cmd: &self.cmd,
                 anchor,
                 now,
-                size_floor_secs: self.settings.critical_min_age_secs,
-                regenerable_size_floor_secs: self.settings.regenerable_min_age_secs,
                 sizes: &self.sizes,
                 common: Mutex::new(HashMap::new()),
                 floor: self.build_floor.load(Ordering::Relaxed),
@@ -1778,8 +1780,13 @@ mod tests {
             fn admission_floor_bytes(&self) -> u64 {
                 self.floor
             }
-            fn scan(&self, roots: &[Root]) -> Result<Vec<Candidate>, String> {
-                self.live.scan(roots)
+            fn scan(
+                &self,
+                roots: &[Root],
+                mode: Mode,
+                settings: &ReclaimSettings,
+            ) -> Result<Vec<Candidate>, String> {
+                self.live.scan(roots, mode, settings)
             }
             fn probe(&self, c: &Candidate) -> Safety {
                 self.live.probe(c)
@@ -1812,8 +1819,6 @@ mod tests {
             cmd: &cmd,
             anchor: root,
             now,
-            size_floor_secs: 3600,
-            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -1826,17 +1831,24 @@ mod tests {
             path: slots_root.clone(),
             kind: Kind::CacheSlot,
         }];
-        let found = live.scan(&roots).unwrap();
+        let found = live
+            .scan(&roots, Mode::Idle, &ReclaimSettings::default())
+            .unwrap();
         assert_eq!(found.len(), 3);
         assert!(found.iter().all(|c| c.idle_secs < 3600));
         assert!(found.iter().all(|c| c.size_bytes > 0));
-        live.scan(&roots).unwrap();
+        live.scan(&roots, Mode::Idle, &ReclaimSettings::default())
+            .unwrap();
         assert_eq!(exec.0.load(Ordering::Relaxed), 3, "repeat scans reuse du");
         let fresh_targets = live
-            .scan(&[Root {
-                path: targets_root,
-                kind: Kind::CargoTarget,
-            }])
+            .scan(
+                &[Root {
+                    path: targets_root,
+                    kind: Kind::CargoTarget,
+                }],
+                Mode::Pressure,
+                &ReclaimSettings::default(),
+            )
             .unwrap();
         assert_eq!(fresh_targets.len(), 1);
         assert!(fresh_targets[0].size_bytes > 0);
@@ -1878,6 +1890,65 @@ mod tests {
         assert_eq!(cycle.reclaimed_bytes, target_bytes);
         assert_eq!(std::fs::read_dir(slots_root).unwrap().count(), 1);
         assert_eq!(exec.0.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hygiene_eligible_cache_targets_are_sized_before_their_pressure_age() {
+        use crate::drone::exec::SystemExec;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let slot = root.join("mono-ci/slots/slot-a");
+        let target = slot.join("cargo-target/2026-W46");
+        std::fs::create_dir_all(&target).unwrap();
+        let info = target.join(".rustc_info.json");
+        std::fs::write(&info, vec![b'x'; 512]).unwrap();
+        let modified = std::time::SystemTime::now() - Duration::from_secs(45 * 60);
+        std::fs::File::open(&target)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::File::open(&info)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        let cmd = Commands::new(Arc::new(SystemExec), "setpriv".into());
+        let sizes = Mutex::new(HashMap::new());
+        let leases = Mutex::new(HashSet::new());
+        let slots = Slots::new(4);
+        let host = LiveHost {
+            cmd: &cmd,
+            anchor: root,
+            now: time::OffsetDateTime::now_utc().unix_timestamp(),
+            sizes: &sizes,
+            common: Mutex::new(HashMap::new()),
+            floor: 0,
+            leases: &leases,
+            slots: &slots,
+            work_root: Path::new("/w"),
+            diag_max_age_secs: 86_400,
+        };
+        let settings = ReclaimSettings {
+            roots: vec![Root {
+                path: slot.join("cargo-target"),
+                kind: Kind::CargoTarget,
+            }],
+            idle_max_age_secs: 30 * 60,
+            regenerable_min_age_secs: 60 * 60,
+            ..ReclaimSettings::default()
+        };
+
+        let found = host
+            .scan(&settings.roots, Mode::Hygiene, &settings)
+            .unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let candidate = &found[0];
+        assert!(candidate.idle_secs >= settings.idle_max_age_secs);
+        assert!(candidate.idle_secs < settings.regenerable_min_age_secs);
+        assert!(candidate.size_bytes > 0, "{candidate:?}");
+        assert_eq!(candidate.within.as_deref(), Some(slot.as_path()));
     }
 
     /// Each static runner gives its checkouts, tool cache, diagnostics and
@@ -2029,8 +2100,6 @@ mod tests {
             cmd: &cmd,
             anchor: root.clone(),
             now: time::OffsetDateTime::now_utc().unix_timestamp(),
-            size_floor_secs: 0,
-            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -2040,10 +2109,14 @@ mod tests {
             diag_max_age_secs: 86_400,
         };
         let found = host
-            .scan(&[Root {
-                path: diag.clone(),
-                kind: Kind::RunnerDiag,
-            }])
+            .scan(
+                &[Root {
+                    path: diag.clone(),
+                    kind: Kind::RunnerDiag,
+                }],
+                Mode::Hygiene,
+                &ReclaimSettings::default(),
+            )
             .unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         let c = &found[0];
@@ -2166,8 +2239,6 @@ mod tests {
             cmd: &cmd,
             anchor: root,
             now: time::OffsetDateTime::now_utc().unix_timestamp(),
-            size_floor_secs: 0,
-            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -2177,10 +2248,14 @@ mod tests {
             diag_max_age_secs: 86_400,
         };
         let found = host
-            .scan(&[Root {
-                path: slots_root,
-                kind: Kind::CacheSlot,
-            }])
+            .scan(
+                &[Root {
+                    path: slots_root,
+                    kind: Kind::CacheSlot,
+                }],
+                Mode::Critical,
+                &ReclaimSettings::default(),
+            )
             .unwrap();
         let held = found.iter().find(|c| c.path == slot).unwrap();
         let unrelated = found.iter().find(|c| c.path == other).unwrap();
@@ -2266,8 +2341,6 @@ mod tests {
             cmd: &cmd,
             anchor: root,
             now: time::OffsetDateTime::now_utc().unix_timestamp(),
-            size_floor_secs: 0,
-            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -2277,10 +2350,14 @@ mod tests {
             diag_max_age_secs: 86_400,
         };
         let found = host
-            .scan(&[Root {
-                path: namespace,
-                kind: Kind::CacheSlot,
-            }])
+            .scan(
+                &[Root {
+                    path: namespace,
+                    kind: Kind::CacheSlot,
+                }],
+                Mode::Critical,
+                &ReclaimSettings::default(),
+            )
             .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, publish);
@@ -2545,8 +2622,6 @@ mod tests {
             cmd: &cmd,
             anchor: root.clone(),
             now: time::OffsetDateTime::now_utc().unix_timestamp() + 30 * 86_400,
-            size_floor_secs: 0,
-            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -2559,7 +2634,9 @@ mod tests {
             path: wts.clone(),
             kind: Kind::Worktree,
         }];
-        let cands = host.scan(&roots).unwrap();
+        let cands = host
+            .scan(&roots, Mode::Hygiene, &ReclaimSettings::default())
+            .unwrap();
         assert_eq!(cands.len(), 3, "{cands:?}");
         let by = |n: &str| {
             cands
