@@ -529,8 +529,14 @@ pub trait ReclaimHost {
     fn admission_floor_bytes(&self) -> u64 {
         0
     }
-    /// List candidates under the configured roots.
-    fn scan(&self, roots: &[Root]) -> Result<Vec<Candidate>, String>;
+    /// List candidates under the configured roots, sizing only candidates
+    /// eligible by age in this mode (cache slots are always sized for the cap).
+    fn scan(
+        &self,
+        roots: &[Root],
+        mode: Mode,
+        settings: &ReclaimSettings,
+    ) -> Result<Vec<Candidate>, String>;
     /// Probe a candidate immediately before it is deleted.
     fn probe(&self, c: &Candidate) -> Safety;
     /// Delete a candidate; returns the bytes freed.
@@ -792,7 +798,7 @@ pub fn order(
 /// pressure and critical pressure. Clean worktrees keep the normal pressure
 /// age; critical mode applies its age to non-regenerable candidates. Cache
 /// slots have no age wait in critical mode.
-fn min_age_for(s: &ReclaimSettings, mode: Mode, kind: Kind) -> Option<u64> {
+pub(crate) fn min_age_for(s: &ReclaimSettings, mode: Mode, kind: Kind) -> Option<u64> {
     match (mode, kind) {
         (Mode::Idle, _) => None,
         // Old diagnostics logs go by their own age whatever the disk looks
@@ -984,7 +990,7 @@ pub fn run_cycle(
     if mode == Mode::Idle && cap == 0 {
         return Ok(cycle);
     }
-    let cands = host.scan(&settings.roots)?;
+    let cands = host.scan(&settings.roots, mode, settings)?;
     // Under pressure, free until usage is projected at or below low water
     // (when the percentage is what crossed high water) and free space is
     // back at the target. Hygiene has no byte target: it removes everything
@@ -1119,7 +1125,7 @@ mod tests {
         fn disk(&self) -> Result<Disk, String> {
             Ok(*self.disk.borrow())
         }
-        fn scan(&self, _: &[Root]) -> Result<Vec<Candidate>, String> {
+        fn scan(&self, _: &[Root], _: Mode, _: &ReclaimSettings) -> Result<Vec<Candidate>, String> {
             Ok(self.cands.clone())
         }
         fn probe(&self, c: &Candidate) -> Safety {
@@ -1751,8 +1757,8 @@ mod tests {
     #[test]
     fn a_target_removed_inside_a_held_slot_counts_against_the_cap() {
         // A 100 GiB cap: a held 90 GiB slot and an idle 30 GiB one. Hygiene
-        // removes a 25 GiB week-old target from the held slot, which leaves
-        // the cache at 95 GiB, so the idle slot stays.
+        // removes a 25 GiB eight-day-old target from the held slot even though
+        // its pressure age is 14 days, leaving the cache at 95 GiB.
         for dry_run in [false, true] {
             let mut f = Fake::new(
                 1000,
@@ -1780,6 +1786,8 @@ mod tests {
             );
             let s = ReclaimSettings {
                 cache_slot_cap_gib: 100,
+                idle_max_age_secs: 7 * 24 * H,
+                regenerable_min_age_secs: 14 * 24 * H,
                 dry_run,
                 ..live(ReclaimSettings::default())
             };
