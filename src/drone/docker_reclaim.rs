@@ -235,7 +235,12 @@ fn plan(
 
     // Stopped containers first: removing one can release its image.
     let mut removed_containers: BTreeSet<&str> = BTreeSet::new();
-    if let Some(min) = d.min_age(s, mode, d.stopped_container_max_age_secs) {
+    if let Some(min) = d.min_age(
+        mode,
+        d.stopped_container_max_age_secs,
+        s.min_age_secs,
+        s.critical_min_age_secs,
+    ) {
         for c in containers.iter().filter(|c| c.stopped()) {
             if c.labels.contains_key(KEEP_LABEL) {
                 keep(&mut out, "container labelled borg.keep");
@@ -292,7 +297,12 @@ fn plan(
         }
     }
     let newest_ids: BTreeSet<&str> = newest.values().map(|(_, id)| *id).collect();
-    if let Some(min) = d.min_age(s, mode, d.image_max_age_secs) {
+    if let Some(min) = d.min_age(
+        mode,
+        d.image_max_age_secs,
+        s.regenerable_min_age_secs,
+        s.regenerable_min_age_secs,
+    ) {
         let mut eligible: Vec<(Image, String)> = Vec::new();
         for i in images {
             if i.keep {
@@ -323,7 +333,12 @@ fn plan(
     }
 
     if d.prune_dangling_volumes
-        && let Some(min) = d.min_age(s, mode, d.volume_max_age_secs)
+        && let Some(min) = d.min_age(
+            mode,
+            d.volume_max_age_secs,
+            s.min_age_secs,
+            s.critical_min_age_secs,
+        )
     {
         for v in volumes {
             let ours = cleanup::belongs(Scope::AnyLease, &v.name, &v.labels);
@@ -342,7 +357,12 @@ fn plan(
         }
     }
 
-    if let Some(min) = d.min_age(s, mode, d.build_cache_max_age_secs) {
+    if let Some(min) = d.min_age(
+        mode,
+        d.build_cache_max_age_secs,
+        s.regenerable_min_age_secs,
+        s.regenerable_min_age_secs,
+    ) {
         let keep_bytes = if mode == Mode::Critical {
             0
         } else {
@@ -1198,9 +1218,10 @@ mod tests {
                 |i| &i.id,
             )
         };
-        // 3h old: too young for hygiene (24h) and pressure (6h), not critical (1h).
+        // Pressure can shed unused images before their hygiene age; hygiene
+        // still waits 24h and critical uses the same zero-age policy.
         assert!(at(Mode::Hygiene, &s).is_empty());
-        assert!(at(Mode::Pressure, &s).is_empty());
+        assert_eq!(at(Mode::Pressure, &s), ["sha256:o"]);
         assert_eq!(at(Mode::Critical, &s), ["sha256:o"]);
         // Hygiene off for images: still nothing without pressure.
         let mut off = s.clone();
@@ -1217,14 +1238,19 @@ mod tests {
                 .len(),
             1
         );
-        // Build cache: hygiene age normally, critical age and no reserve when critical.
+        // Build cache: pressure and critical reclaim immediately; only critical
+        // drops the normal 10 GiB reserve.
         assert_eq!(
             plan(&s, Mode::Hygiene, 0, &[], &[], &[], &HashSet::new()).build_cache,
             Some((24 * H, 10 << 30))
         );
         assert_eq!(
+            plan(&s, Mode::Pressure, 0, &[], &[], &[], &HashSet::new()).build_cache,
+            Some((0, 10 << 30))
+        );
+        assert_eq!(
             plan(&s, Mode::Critical, 0, &[], &[], &[], &HashSet::new()).build_cache,
-            Some((H, 0))
+            Some((0, 0))
         );
     }
 
@@ -1249,6 +1275,20 @@ mod tests {
         assert_eq!(ids(&p.containers, |c| &c.id), ["c-old"]);
         assert_eq!(p.kept["container of a running lease"], 1);
         assert_eq!(p.kept["container labelled borg.keep"], 1);
+
+        let mut critical_pin = ctr("c-pin", "i", "exited", 0);
+        critical_pin.labels.insert(KEEP_LABEL.into(), "true".into());
+        let critical = plan(
+            &ReclaimSettings::default(),
+            Mode::Critical,
+            96,
+            &[],
+            &[critical_pin, ctr("c-old", "i", "dead", 50)],
+            &[],
+            &HashSet::new(),
+        );
+        assert_eq!(ids(&critical.containers, |c| &c.id), ["c-old"]);
+        assert_eq!(critical.kept["container labelled borg.keep"], 1);
     }
 
     #[test]
@@ -1514,7 +1554,7 @@ mod tests {
     fn below_the_admission_floor_is_critical_and_old_buildx_gets_keep_storage() {
         let x = fake_docker("  --keep-storage bytes   Amount of disk space to keep for cache\n");
         x.on(
-            "docker builder prune -f --filter until=3600s --keep-storage 0",
+            "docker builder prune -f --filter until=0s --keep-storage 0",
             "Total reclaimed space: 1GB",
         );
         let cli = DockerCli {
@@ -1527,9 +1567,8 @@ mod tests {
         let c = run(&cli, &input(&s, &held, 8, 10 << 30), || None, &mut 0).unwrap();
         assert_eq!(c.mode, Mode::Critical);
         assert!(
-            x.calls().contains(
-                &"docker builder prune -f --filter until=3600s --keep-storage 0".to_owned()
-            )
+            x.calls()
+                .contains(&"docker builder prune -f --filter until=0s --keep-storage 0".to_owned())
         );
         // A disk with plenty of percentage headroom but below the floor is critical too.
         let roomy = Disk {

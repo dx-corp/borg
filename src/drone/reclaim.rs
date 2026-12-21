@@ -663,9 +663,12 @@ pub struct LiveHost<'a> {
     /// Any path on the filesystem the group shares.
     anchor: PathBuf,
     now: i64,
-    /// Below this idle age a non-slot candidate is never eligible, so its size
-    /// is not measured. Critical mode can evict a cache slot at any age.
+    /// Below this idle age a non-regenerable candidate is never eligible, so
+    /// its size is not measured. Critical mode can evict a cache slot at any age.
     size_floor_secs: u64,
+    /// Regenerable candidates can have a shorter age policy, so they use this
+    /// threshold when deciding whether size measurement can be skipped.
+    regenerable_size_floor_secs: u64,
     sizes: &'a Mutex<HashMap<PathBuf, (i64, u64)>>,
     /// Common git dir of each worktree probed, for `worktree prune`.
     common: Mutex<HashMap<PathBuf, PathBuf>>,
@@ -710,7 +713,12 @@ impl LiveHost<'_> {
         }
         let newest = self.newest(&path, kind)?;
         let idle_secs = u64::try_from(self.now.saturating_sub(newest)).unwrap_or(0);
-        let size_bytes = if kind != Kind::CacheSlot && idle_secs < self.size_floor_secs {
+        let size_floor_secs = if kind.is_regenerable() {
+            self.regenerable_size_floor_secs
+        } else {
+            self.size_floor_secs
+        };
+        let size_bytes = if kind != Kind::CacheSlot && idle_secs < size_floor_secs {
             0
         } else {
             let cached = self
@@ -1399,6 +1407,7 @@ impl Reclaimer {
                 anchor,
                 now,
                 size_floor_secs: self.settings.critical_min_age_secs,
+                regenerable_size_floor_secs: self.settings.regenerable_min_age_secs,
                 sizes: &self.sizes,
                 common: Mutex::new(HashMap::new()),
                 floor: self.build_floor.load(Ordering::Relaxed),
@@ -1789,6 +1798,10 @@ mod tests {
             std::fs::create_dir_all(&slot).unwrap();
             std::fs::write(slot.join("data"), vec![b'x'; (4 * MIB) as usize]).unwrap();
         }
+        let targets_root = root.join("cargo-targets");
+        let fresh_target = targets_root.join("current");
+        std::fs::create_dir_all(&fresh_target).unwrap();
+        std::fs::write(fresh_target.join(".rustc_info.json"), "{}").unwrap();
         let exec = Arc::new(CountDu(AtomicUsize::new(0)));
         let cmd = Commands::new(exec.clone(), "setpriv".into());
         let sizes = Mutex::new(HashMap::new());
@@ -1800,6 +1813,7 @@ mod tests {
             anchor: root,
             now,
             size_floor_secs: 3600,
+            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -1818,6 +1832,19 @@ mod tests {
         assert!(found.iter().all(|c| c.size_bytes > 0));
         live.scan(&roots).unwrap();
         assert_eq!(exec.0.load(Ordering::Relaxed), 3, "repeat scans reuse du");
+        let fresh_targets = live
+            .scan(&[Root {
+                path: targets_root,
+                kind: Kind::CargoTarget,
+            }])
+            .unwrap();
+        assert_eq!(fresh_targets.len(), 1);
+        assert!(fresh_targets[0].size_bytes > 0);
+        assert_eq!(
+            exec.0.load(Ordering::Relaxed),
+            4,
+            "fresh regenerable targets must be sized below the critical age"
+        );
 
         let settings = ReclaimSettings {
             roots: roots.to_vec(),
@@ -1850,7 +1877,7 @@ mod tests {
         );
         assert_eq!(cycle.reclaimed_bytes, target_bytes);
         assert_eq!(std::fs::read_dir(slots_root).unwrap().count(), 1);
-        assert_eq!(exec.0.load(Ordering::Relaxed), 3);
+        assert_eq!(exec.0.load(Ordering::Relaxed), 4);
     }
 
     /// Each static runner gives its checkouts, tool cache, diagnostics and
@@ -2003,6 +2030,7 @@ mod tests {
             anchor: root.clone(),
             now: time::OffsetDateTime::now_utc().unix_timestamp(),
             size_floor_secs: 0,
+            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -2139,6 +2167,7 @@ mod tests {
             anchor: root,
             now: time::OffsetDateTime::now_utc().unix_timestamp(),
             size_floor_secs: 0,
+            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -2238,6 +2267,7 @@ mod tests {
             anchor: root,
             now: time::OffsetDateTime::now_utc().unix_timestamp(),
             size_floor_secs: 0,
+            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
@@ -2516,6 +2546,7 @@ mod tests {
             anchor: root.clone(),
             now: time::OffsetDateTime::now_utc().unix_timestamp() + 30 * 86_400,
             size_floor_secs: 0,
+            regenerable_size_floor_secs: 0,
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,

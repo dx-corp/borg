@@ -1423,6 +1423,9 @@ mod tests {
         v["reclaim"] = serde_json::to_value(crate::reclaim::ReclaimSettings {
             enabled: false,
             dry_run: true,
+            high_water_pct: 85,
+            low_water_pct: 70,
+            critical_min_age_secs: 3600,
             ..Default::default()
         })
         .unwrap();
