@@ -1611,6 +1611,36 @@ live; set it to false after reading the log. The janitor's own `dry_run` and
 `max_cancels_per_pass` apply as well. The App needs
 Contents: read on each `source_repos` repository for the compare.
 
+#### Conflicting pull requests (`conflicting_pr_workflows`)
+
+A pull request that conflicts with main cannot land at its current head, yet its
+queued jobs take a runner from one that can. For the listed workflows (paths or
+names) the janitor *parks* such a run: it records the run in the queen's
+`parked_runs` table, then cancels it. A run is parked only when it is a queued
+or running `pull_request` run from the repository itself, not on a `mergify/`
+branch, none of its jobs is running, and a pull request read in that pass is
+open at the run's head with `mergeable: false` and `mergeable_state: dirty`.
+While GitHub answers `mergeable: null` the run is kept. At most ten runs are
+parked in a pass.
+
+Each pass then reads the pull request of every parked run:
+
+* closed, or at another head: the row is dropped. A push or a reopen starts its
+  own runs.
+* mergeable again at the same head, because main moved: the queen calls
+  `POST /repos/{repo}/actions/runs/{run}/rerun-failed-jobs`, which re-runs the
+  cancelled and failed jobs and keeps the passed ones, then drops the row.
+* anything else, a refused re-run included: the row stays for the next pass.
+
+Rows are resumed even after the list is emptied. `/status` `janitor.conflicts`
+(last pass) and `janitor.conflicts_total` count `parked`, `resumed`, `dropped`,
+`waiting`, `would_park` (in `dry_run`) and `errors`.
+
+A run with a failed job is not treated this way: a red job does not mean the
+required check failed (`merge-gate` passes on failures main already has), its
+other jobs report what else is wrong, and re-running the one failed job by hand
+would not bring cancelled siblings back.
+
 When the janitor is enabled, `GET /status` has a `janitor` object:
 
 * `since`: unix time the queen started; `total` counts from here.
@@ -1828,6 +1858,38 @@ While they apply, `/status` `burst.budget.temporary` shows every active raise
 with its `expires_at`, `approved_by` and `reason`. `borg queen-ctl status`
 prints one `budget: temporary until <expires_at>` line per active raise.
 
+#### Pacing the day's dollars (`burst.pacing`)
+
+The budget day is a UTC day, so it resets at 16:00 Pacific. Without pacing the
+shared pools spend it first come, first served, and every shared drone drains at
+once when the line is reached: on 2026-12-21 that was 15:15 UTC, 07:15 Pacific.
+
+```json
+"pacing": {"front_share": 0.9, "cover_hours": 4}
+```
+
+`front_share` of a shared pool's line is available from 00:00 UTC and the rest
+is released evenly over the day. A drone is created only when the release at
+`cover_hours` from now (or at the day's end, if sooner) covers what is spent
+plus those hours of every running drone and the new one. As the line comes near,
+the pool runs fewer drones for longer. What is not spent stays released, and all
+of it is out by the end of the day.
+
+- Pacing only holds back creates (pool outcome `paced`). It never drains a
+  drone, and the caps above still decide when one must stop.
+- Deploy-only pools are not paced; what they spend counts. A shared pool's own
+  `reserve_usd_per_day` is already set aside for it, so creates that fit in it
+  are not paced either.
+- With pacing on, hours past midnight UTC are not held back from today's
+  headroom, and a pool's `reserve_usd_per_day` holds no more than the pool at its
+  `max_drones` could still spend before midnight. Otherwise the last hours'
+  dollars would go unspent.
+
+`src/burst/tests/replay.rs` replays the recorded demand of 2026-12-20 and
+2026-12-21 with the committed config, with and without pacing. Print waits and
+machines by hour with
+`cargo test -p borg --lib burst::tests::replay -- --nocapture`.
+
 #### Burst rule (`burst`)
 
 With `reserve_deploy_slot: true`, other burst pools leave one global drone
@@ -1882,7 +1944,7 @@ What it would do is logged as `burst_would_create`, `burst_would_drain`,
 `burst_would_undrain` and `burst_would_delete` health events under the drone
 name `burst`. `/status` `burst` shows the demand weight, the outcome of the
 last pass (`no_demand`, `sustaining`, `provisioning`, `at_max_drones`,
-`no_headroom`, `over_budget` or `create`) with a count per outcome since the
+`no_headroom`, `paced`, `over_budget` or `create`) with a count per outcome since the
 queen started, simulated spend in drone-hours and dollars, and the simulated
 VMs. Metrics: `borg_burst_dry_run`, `borg_burst_drones{kind}`,
 `borg_burst_drone_hours{window}`, `borg_burst_budget_drone_hours{window}`,

@@ -4,6 +4,10 @@
 //! active capacity from GitHub and drone heartbeats, but losing a binding can
 //! lose the completion sample once its workflow leaves the active queue.
 
+#[path = "store/parked_runs.rs"]
+mod parked_runs;
+pub use parked_runs::ParkedRun;
+
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -244,6 +248,17 @@ CREATE TABLE IF NOT EXISTS preemptions (
     job_id       INTEGER NOT NULL,
     at           INTEGER NOT NULL,
     requeued_at  INTEGER
+);
+-- Runs the janitor cancelled because their pull request conflicts with its
+-- base, until they are re-run or no longer matter; see janitor_conflicts.rs.
+CREATE TABLE IF NOT EXISTS parked_runs (
+    repo         TEXT NOT NULL,
+    run_id       INTEGER NOT NULL,
+    pr           INTEGER NOT NULL,
+    head_sha     TEXT NOT NULL,
+    run_attempt  INTEGER NOT NULL,
+    parked_at    INTEGER NOT NULL,
+    PRIMARY KEY (repo, run_id)
 );
 -- Leases that ended because their drone was lost, and what the queen did
 -- about the job each was running; see hostlost.rs. `outcome` is NULL until

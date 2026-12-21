@@ -24,6 +24,7 @@ mod health;
 mod hostdiag_wire;
 mod hostlost;
 mod janitor;
+mod janitor_conflicts;
 mod janitor_postmerge_reruns;
 mod job_memory;
 mod job_user;

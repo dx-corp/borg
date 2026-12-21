@@ -125,6 +125,12 @@ pub struct JanitorSettings {
     /// merged. Leave out workflows that run on the `closed` event.
     #[serde(default)]
     pub(crate) closed_pr_workflows: Vec<String>,
+    /// Workflows, by file path or name, whose `pull_request` runs are cancelled
+    /// while the pull request conflicts with its base, and re-run on their own
+    /// if the same head merges again (`janitor_conflicts.rs`). List only
+    /// workflows whose result is useless until the conflict is gone.
+    #[serde(default)]
+    pub(crate) conflicting_pr_workflows: Vec<String>,
     /// Branches whose queued `push` runs are cancelled when a newer run of the
     /// same workflow on the branch is queued or running. Running push runs
     /// are never cancelled.

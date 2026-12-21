@@ -1,5 +1,8 @@
 use super::*;
 
+mod pacing;
+#[cfg(borg_mono)]
+mod replay;
 mod reserve;
 
 const BLOCK: &str = r#"{

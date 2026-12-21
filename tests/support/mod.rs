@@ -85,6 +85,9 @@ pub struct MockState {
     pub pr_runs: Vec<Value>,
     /// Current head sha per pull request number.
     pub pulls: HashMap<u64, String>,
+    /// Fields a pull request read answers besides its head: `state`,
+    /// `mergeable`, `mergeable_state`.
+    pub pull_fields: HashMap<u64, Value>,
     /// Pull requests per head branch as `GET /pulls?head=` lists them,
     /// newest first; a branch without an entry lists none.
     pub pulls_by_head: HashMap<String, Vec<Value>>,
@@ -113,6 +116,9 @@ pub struct MockState {
     pub reruns: Vec<u64>,
     /// Status code a job's rerun answers instead of 201.
     pub rerun_status: HashMap<u64, u16>,
+    /// Runs whose failed and cancelled jobs were re-run. `rerun_status`
+    /// applies to them by run id.
+    pub run_reruns: Vec<u64>,
     /// Reads of a single run (janitor or requeuer).
     pub run_reads: u32,
     /// When set, the next single-run read signals the first `Notify` and
@@ -537,6 +543,22 @@ async fn rerun_job(
     StatusCode::CREATED
 }
 
+async fn rerun_failed_jobs(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Path((_o, _r, id)): Path<(String, String, u64)>,
+) -> StatusCode {
+    if check_janitor(&h).is_err() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let mut st = lock(&s);
+    if let Some(code) = st.rerun_status.get(&id) {
+        return StatusCode::from_u16(*code).unwrap();
+    }
+    st.run_reruns.push(id);
+    StatusCode::CREATED
+}
+
 fn check_pulls(st: &MockState, h: &HeaderMap) -> Result<(), StatusCode> {
     match bearer(h) {
         Some(MIRROR_TOKEN) => Ok(()),
@@ -574,7 +596,11 @@ async fn pull(
         .get(&n)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(json!({"state": "open", "head": {"sha": sha}})))
+    let mut body = json!({"state": "open", "head": {"sha": sha}});
+    if let Some(fields) = lock(&s).pull_fields.get(&n).and_then(Value::as_object) {
+        body.as_object_mut().unwrap().extend(fields.clone());
+    }
+    Ok(Json(body))
 }
 
 async fn branch_ref(
@@ -866,6 +892,10 @@ impl Harness {
             .route(
                 "/repos/{owner}/{repo}/git/ref/heads/{*branch}",
                 get(branch_ref),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs/{run}/rerun-failed-jobs",
+                post(rerun_failed_jobs),
             )
             .route("/repos/{owner}/{repo}/pulls", get(pulls_by_head))
             .route("/repos/{owner}/{repo}/pulls/{n}", get(pull))
@@ -1240,6 +1270,15 @@ impl Harness {
     pub async fn janitor_pass(&self) -> borg::janitor::PassReport {
         let repos = self.queen.config().repos.clone();
         self.queen.janitor().unwrap().pass(&repos).await
+    }
+
+    pub async fn conflict_pass(&self) -> borg::janitor::ConflictReport {
+        let repos = self.queen.config().repos.clone();
+        let janitor = self.queen.janitor().unwrap();
+        janitor
+            .conflict_pass(self.queen.store(), &repos)
+            .await
+            .unwrap()
     }
 
     /// Record a preemption of `job` in `run` at unix time `at`.

@@ -57,6 +57,10 @@
 //!   is spent every drone is drained and deleted as it empties; leases already
 //!   running finish (bounded by `lease_max_secs`), so overshoot is bounded by
 //!   the jobs in flight, never by new work.
+//! * **Pacing** (`pacing`, optional): a shared pool creates a drone only when
+//!   the part of the day's dollars released so far covers it and every running
+//!   drone for some hours, so the money lasts longer into the day. It never
+//!   drains a drone and never raises a cap. See `burst/pacing.rs`.
 //!
 //! Spend is counted from the queen's own records as the time from creation to
 //! deletion, capped at the maximum run time (the cloud deletes the VM then),
@@ -83,6 +87,8 @@ use time::{OffsetDateTime, Time};
 
 use crate::allocator::{ClassIdle, ScopeIdle, Unmet};
 use crate::classes::{Class, Scope, Trust};
+
+mod pacing;
 
 const HOUR: f64 = 3600.0;
 /// Decisions kept for `/status`.
@@ -191,6 +197,10 @@ pub struct BurstSettings {
     #[serde(default)]
     hourly_cost_usd: Option<f64>,
     pub budget: BudgetSettings,
+    /// Spread the day's dollars over the UTC budget day (`burst/pacing.rs`).
+    /// Absent: first come, first served up to the caps.
+    #[serde(default)]
+    pacing: Option<pacing::PacingSettings>,
     /// The most the control API may set `max_drones` and the drone-hour
     /// budgets to (see [`crate::control`]). Absent: the configured values.
     #[serde(default)]
@@ -888,6 +898,14 @@ impl BurstSettings {
         }
         if let Some(why) = b.problem() {
             return bad(&format!("budget {why}"));
+        }
+        if let Some(pacing) = &self.pacing {
+            if let Some(why) = pacing.problem() {
+                return bad(&format!("pacing {why}"));
+            }
+            if b.max_estimated_usd_per_day.is_none() {
+                return bad("pacing needs budget.max_estimated_usd_per_day");
+            }
         }
         let ceilings = self.ceilings();
         let mut by_expiry = BTreeMap::new();
@@ -1780,25 +1798,37 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
     // spent, what that pool's running drones cost to the end of the UTC day,
     // whichever is more, never above the reserve.
     let day_end = windows(now).0 + 86_400;
-    let unspent_reserve: Vec<f64> = pools
+    let to_day_end = f64::from(u32::try_from(day_end - now).unwrap_or(0)) / HOUR;
+    let pool_spent: Vec<f64> = pools
         .iter()
         .map(|p| {
+            let own = |d: &str| if p.owns(d) { p.hourly_cost_usd } else { 0.0 };
+            spend_usd(obs.vms, max_run, now, own).day
+        })
+        .collect();
+    let unspent_reserve: Vec<f64> = pools
+        .iter()
+        .zip(&pool_spent)
+        .map(|(p, own)| {
             if p.reserve_usd_per_day <= 0.0 {
                 return 0.0;
             }
-            let own = spend_usd(obs.vms, max_run, now, |d| {
-                if p.owns(d) { p.hourly_cost_usd } else { 0.0 }
-            });
             let running = obs
                 .vms
                 .iter()
                 .filter(|v| p.owns(&v.drone) && v.draining_at.is_none() && live(v, max_run, now))
                 .count();
-            let to_day_end = f64::from(u32::try_from(day_end - now).unwrap_or(0)) / HOUR;
             let keep_running = count_f64(running) * p.hourly_cost_usd * to_day_end;
-            (p.reserve_usd_per_day - own.day)
+            let held = (p.reserve_usd_per_day - own)
                 .max(keep_running)
-                .clamp(0.0, p.reserve_usd_per_day)
+                .clamp(0.0, p.reserve_usd_per_day);
+            if cfg.pacing.is_some() {
+                // Never more than the pool at its cap could still spend today,
+                // so the last hours' dollars go to a pool that can use them.
+                held.min(f64::from(p.max_drones) * p.hourly_cost_usd * to_day_end)
+            } else {
+                held
+            }
         })
         .collect();
     let held_back: f64 = unspent_reserve.iter().sum();
@@ -2132,24 +2162,47 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 cfg.budget.drone_hours_per_month,
             );
             let reserve = cfg.budget.reserve_hours;
+            // Hours past midnight UTC are the next day's money: with pacing
+            // they are not held back, or the last of today's would go unspent.
+            let day_reserve = if cfg.pacing.is_some() {
+                reserve.min(to_day_end)
+            } else {
+                reserve
+            };
             while n > 0 {
-                let (reserved, reserved_usd) = (
-                    count_f64(planned_drones + n + reserved_slots) * reserve,
-                    (planned_rate + count_f64(n) * p.hourly_cost_usd + reserve_rate.unwrap_or(0.0))
-                        * reserve,
-                );
-                let within_usd = day_line(i).is_none_or(|cap| spent_usd.day + reserved_usd <= cap)
+                let drones = count_f64(planned_drones + n + reserved_slots);
+                let rate =
+                    planned_rate + count_f64(n) * p.hourly_cost_usd + reserve_rate.unwrap_or(0.0);
+                let (reserved, reserved_usd) = (drones * reserve, rate * reserve);
+                let within_usd = day_line(i)
+                    .is_none_or(|cap| spent_usd.day + rate * day_reserve <= cap)
                     && cfg
                         .budget
                         .max_estimated_usd_per_month
                         .is_none_or(|cap| spent_usd.month + reserved_usd <= cap);
-                if spent.day_hours + reserved <= day
+                if spent.day_hours + drones * day_reserve <= day
                     && spent.month_hours + reserved <= month
                     && within_usd
                 {
                     break;
                 }
                 n -= 1;
+            }
+            let affordable = n;
+            if let (Some(pacing), Some(line)) = (&cfg.pacing, day_line(i))
+                && p.trust != Trust::DeployOnly
+            {
+                let at = (day_end - 86_400, now);
+                let own_rate = count_f64(pool_live[i]) * p.hourly_cost_usd;
+                let paced = |n: usize| {
+                    let new = count_f64(n) * p.hourly_cost_usd;
+                    let own = pool_spent[i] + (own_rate + new) * to_day_end;
+                    own <= p.reserve_usd_per_day
+                        || pacing.covers(line, spent_usd.day, planned_rate + new, at)
+                };
+                while n > 0 && !paced(n) {
+                    n -= 1;
+                }
             }
             let pool_vms: Vec<&BurstVm> = live_vms
                 .iter()
@@ -2166,7 +2219,12 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 let zone = pick_zone(cfg.gce.zone_policy, &p.zones, &pool_vms, &zones, cooling);
                 zones.push(zone);
             }
-            if zones.is_empty() {
+            if zones.is_empty() && affordable > 0 {
+                (
+                    "paced",
+                    "keeping the rest of the day's budget for later hours".to_owned(),
+                )
+            } else if zones.is_empty() {
                 (
                     "no_headroom",
                     "no budget headroom for another drone".to_owned(),
