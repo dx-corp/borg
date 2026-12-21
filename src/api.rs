@@ -50,7 +50,6 @@ use crate::envcontract::{
     merge_blocked_classes,
 };
 use crate::health::{DroneHealth, HealthState};
-use crate::homeostasis::KeyReport;
 use crate::hostdiag::JobHostView;
 use crate::probe::Capacity;
 use crate::queen::RolloutView;
@@ -1145,13 +1144,11 @@ pub struct Status {
     pub pressure: Vec<ClassPressure>,
     /// Host failures look fleet-wide; automatic quarantine is paused.
     pub health_systemic: bool,
-    pub homeostasis: Vec<KeyReport>,
     pub profiles: Vec<crate::profile::ClassProfile>,
     /// Learned per-job memory reservations: what a new runner reserves, what
     /// the active leases hold against their class sizes, reserved against
     /// used memory over the last day, and the jobs furthest from their class.
     pub job_memory: crate::jobmem::JobMemoryView,
-    pub wake: crate::wake::WakeView,
     /// Build-box reclaim: bytes ever really deleted and the newest audit
     /// entries.
     pub reclaim: ReclaimSummary,
@@ -1371,9 +1368,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
             },
             last_seen_age_secs: age,
             expires_in_secs: match (fresh, age, cfg.drone_expiry.expiry_for(&d.name)) {
-                (false, Some(age), Some(after))
-                    if !cfg.wake.hosts.iter().any(|h| h.name == d.name) =>
-                {
+                (false, Some(age), Some(after)) => {
                     Some((after.max(cfg.drone_stale_secs) - age).max(0))
                 }
                 _ => None,
@@ -1593,10 +1588,8 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
         warm_floors: snap.warm_floors,
         pressure: snap.pressure,
         health_systemic: snap.health_systemic,
-        homeostasis: snap.homeostasis,
         profiles: snap.profiles,
         job_memory: snap.job_memory,
-        wake: snap.wake,
         // Disabled units show only `enabled: false`: old records are not
         // live state, and no unit is placed or served.
         units: if !cfg.units.enabled {
@@ -2511,34 +2504,6 @@ pub fn render_metrics(status: &Status) -> String {
             .collect(),
     );
     gauge(
-        "borg_warm_floor_dynamic",
-        "The warm-floor controller's own level per class and scope (0 when idle or off).",
-        status
-            .homeostasis
-            .iter()
-            .map(|r| {
-                (
-                    format!("class=\"{}\",scope=\"{}\"", r.class, scope_name(r.scope)),
-                    f64::from(r.level),
-                )
-            })
-            .collect(),
-    );
-    gauge(
-        "borg_warm_floor_changes_last_hour",
-        "Warm-floor controller changes in the last hour per class and scope.",
-        status
-            .homeostasis
-            .iter()
-            .map(|r| {
-                (
-                    format!("class=\"{}\",scope=\"{}\"", r.class, scope_name(r.scope)),
-                    f64::from(r.changes_last_hour),
-                )
-            })
-            .collect(),
-    );
-    gauge(
         "borg_drone_profile_speed",
         "Learned speed of a drone for a class against the fleet median (1 = fleet speed).",
         status
@@ -2622,34 +2587,6 @@ pub fn render_metrics(status: &Status) -> String {
         "borg_reclaim_last_run_timestamp_seconds",
         "Unix time of the drone's last reclaim cycle.",
         reclaim_rows(&|r| r.last_run_at.map(|t| t as f64)),
-    );
-    gauge(
-        "borg_wake_attempts_total",
-        "Wake-on-LAN packets sent per host since the queen started.",
-        status
-            .wake
-            .attempts
-            .iter()
-            .map(|(h, n)| {
-                #[allow(clippy::cast_precision_loss, reason = "counts far below 2^52")]
-                let v = *n as f64;
-                (format!("host=\"{}\"", label_value(h)), v)
-            })
-            .collect(),
-    );
-    gauge(
-        "borg_wake_unmet_seconds",
-        "How long demand for a class has stayed unmet (wake-on-LAN trigger).",
-        status
-            .wake
-            .unmet_secs
-            .iter()
-            .map(|(c, s)| {
-                #[allow(clippy::cast_precision_loss, reason = "durations far below 2^52")]
-                let v = *s as f64;
-                (format!("class=\"{c}\""), v)
-            })
-            .collect(),
     );
     gauge(
         "borg_units",

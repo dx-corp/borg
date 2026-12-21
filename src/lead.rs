@@ -37,7 +37,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::wake::BoxFuture;
+use crate::BoxFuture;
 
 /// The lease object as stored (JSON on the wire).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

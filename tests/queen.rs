@@ -846,62 +846,6 @@ async fn bids_gate_leases_on_published_pressure_and_expired_bids_are_ignored() {
 }
 
 #[tokio::test]
-async fn homeostasis_raises_warm_floors_under_sustained_queueing_and_stays_off_by_default() {
-    let cfg = json!({"drone_stale_secs": 100_000_000, "homeostasis": {
-        "enabled": true, "target_secs": 60, "raise_after_secs": 100, "cooldown_secs": 10,
-        "max_floor": {"light": 3}}});
-    let h = Harness::start(cfg).await;
-    let token = h.enroll("d1").await;
-    h.heartbeat(&token, &[]).await;
-    let base = OffsetDateTime::now_utc();
-    // One job queued for 5 minutes at the start: far over the 60s target.
-    h.queue_job(1, "borg-ci-light-pr", 300);
-
-    for secs in [0, 50, 100, 110, 220] {
-        h.queen
-            .tick(base + time::Duration::seconds(secs))
-            .await
-            .unwrap();
-    }
-    let status = h.status().await;
-    let light_pr = status["homeostasis"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["class"] == "light" && r["scope"] == "pr")
-        .unwrap();
-    assert_eq!(light_pr["level"], 2, "{light_pr}");
-    assert_eq!(light_pr["effective_floor"], 2);
-    // Two floors against one queued job: the second is an extra warm runner.
-    assert_eq!(h.state().mints.len(), 2);
-    let metrics = h.metrics().await;
-    assert!(
-        metrics.contains("borg_warm_floor_dynamic{class=\"light\",scope=\"pr\"} 2"),
-        "{metrics}"
-    );
-    assert!(metrics.contains("borg_warm_floor{class=\"light\",scope=\"pr\"} 2"));
-
-    // Off by default: the same load changes nothing.
-    let off = Harness::start(json!({"drone_stale_secs": 100_000_000})).await;
-    let t = off.enroll("d1").await;
-    off.heartbeat(&t, &[]).await;
-    off.queue_job(1, "borg-ci-light-pr", 300);
-    for secs in [0, 130, 260] {
-        off.queen
-            .tick(base + time::Duration::seconds(secs))
-            .await
-            .unwrap();
-    }
-    assert_eq!(off.state().mints.len(), 1);
-    assert!(
-        off.status().await["homeostasis"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[tokio::test]
 async fn reclaim_reports_are_audited_once_and_shown_in_status_and_metrics() {
     let h = Harness::start(json!({})).await;
     let token = h.enroll("devbox").await;

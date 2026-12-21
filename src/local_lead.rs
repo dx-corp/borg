@@ -12,11 +12,11 @@ use std::time::Duration;
 use sqlx::Row;
 use time::OffsetDateTime;
 
+use crate::BoxFuture;
 use crate::lead::{
     Generation, LeadSettings, Leader, LeaseRecord, LeaseStore, LeaseStoreError, Precondition, Role,
 };
 use crate::store::Store;
-use crate::wake::BoxFuture;
 
 pub struct LocalLeader {
     _guard: File,

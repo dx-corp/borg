@@ -836,7 +836,8 @@ pub struct Candidate {
     pub bid_score: i64,
     pub profile_score: i64,
     /// Current load: minus the drone's CPU pressure, plus its idle share for
-    /// medium and heavy work. See [`host_term`].
+    /// medium and heavy work; on a paid drone, its busy share instead. See
+    /// [`host_term`].
     #[serde(default)]
     pub(crate) host_score: i64,
     /// What the host costs: 0 for owned hardware, negative for a paid cloud
@@ -856,13 +857,24 @@ pub struct Candidate {
 /// as before. Together with the learned speed in the profile term, main heavy
 /// and medium work goes to fast, idle drones first and to slow or loaded ones
 /// only when nothing better has room.
+///
+/// A paid cloud drone scores the other way, by the share of its vCPUs in use:
+/// it bills by the hour whatever it runs, so work fills one before it opens
+/// the next, and the empty one can drain. Spread instead, the shared pool ran
+/// four to six 48-vCPU machines with one to three heavy jobs each, of about
+/// nine that fit, in many hours of 2026-12-18 to 12-21. CPU pressure still
+/// stops grants on a machine that is really saturated ([`AdmissionState`]).
 fn host_term(drone: &DroneState, free_vcpu: u32, class: Class, w: &ScoreWeights) -> i64 {
-    let pressure = i64::from(drone.admission_pressure_pm().unwrap_or(0).min(1000));
-    let idle = if class == Class::Light || drone.vcpu == 0 {
+    let free = if drone.vcpu == 0 {
         0
     } else {
         i64::from(free_vcpu.min(drone.vcpu)) * 1000 / i64::from(drone.vcpu)
     };
+    if drone.cost_permille > OWNED_COST_PERMILLE {
+        return w.paid_fill * (1000 - free) / 1000;
+    }
+    let pressure = i64::from(drone.admission_pressure_pm().unwrap_or(0).min(1000));
+    let idle = if class == Class::Light { 0 } else { free };
     -w.host_pressure * pressure + w.idle_share * idle / 1000
 }
 

@@ -117,41 +117,6 @@ async fn demand_is_split_into_what_non_borg_runners_will_take_and_what_borg_must
     assert!(m.contains("borg_queued_claimable_by_static{class=\"light\",scope=\"pr\"} 3"));
 }
 
-#[tokio::test]
-async fn wake_on_lan_ignores_demand_that_non_borg_runners_will_take() {
-    let cfg = json!({
-        "drone_stale_secs": 1_000_000,
-        "wake": {"enabled": true, "after_secs": 300, "hosts": [
-            {"name": "sleeper", "mac": "aa:bb:cc:00:00:01"}]}
-    });
-    let base = OffsetDateTime::now_utc();
-    let at = |s: i64| base + time::Duration::seconds(s);
-
-    // Three queued jobs, three idle static runners: nothing for borg to wake for.
-    let h = Harness::start(cfg.clone()).await;
-    for i in 0..3 {
-        h.queue_job(i, "borg-ci-light-pr", 10);
-        add_static(&h, 900 + i, "borg-ci-light-pr", false);
-    }
-    for s in [0, 310, 700] {
-        h.queen.tick(at(s)).await.unwrap();
-    }
-    assert!(h.wakes.0.lock().unwrap().is_empty());
-
-    // Two static runners for three jobs: one is borg's, and it wakes the host.
-    let h = Harness::start(cfg).await;
-    for i in 0..3 {
-        h.queue_job(i, "borg-ci-light-pr", 10);
-    }
-    for i in 0..2 {
-        add_static(&h, 900 + i, "borg-ci-light-pr", false);
-    }
-    for s in [0, 310] {
-        h.queen.tick(at(s)).await.unwrap();
-    }
-    assert_eq!(h.wakes.0.lock().unwrap().len(), 1);
-}
-
 fn events(s: &Value) -> Vec<(String, String)> {
     s["health_events"]
         .as_array()

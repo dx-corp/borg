@@ -13,10 +13,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::BoxFuture;
 use crate::gce::GoogleAccessTokenProvider;
 use crate::lead::{Generation, LeaseRecord, LeaseStore, LeaseStoreError, Precondition};
 use crate::secret::Secret;
-use crate::wake::BoxFuture;
 
 const GCS_API_BASE: &str = "https://storage.googleapis.com/";
 const METADATA_TOKEN_URL: &str =

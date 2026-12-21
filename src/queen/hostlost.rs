@@ -107,9 +107,9 @@ impl Queen {
             .await
     }
 
-    /// Remove drones silent past their `drone_expiry` window (never one named
-    /// in `wake.hosts`, never one that has not heartbeated yet) and log each
-    /// removal as a `drone_expired` health event.
+    /// Remove drones silent past their `drone_expiry` window (never one that
+    /// has not heartbeated yet) and log each removal as a `drone_expired`
+    /// health event.
     pub(super) async fn expire_drones(&self, now: i64, epoch: u64) -> Result<(), StoreError> {
         if !self.is_leader_epoch(epoch) {
             return Ok(());
@@ -129,9 +129,7 @@ impl Queen {
                 continue;
             };
             let silent = now - last;
-            if silent <= after.max(self.cfg.drone_stale_secs)
-                || self.cfg.wake.hosts.iter().any(|h| h.name == d.name)
-            {
+            if silent <= after.max(self.cfg.drone_stale_secs) {
                 continue;
             }
             // Removal deletes the drone's leases: note the jobs it was running first.

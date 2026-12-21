@@ -254,8 +254,8 @@ fn crc32c(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BoxFuture;
     use crate::secret::Secret;
-    use crate::wake::BoxFuture;
     use axum::{
         Router,
         body::Body,

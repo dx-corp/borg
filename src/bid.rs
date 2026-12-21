@@ -105,6 +105,11 @@ pub struct ScoreWeights {
     /// divided by 1000) for medium and heavy work: an idle host scores higher
     /// than one already running builds.
     pub(crate) idle_share: i64,
+    /// Applied to the share of a paid drone's vCPU budget in use (permille,
+    /// divided by 1000), in place of the two terms above: fill one paid
+    /// machine before using the next. Far below the cost term, so owned hosts
+    /// still come first.
+    pub(crate) paid_fill: i64,
 }
 
 impl Default for ScoreWeights {
@@ -118,6 +123,7 @@ impl Default for ScoreWeights {
             profile_reliability: 3,
             host_pressure: 1,
             idle_share: 250,
+            paid_fill: 1000,
         }
     }
 }

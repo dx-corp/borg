@@ -641,24 +641,7 @@ async fn delete_runner(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Records wake-on-LAN sends instead of using the network.
-#[derive(Default)]
-pub struct RecordingWake(pub Mutex<Vec<([u8; 6], Vec<std::net::SocketAddrV4>)>>);
-
-impl borg::wake::WakeSender for RecordingWake {
-    fn send<'a>(
-        &'a self,
-        mac: [u8; 6],
-        to: &'a [std::net::SocketAddrV4],
-    ) -> borg::wake::BoxFuture<'a, Result<Vec<std::net::SocketAddrV4>, String>> {
-        self.0.lock().unwrap().push((mac, to.to_vec()));
-        let sent = to.to_vec();
-        Box::pin(async move { Ok(sent) })
-    }
-}
-
 pub struct Harness {
-    pub wakes: Arc<RecordingWake>,
     pub mock: Shared,
     pub queen: Arc<Queen>,
     pub url: String,
@@ -680,7 +663,7 @@ pub struct MemoryLeaseStore {
 impl LeaseStore for MemoryLeaseStore {
     fn read(
         &self,
-    ) -> borg::wake::BoxFuture<'_, Result<Option<(LeaseRecord, Generation)>, LeaseStoreError>> {
+    ) -> borg::BoxFuture<'_, Result<Option<(LeaseRecord, Generation)>, LeaseStoreError>> {
         Box::pin(async move { Ok(self.value.lock().await.clone()) })
     }
 
@@ -688,7 +671,7 @@ impl LeaseStore for MemoryLeaseStore {
         &'a self,
         record: &'a LeaseRecord,
         expected: Precondition,
-    ) -> borg::wake::BoxFuture<'a, Result<Generation, LeaseStoreError>> {
+    ) -> borg::BoxFuture<'a, Result<Generation, LeaseStoreError>> {
         Box::pin(async move {
             let mut current = self.value.lock().await;
             let matches = match (&expected, current.as_ref()) {
@@ -751,8 +734,7 @@ impl Default for MemoryAuthorityStore {
 impl AuthorityObjectStore for MemoryAuthorityStore {
     fn read<'a>(
         &'a self,
-    ) -> borg::wake::BoxFuture<'a, Result<Option<(AuthoritySnapshot, Generation)>, AuthorityError>>
-    {
+    ) -> borg::BoxFuture<'a, Result<Option<(AuthoritySnapshot, Generation)>, AuthorityError>> {
         Box::pin(async move { Ok(self.value.lock().await.clone()) })
     }
 
@@ -760,7 +742,7 @@ impl AuthorityObjectStore for MemoryAuthorityStore {
         &'a self,
         snapshot: &'a AuthoritySnapshot,
         expected: Precondition,
-    ) -> borg::wake::BoxFuture<'a, Result<Generation, AuthorityError>> {
+    ) -> borg::BoxFuture<'a, Result<Generation, AuthorityError>> {
         Box::pin(async move {
             let mut current = self.value.lock().await;
             let matches = match (&expected, current.as_ref()) {
@@ -1052,16 +1034,13 @@ impl Harness {
                 )
                 .unwrap()
             });
-        let wakes = Arc::new(RecordingWake::default());
         // Started a little in the past so a heartbeat in the same second counts.
         let started_at = OffsetDateTime::now_utc().unix_timestamp() - 1;
         let build =
             tokio::task::spawn_blocking(move || borg::queen::QueenBuild::current(started_at))
                 .await
                 .unwrap();
-        let mut queen = Queen::new(cfg, store, github)
-            .with_wake_sender(wakes.clone())
-            .with_build(build);
+        let mut queen = Queen::new(cfg, store, github).with_build(build);
         if let Some(j) = janitor {
             queen = queen.with_janitor(j);
         }
@@ -1125,7 +1104,6 @@ impl Harness {
             .await
         });
         Self {
-            wakes,
             mock,
             queen,
             url,

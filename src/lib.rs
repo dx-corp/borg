@@ -32,7 +32,6 @@ pub mod gcp_secret_manager;
 pub mod gcs_store;
 pub mod github;
 pub mod health;
-pub mod homeostasis;
 pub mod hostdiag;
 pub mod hostlost;
 pub mod janitor;
@@ -61,4 +60,6 @@ pub mod unit_status;
 pub mod units;
 pub mod units_api;
 pub mod update;
-pub mod wake;
+
+/// A boxed future, for traits used as `dyn`.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
