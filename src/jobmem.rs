@@ -592,6 +592,7 @@ pub fn floored_reserve(
 pub const MISPAIR_SLACK_MIB: u64 = 2048;
 
 /// One queued job as [`mint_fits`] reads it.
+#[derive(Clone, Copy)]
 pub struct QueuedFit<'a> {
     pub scope: Scope,
     pub job: JobRef<'a>,

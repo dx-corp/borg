@@ -12,14 +12,12 @@ use crate::allocator::{AdmissionThresholds, WarmFloor, default_warm_floors};
 use crate::classes::{Class, Classes, ClassesError};
 use crate::envcontract::ContractSettings;
 use crate::health::HealthSettings;
-use crate::homeostasis::HomeostasisSettings;
 use crate::preempt::PreemptSettings;
 use crate::profile::ProfileSettings;
 use crate::rollout::RolloutSettings;
 use crate::schedule::WarmSchedule;
 use crate::tailnet::TailnetEnrollSettings;
 use crate::units::UnitSettings;
-use crate::wake::WakeSettings;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -324,7 +322,6 @@ impl PlacementSettings {
 /// A drone silent past `drone_stale_secs` is `stale`: it holds no
 /// schedulable capacity. One silent past its expiry is removed (token and
 /// lease records with it) and the removal is logged as a health event.
-/// Drones named in `wake.hosts` are never removed.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DroneExpirySettings {
@@ -670,10 +667,6 @@ pub struct QueenConfig {
     /// Absent (the default) disables `POST /v1/enroll`; see [`crate::tailnet`].
     #[serde(default)]
     pub tailnet_enroll: Option<TailnetEnrollSettings>,
-    /// Demand-responsive warm floors; off by default. See
-    /// [`crate::homeostasis`].
-    #[serde(default)]
-    pub homeostasis: HomeostasisSettings,
     /// The build environment contract checked before work is placed on a drone;
     /// off by default. See [`crate::envcontract`].
     #[serde(default)]
@@ -682,10 +675,6 @@ pub struct QueenConfig {
     /// [`crate::units`].
     #[serde(default)]
     pub units: UnitSettings,
-    /// Wake-on-LAN for sleeping hosts when demand goes unmet; off by default.
-    /// See [`crate::wake`].
-    #[serde(default)]
-    pub wake: WakeSettings,
     /// Gating of the rollout of `rollout_target_version`; see
     /// [`crate::rollout`]. Gated only when `previous_version` is set.
     #[serde(default)]
@@ -1009,14 +998,12 @@ impl QueenConfig {
         }
         self.env_contract.validate().map_err(ConfigError::Invalid)?;
         self.units.validate().map_err(ConfigError::Invalid)?;
-        self.wake.validate().map_err(ConfigError::Invalid)?;
         self.rollout.validate().map_err(ConfigError::Invalid)?;
         if let Some(m) = &self.lease_memory {
             m.validate().map_err(ConfigError::Invalid)?;
         }
         self.profiles.validate().map_err(ConfigError::Invalid)?;
         self.job_memory.validate().map_err(ConfigError::Invalid)?;
-        self.homeostasis.validate().map_err(ConfigError::Invalid)?;
         self.health.validate().map_err(ConfigError::Invalid)?;
         self.host_lost.validate().map_err(ConfigError::Invalid)?;
         if let Some(a) = &self.admission {

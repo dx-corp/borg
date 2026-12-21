@@ -36,4 +36,3 @@ mod run;
 mod tailnet;
 mod units;
 mod update;
-mod wake;

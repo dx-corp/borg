@@ -12,7 +12,6 @@ Configuration, scheduling, drone administration, and protocol details for
   - [Job telemetry](#job-telemetry)
   - [Per-job host diagnostics](#per-job-host-diagnostics)
   - [Drone bids and demand pressure](#drone-bids-and-demand-pressure)
-  - [Wake-on-LAN](#wake-on-lan)
   - [Build environment contract](#build-environment-contract)
   - [borg run](#borg-run)
   - [Work units (gate and hook runs)](#work-units-gate-and-hook-runs)
@@ -22,7 +21,6 @@ Configuration, scheduling, drone administration, and protocol details for
   - [Learned profiles](#learned-profiles)
   - [Learned job memory](#learned-job-memory)
   - [Owned hosts before burst](#owned-hosts-before-burst)
-  - [Warm-floor controller](#warm-floor-controller)
   - [Host health](#host-health)
   - [Tailnet enrollment](#tailnet-enrollment)
   - [Cloud burst drones](#cloud-burst-drones)
@@ -371,13 +369,6 @@ highest score wins; ties go to the tightest memory fit, then the drone name. A d
 treated as before (always eligible, neutral score); a drone that bids but not
 for a key declines that key. GitHub still chooses which queued job a runner
 takes: bids steer only which host receives a freshly minted runner.
-
-### Wake-on-LAN
-
-Optional (`wake` block, off by default). When demand for a class stays unmet for
-`after_secs`, the queen sends a magic packet to a listed host that can serve the
-class and whose drone is not fresh, rate limited per pass, per hour and per host.
-Targets are IPv4 addresses or `addr/len` networks. See `/status` `wake`.
 
 ### Build environment contract
 
@@ -1197,6 +1188,10 @@ is minted at 1.4 GiB; a heavy runner beside a 34 GiB publish is still minted
 near the publish's size. A pending runner keeps the size it was minted at,
 raised to that floor.
 
+A job with a `borg-disk-<N>g` or `borg-mem-<N>g` label goes only to a runner
+minted with that label, so it sizes only those. Runners without one are sized
+by the jobs without one.
+
 A job passed over is not starved: once it has waited 600 s
 (`SKIP_BOUND_SECS`), a pass that still cannot place it holds the drone with
 the most room among those it could run on (`reserved_for` in `/status`), and
@@ -1277,6 +1272,12 @@ idle terms, so a burst drone only gets work no owned host has room or admission
 for. The cost reorders eligible drones only: trust, admission, environment,
 owner caps and bid thresholds still decide who may take a lease.
 
+Among burst drones, medium, heavy and light work goes to the one with the
+largest share of its vCPUs in use that still has room, so one paid machine fills
+before the next is used and the empty one can drain. Owned hosts keep the
+opposite rule for medium and heavy work: the idle one first. CPU and memory
+admission still close a burst drone that is saturated.
+
 ```json
 "placement": {"dry_run": true, "burst_cost_permille": 5000}
 ```
@@ -1306,15 +1307,6 @@ did.
 `/explain` shows it with each candidate's terms, and `/status`
 `placement.placed` lists the newest decisions with their drone, reason and
 score.
-
-### Warm-floor controller
-
-Optional (`homeostasis.enabled`). A damped feedback loop raises the warm floor of
-a class and scope when queue latency stays above a target and idle room exists,
-and lowers it gradually when demand subsides, with hysteresis, per-key cooldowns,
-a step size, an hourly change limit and per-class ceilings. The clock schedule
-(`warm_schedule`) remains a minimum. State appears in `/status` and the
-`borg_warm_floor*` metrics.
 
 ### Host health
 
@@ -1349,9 +1341,9 @@ the queen config:
 `after_secs` (7 days by default) applies to every drone. `burst_after_secs`
 (30 minutes) applies to drones whose name starts with one of
 `burst_prefixes`; cloud burst drones delete themselves and never come back
-under the same token. 0 turns either expiry off. A drone named in
-`wake.hosts`, or one that has never sent a heartbeat, is never removed. A
-removed drone that comes back has to be enrolled again.
+under the same token. 0 turns either expiry off. A drone that has never sent a
+heartbeat is never removed. A removed drone that comes back has to be enrolled
+again.
 
 `/status` `capacity` shows, per class, `schedulable_slots` (what the alive,
 accepting drones could hold if empty) and `free_slots` next to `unmet_main`,

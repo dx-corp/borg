@@ -2179,9 +2179,15 @@ mod tests {
         let other = root
             .join("mono-ci/slots")
             .join(cache_slot_key(work_root, 1));
+        // Random bytes: `du` reports blocks on disk, and a compressing
+        // filesystem (ZFS lz4 on the on-prem drones) stores a run of one byte
+        // in almost none, so a constant fill read as under the cap there.
         let fill = |dir: &Path, kib: usize| {
+            use rand::RngCore;
+            let mut bytes = vec![0u8; kib * 1024];
+            rand::thread_rng().fill_bytes(&mut bytes);
             std::fs::create_dir_all(dir.join("debug/deps")).unwrap();
-            std::fs::write(dir.join("debug/deps/lib.rlib"), vec![7u8; kib * 1024]).unwrap();
+            std::fs::write(dir.join("debug/deps/lib.rlib"), bytes).unwrap();
         };
         let big = slot.join("cargo-target/2026-W50");
         let small = slot.join("cargo-target/2026-W50-merge-gate");

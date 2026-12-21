@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::Queen;
 use crate::allocator::{ClassIdle, DroneState, MintFits, MintMem};
-use crate::classes::{Class, mem_labels_mib};
+use crate::classes::{Class, is_resource_label, mem_labels_mib};
 use crate::github::{QueuedJob, WorkflowJob};
 use crate::jobmem::{
     ClassReserved, JobMemoryProfiles, JobMemoryView, JobRef, QueuedFit, bound_reserve,
@@ -17,14 +17,30 @@ use crate::store::{LeaseRow, LeaseStatus};
 use crate::telemetry::MAX_REPORT_ROWS;
 use crate::units::{Unit, UnitState};
 
+/// What the runners minted in one pass are sized by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct MintSizes {
+    /// What a runner minted now reserves, where not its class size.
+    pub(super) mint: MintMem,
+    /// The queued jobs each grant is sized for; see [`crate::allocator::MintFit`].
+    pub(super) fit: MintFits,
+}
+
 /// What one pass learned about job memory.
+///
+/// GitHub hands a job only to a runner that carries every label it names,
+/// and only a runner minted for a `borg-disk-<N>g` or `borg-mem-<N>g` job
+/// carries one. So a plain runner is sized by the jobs without such a label;
+/// one that carries it may be handed those too and is sized by every job.
+/// Until 2026-12-21 both were sized by every job: two queued shards labelled
+/// `borg-disk-72g`, known to need 61,952 MiB, had every plain heavy
+/// pull-request runner sized at 60 GiB, which one shared drone could hold,
+/// while 200 smaller heavy jobs queued.
 #[derive(Debug, Default)]
 pub(super) struct PassMemory {
-    /// What a runner minted now reserves, where under its class size.
-    mint: MintMem,
-    /// The queued jobs each grant is sized for; see [`crate::allocator::MintFit`].
-    fit: MintFits,
-    /// Whether `mint` and the lease reservations are in force.
+    plain: MintSizes,
+    labelled: MintSizes,
+    /// Whether the sizes and the lease reservations are in force.
     applied: bool,
     pub(super) view: JobMemoryView,
 }
@@ -33,7 +49,7 @@ impl PassMemory {
     /// The mint sizes this pass places by: empty unless applied.
     pub(super) fn applied_mint(&self) -> MintMem {
         if self.applied {
-            self.mint.clone()
+            self.plain.mint.clone()
         } else {
             MintMem::new()
         }
@@ -42,9 +58,19 @@ impl PassMemory {
     /// The queued jobs this pass sizes grants for: empty unless applied.
     pub(super) fn applied_fit(&self) -> MintFits {
         if self.applied {
-            self.fit.clone()
+            self.plain.fit.clone()
         } else {
             MintFits::new()
+        }
+    }
+
+    /// The sizes of a runner that carries a disk or memory label: empty
+    /// unless applied.
+    pub(super) fn applied_labelled(&self) -> MintSizes {
+        if self.applied {
+            self.labelled.clone()
+        } else {
+            MintSizes::default()
         }
     }
 }
@@ -431,25 +457,9 @@ impl Queen {
             return PassMemory::default();
         };
         let classes = &self.cfg.classes;
-        let mint = mint_mem(
-            &profiles,
-            classes,
-            queued.iter().filter_map(|j| {
-                let (class, scope) = j.labels.iter().find_map(|l| classes.parse_label(l))?;
-                let job = JobRef {
-                    repo: &j.repo,
-                    workflow_id: j.workflow_id,
-                    job_name: &j.name,
-                    class,
-                };
-                Some((scope, job))
-            }),
-        );
-        let fit = mint_fits(
-            &profiles,
-            classes,
-            |class| self.limit_mib(class),
-            queued.iter().filter_map(|j| {
+        let queued: Vec<(bool, QueuedFit<'_>)> = queued
+            .iter()
+            .filter_map(|j| {
                 let (class, scope) = j.labels.iter().find_map(|l| classes.parse_label(l))?;
                 let job = JobRef {
                     repo: &j.repo,
@@ -459,13 +469,28 @@ impl Queen {
                 };
                 let age = now.saturating_sub(j.created_at.unix_timestamp());
                 let age_secs = u64::try_from(age).unwrap_or(0);
-                Some(QueuedFit {
+                let labelled = j.labels.iter().any(|l| is_resource_label(l));
+                let fit = QueuedFit {
                     scope,
                     job,
                     age_secs,
-                })
-            }),
-        );
+                };
+                Some((labelled, fit))
+            })
+            .collect();
+        let sizes = |labelled: bool| {
+            let takes = || {
+                queued
+                    .iter()
+                    .filter(move |(l, _)| labelled || !l)
+                    .map(|&(_, q)| q)
+            };
+            MintSizes {
+                mint: mint_mem(&profiles, classes, takes().map(|q| (q.scope, q.job))),
+                fit: mint_fits(&profiles, classes, |class| self.limit_mib(class), takes()),
+            }
+        };
+        let (plain, labelled) = (sizes(false), sizes(true));
         // Per runner, the job in progress on it: repository, workflow, name.
         let running: HashMap<&str, (&str, Option<u64>, &str)> = observed
             .iter()
@@ -503,8 +528,13 @@ impl Queen {
                 ),
                 (None, LeaseStatus::Pending) => {
                     let key = (lease.class, lease.scope);
-                    let cover = mint.get(&key).copied();
-                    match fit.get(&key) {
+                    let sizes = if lease.labels.iter().any(|l| is_resource_label(l)) {
+                        &labelled
+                    } else {
+                        &plain
+                    };
+                    let cover = sizes.mint.get(&key).copied();
+                    match sizes.fit.get(&key) {
                         Some(f) => {
                             let held = lease.reserve_mib.unwrap_or(class_mem);
                             let mib = held.max(f.floor_mib).min(cover.unwrap_or(class_mem));
@@ -537,9 +567,14 @@ impl Queen {
             e.learned_mib = e.learned_mib.saturating_add(reserved.unwrap_or(class_mem));
         }
         PassMemory {
-            view: JobMemoryView::of(settings, &profiles, &mint, by_class.into_values().collect()),
-            mint,
-            fit,
+            view: JobMemoryView::of(
+                settings,
+                &profiles,
+                &plain.mint,
+                by_class.into_values().collect(),
+            ),
+            plain,
+            labelled,
             applied,
         }
     }

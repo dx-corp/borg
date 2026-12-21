@@ -13,7 +13,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -41,7 +40,6 @@ use crate::explain::{MAX_HISTORY, PlacementKind, PlacementOutcome, PlacementReco
 use crate::gce::GceClient;
 use crate::github::{GithubClient, GithubError, QueuedJob, Runner, WorkflowJob};
 use crate::health::{DroneHealth, DroneInfo, Outcome, OutcomeKind, evaluate};
-use crate::homeostasis::{Controller, KeyInput, KeyReport};
 use crate::hostlost::HostLostRerunner;
 use crate::janitor::Janitor;
 use crate::jobmem::JobMemoryView;
@@ -57,7 +55,6 @@ use crate::store::{DroneRow, LeaseRow, LeaseStatus, PreemptionRow, Store, StoreE
 use crate::tailnet::TailnetEnroll;
 use crate::telemetry::{Conclusion, FailureClass, MAX_REPORT_ROWS, TelemetryRow};
 use crate::units::{Unit, UnitState};
-use crate::wake::{UdpWakeSender, WakePlanner, WakeSender, WakeView, parse_mac};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueenError {
@@ -87,15 +84,12 @@ pub struct Snapshot {
     pub idle: Vec<ClassIdle>,
     /// CPU-pressure admission per fresh drone from the last pass.
     pub admission: Vec<DroneAdmission>,
-    /// Warm-floor controller state per key (empty when off).
-    pub homeostasis: Vec<KeyReport>,
     /// Learned per-drone, per-class profiles (empty when off).
     pub profiles: Vec<ClassProfile>,
     /// Learned per-job memory reservations at the last pass.
     pub job_memory: JobMemoryView,
     /// The gated rollout after the last pass; `None` when not gated.
     pub rollout: Option<RolloutView>,
-    pub wake: WakeView,
     /// Non-borg online runners by label, from the last pass.
     pub static_runners: BTreeMap<String, StaticRunners>,
     /// Non-borg runners GitHub reports offline, with how long this queen has
@@ -280,18 +274,15 @@ pub struct Queen {
     host_lost: Option<HostLostRerunner>,
     tailnet: Option<TailnetEnroll>,
     mirror_auth: Option<MirrorAuth>,
-    homeostasis: std::sync::Mutex<Controller>,
     profile_cache: std::sync::Mutex<Option<(i64, Vec<ClassProfile>)>>,
     /// Learned per-job memory, between refreshes; see [`crate::jobmem`].
     job_memory_cache: std::sync::Mutex<crate::jobmem::Cached>,
     runs_seen: std::sync::Mutex<job_memory::RunsSeen>,
-    wake: std::sync::Mutex<WakePlanner>,
     unit_joins: AtomicU64,
     unit_receipts: AtomicU64,
     units_superseded: AtomicU64,
     /// Transient round-robin cursor; authoritative work stays in the store.
     unit_cursor: std::sync::Mutex<BTreeMap<Scope, String>>,
-    wake_sender: Arc<dyn WakeSender>,
     tick_lock: tokio::sync::Mutex<()>,
     /// The running tick's `now` and start instant (see `tick_clock`).
     tick_started: std::sync::Mutex<Option<(i64, std::time::Instant)>>,
@@ -423,16 +414,13 @@ impl Queen {
             host_lost: None,
             tailnet: None,
             mirror_auth: None,
-            homeostasis: std::sync::Mutex::new(Controller::new()),
             profile_cache: std::sync::Mutex::new(None),
             job_memory_cache: std::sync::Mutex::new(None),
             runs_seen: std::sync::Mutex::default(),
-            wake: std::sync::Mutex::new(WakePlanner::new()),
             unit_joins: AtomicU64::new(0),
             unit_receipts: AtomicU64::new(0),
             units_superseded: AtomicU64::new(0),
             unit_cursor: std::sync::Mutex::new(BTreeMap::new()),
-            wake_sender: Arc::new(UdpWakeSender),
             tick_lock: tokio::sync::Mutex::new(()),
             tick_started: std::sync::Mutex::new(None),
             watch: std::sync::Mutex::new(FleetWatch::default()),
@@ -538,13 +526,6 @@ impl Queen {
 
     pub fn mirror_auth(&self) -> Option<&MirrorAuth> {
         self.mirror_auth.as_ref()
-    }
-
-    /// Replace how magic packets are sent (tests use a recording fake).
-    #[must_use]
-    pub fn with_wake_sender(mut self, sender: Arc<dyn WakeSender>) -> Self {
-        self.wake_sender = sender;
-        self
     }
 
     pub fn count_unit_join(&self) {
@@ -827,7 +808,7 @@ impl Queen {
             .as_ref()
             .map(crate::burst::BurstSettings::pool_labels)
             .unwrap_or_default();
-        let (demand, queue_ages, pinned_groups) = pinned::split_demand(
+        let (demand, queue_ages, mut pinned_groups) = pinned::split_demand(
             &jobs,
             &self.cfg.classes,
             &extra_labels,
@@ -841,16 +822,16 @@ impl Queen {
         let job_memory = self
             .size_leases(now_ts, &mut active, &observed, &jobs, &drones)
             .await;
+        pinned::size_labelled(&mut pinned_groups, &job_memory.applied_labelled());
         if let Err(e) = self.advance_units(now_ts, &fresh_names).await {
             tracing::warn!("unit pass failed: {e}");
         }
         let unit_leases = self.unit_leases().await;
         let leases = placed(&active, &withheld, &drones, &unit_leases);
-        let schedule_floors = self
+        let warm_floors = self
             .cfg
             .warm_schedule
             .effective_floors(&self.cfg.warm_floors, now);
-        let (warm_floors, homeostasis) = self.regulate(now_ts, &schedule_floors, &queue);
         let placement_drones = drones.clone();
         let mut placement_leases = leases.clone();
         let preempt_ages = queue_ages.clone();
@@ -998,8 +979,8 @@ impl Queen {
         }
         let unit_leases = self.unit_leases().await;
         placement_leases = placed(&active, &withheld, &placement_drones, &unit_leases);
-        // Demand that idle non-borg runners will take is not borg's to wake
-        // hosts for.
+        // Demand that idle non-borg runners will take is not borg's to add
+        // capacity for.
         let unmet_placeable = placeable_unmet(&allocation.unmet, &statics, &self.cfg.classes);
         // Units still queued after both placement rounds are demand too. Burst
         // used to see runner jobs only, so a window approved for agent gates
@@ -1012,7 +993,6 @@ impl Queen {
             }
         };
         let burst_unmet = with_unit_demand(&unmet_placeable, &queued_units);
-        let wake = self.wake_pass(now_ts, &unmet_placeable, &fresh_names).await;
         // `allocation.idle` is the room before this pass's grants. The jobs
         // still unmet compete only for what those grants left, so the capacity
         // alarm and burst judge room after placement; otherwise a pass that
@@ -1345,10 +1325,8 @@ impl Queen {
             s.pressure = allocation.pressure.clone();
             s.idle = idle_after;
             s.admission = allocation.admission.clone();
-            s.homeostasis = homeostasis;
             s.profiles = profiles;
             s.job_memory = job_memory.view;
-            s.wake = wake;
             s.static_runners = statics;
             s.static_offline = static_offline;
             s.start_standby = start_standby;
@@ -1998,41 +1976,6 @@ impl Queen {
         Ok(placed)
     }
 
-    /// Send wake-on-LAN packets for demand that has stayed unmet.
-    async fn wake_pass(&self, now: i64, unmet: &[Unmet], fresh: &BTreeSet<String>) -> WakeView {
-        let settings = &self.cfg.wake;
-        let classes: BTreeSet<Class> = unmet
-            .iter()
-            .filter(|u| u.count > 0)
-            .map(|u| u.class)
-            .collect();
-        let awake: BTreeSet<&str> = fresh.iter().map(String::as_str).collect();
-        let decisions = self
-            .wake
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .step(now, settings, &classes, &awake);
-        for (i, event) in decisions {
-            let host = &settings.hosts[i];
-            let Some(mac) = parse_mac(&host.mac) else {
-                continue;
-            };
-            match self.wake_sender.send(mac, &settings.destinations()).await {
-                Ok(sent) => tracing::warn!(
-                    "wake: sent a magic packet for {} ({}) to {} destination(s)",
-                    host.name,
-                    event.reason,
-                    sent.len()
-                ),
-                Err(e) => tracing::warn!("wake: sending to {} failed: {e}", host.name),
-            }
-        }
-        self.wake
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .view(now, settings.enabled)
-    }
-
     /// Fill the existing telemetry owner from GitHub's job records. The durable
     /// binding is needed because a workflow can finish between queue polls; a
     /// transient cache would lose that final outcome on a queen restart.
@@ -2194,68 +2137,6 @@ impl Queen {
                 cached.map(|(_, p)| p).unwrap_or_default()
             }
         }
-    }
-
-    /// Run the warm-floor controller: the schedule's floors plus the dynamic
-    /// level per key. With homeostasis off this is the schedule unchanged.
-    fn regulate(
-        &self,
-        now: i64,
-        schedule: &[WarmFloor],
-        queue: &[QueueEntry],
-    ) -> (Vec<WarmFloor>, Vec<KeyReport>) {
-        let settings = &self.cfg.homeostasis;
-        if !settings.enabled {
-            return (schedule.to_vec(), Vec::new());
-        }
-        let idle = self.snapshot().idle;
-        let mut inputs = Vec::new();
-        for class in Class::ALL {
-            for scope in Scope::ALL {
-                let entry = queue.iter().find(|q| q.class == class && q.scope == scope);
-                inputs.push(KeyInput {
-                    class,
-                    scope,
-                    latency_secs: entry.map_or(0, |q| q.oldest_age_secs),
-                    queued: entry.map_or(0, |q| q.queued),
-                    schedule_floor: schedule
-                        .iter()
-                        .filter(|f| f.class == class && f.scope == scope)
-                        .map(|f| f.count)
-                        .max()
-                        .unwrap_or(0),
-                    idle_slots: idle
-                        .iter()
-                        .find(|i| i.class == class)
-                        .map_or(0, |i| i.idle_slots),
-                });
-            }
-        }
-        let reports = self
-            .homeostasis
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .step(now, settings, &inputs);
-        for r in reports.iter().filter(|r| r.last_change_at == Some(now)) {
-            tracing::info!(
-                "homeostasis: {} {} warm floor now {} (latency {}s, target {}s)",
-                r.class,
-                format!("{:?}", r.scope).to_lowercase(),
-                r.effective_floor,
-                r.latency_secs,
-                settings.target_secs
-            );
-        }
-        let floors = reports
-            .iter()
-            .filter(|r| r.effective_floor > 0)
-            .map(|r| WarmFloor {
-                class: r.class,
-                scope: r.scope,
-                count: r.effective_floor,
-            })
-            .collect();
-        (floors, reports)
     }
 
     /// Evaluate host health from recent telemetry and apply the automatic

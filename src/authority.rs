@@ -6,10 +6,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::BoxFuture;
 use crate::gcs_store::{GcsError, GcsObjectStore};
 use crate::lead::{Generation, Precondition};
 use crate::store::{AuthorityData, Store};
-use crate::wake::BoxFuture;
 
 pub(crate) const AUTHORITY_SCHEMA_VERSION: u32 = 1;
 const AUTHORITY_OBJECT: &str = "queen-authority.json";

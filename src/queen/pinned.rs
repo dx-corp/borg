@@ -90,6 +90,10 @@ pub(super) fn place<Q, F>(
         let (_, demand, ages, _) = summarize(&group.jobs);
         let mut sub = input.clone();
         sub.drones.retain(|d| group.drones.contains(&d.id));
+        if let Some(sizes) = &group.sizes {
+            sub.mint_mem_mib.clone_from(&sizes.mint);
+            sub.mint_fit.clone_from(&sizes.fit);
+        }
         let disk_need = group.disk_gib.map(|gib| gib << 10);
         let mem_need = group.mem_gib.map(|gib| gib << 10);
         // Only an idle runner minted for this disk and memory floor carries
@@ -357,6 +361,7 @@ pub(super) fn split(
             disk_labels: disk_labels.clone(),
             mem_gib,
             mem_labels: mem_labels.clone(),
+            sizes: None,
             jobs: Vec::new(),
         });
         group.jobs.push(job.clone());
@@ -384,7 +389,22 @@ pub(super) struct PinnedGroup {
     /// The memory labels the group's jobs carry, lower case; their runners
     /// carry every one.
     pub(super) mem_labels: BTreeSet<String>,
+    /// What the group's runners are sized by when they carry a disk or
+    /// memory label ([`size_labelled`]); `None` sizes them as any other.
+    pub(super) sizes: Option<super::job_memory::MintSizes>,
     pub(super) jobs: Vec<QueuedJob>,
+}
+
+/// Size the runners of each group with a disk or memory label by `sizes`.
+pub(super) fn size_labelled(
+    groups: &mut BTreeMap<PinKey, PinnedGroup>,
+    sizes: &super::job_memory::MintSizes,
+) {
+    for group in groups.values_mut() {
+        if group.disk_gib.is_some() || group.mem_gib.is_some() {
+            group.sizes = Some(sizes.clone());
+        }
+    }
 }
 
 /// Size every grant of `input` at least `need_mib`: the mint size of each

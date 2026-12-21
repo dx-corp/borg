@@ -6,6 +6,7 @@ mod deploy_turns;
 mod disk_reserve;
 mod job_memory;
 mod mint_fit;
+mod paid_fill;
 mod reservations;
 mod scope_idle;
 mod single_heavy_slot;

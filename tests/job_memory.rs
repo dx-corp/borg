@@ -41,6 +41,11 @@ async fn fleet(extra: Value, job: &str) -> (Harness, String) {
 /// one it is a lease from before workflows were recorded, known only by the
 /// job name in its telemetry.
 async fn ran(h: &Harness, workflow: Option<u64>, job: &str, n: u64) {
+    ran_at(h, workflow, job, n, 1000).await;
+}
+
+/// [`ran`], peaking at `peak_mib`.
+async fn ran_at(h: &Harness, workflow: Option<u64>, job: &str, n: u64, peak_mib: u64) {
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let store = h.queen.store();
     for i in 0..n {
@@ -55,7 +60,7 @@ async fn ran(h: &Harness, workflow: Option<u64>, job: &str, n: u64) {
         let result = LeaseResult {
             exit_code: 0,
             duration_secs: 300,
-            peak_rss_mib: Some(1000),
+            peak_rss_mib: Some(peak_mib),
             oom_killed: false,
         };
         store
@@ -671,4 +676,93 @@ async fn a_kill_reported_after_the_queen_ended_the_lease_still_sizes_its_retry()
     assert_ne!(retry["lease_id"], lease["lease_id"]);
     assert!(retry.get("reserve_mem_mib").is_none(), "{retry}");
     assert_eq!(h.status().await["job_memory"]["jobs"][0]["oom_kills"], 1);
+}
+
+#[tokio::test]
+async fn a_job_only_a_labelled_runner_can_take_does_not_size_plain_runners() {
+    // 2026-12-21: two queued shards labelled `borg-disk-72g`, known to need
+    // 61,952 MiB, had every plain heavy pull-request runner sized for them,
+    // though GitHub hands them only to a runner that carries the label. No
+    // drone had the room, and 200 smaller heavy jobs queued beside idle
+    // machines.
+    let (h, token) = fleet(json!({}), "lint").await;
+    ran_at(&h, Some(WORKFLOW), "shard", 6, 16_000).await;
+    // The most the shard can use under a medium lease's memory limit (12 GiB
+    // and a half), less the 2 GiB a runner may be sized under it.
+    let shard_mib = medium_mib() * 3 / 2 - 2048;
+    let mut shard = queued(1, "shard");
+    shard["labels"] = json!(["borg-ci-medium", "borg-disk-20g"]);
+    let mut jobs: Vec<Value> = (2..=4).map(|id| queued(id, "lint")).collect();
+    jobs.push(shard);
+    set_jobs(&h, jobs);
+    h.tick().await;
+    let mut leases = h.leases(&token, &[]).await;
+    assert_eq!(leases.len(), 4, "the shard and every lint job: {leases:?}");
+    let labelled = |l: &Value| {
+        l["labels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("borg-disk-20g"))
+    };
+    leases.sort_by_key(|l| !labelled(l));
+    // Only the labelled runner may be handed the shard, and is sized for it.
+    assert!(labelled(&leases[0]) && !leases[1..].iter().any(labelled));
+    assert_eq!(leases[0]["reserve_mem_mib"], shard_mib);
+    for lease in &leases[1..] {
+        assert_eq!(lease["reserve_mem_mib"], LEARNED_MIB);
+    }
+    assert_eq!(main_mint(&h.status().await), Some(LEARNED_MIB));
+
+    // No runner has taken a job yet: the next pass changes neither size.
+    h.tick().await;
+    let ids: Vec<&str> = leases
+        .iter()
+        .map(|l| l["lease_id"].as_str().unwrap())
+        .collect();
+    let resp = beat(&h, &token, &ids).await;
+    assert_eq!(reserve_of(&resp, ids[0]), Some(Some(shard_mib)));
+    for id in &ids[1..] {
+        assert_eq!(reserve_of(&resp, id), Some(Some(LEARNED_MIB)));
+    }
+}
+
+#[tokio::test]
+async fn a_job_only_a_labelled_runner_can_take_holds_no_drone_for_plain_runners() {
+    // 2026-12-21: build-heavy-1 stood held for the labelled shard above once
+    // it had waited 600 s, for a plain runner that could never be handed it.
+    let (h, token) = fleet(json!({}), "lint").await;
+    ran_at(&h, Some(WORKFLOW), "shard", 6, 16_000).await;
+    set_jobs(&h, vec![queued(11, "mystery"), queued(12, "mystery")]);
+    h.tick().await;
+    let leases = h.leases(&token, &[]).await;
+    assert_eq!(
+        leases.len(),
+        2,
+        "two medium leases by class size: {leases:?}"
+    );
+    let ids: Vec<&str> = leases
+        .iter()
+        .map(|l| l["lease_id"].as_str().unwrap())
+        .collect();
+    beat(&h, &token, &ids).await;
+    // 4 GiB is left: room for `lint`, not for the shard, which waited longest
+    // and asks for more disk than the drone has.
+    let mut shard = queued(1, "shard");
+    shard["labels"] = json!(["borg-ci-medium", "borg-disk-500g"]);
+    shard["created_at"] = json!(
+        (OffsetDateTime::now_utc() - time::Duration::seconds(900))
+            .format(&Rfc3339)
+            .unwrap()
+    );
+    let jobs = vec![
+        running(11, "mystery", &leases[0], &h),
+        running(12, "mystery", &leases[1], &h),
+        shard,
+        queued(2, "lint"),
+    ];
+    set_jobs(&h, jobs);
+    h.tick().await;
+    let status = h.status().await;
+    assert_eq!(status["reserved_for"], json!([]), "{}", status["unmet"]);
+    assert_eq!(h.state().mints.len(), 3, "the lint job got a runner");
 }
