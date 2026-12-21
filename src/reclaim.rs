@@ -25,16 +25,16 @@
 //! When it runs:
 //! * **Pressure.** Disk usage at or above `high_water_pct` starts reclaiming;
 //!   it frees the oldest eligible items first until usage is projected at or
-//!   below `low_water_pct`. An item is eligible once it has been untouched for
-//!   `min_age_secs` (6 hours). At or above `critical_pct` the age drops to
-//!   `critical_min_age_secs`. A build-cache slot is regenerable and its use is
-//!   recorded by the drone, so under pressure it is eligible after
-//!   `critical_min_age_secs` and when critical at any age: slots go least
-//!   recently used first until free space is back at the target, so the disk
-//!   never fills while admission still works. A slot a live lease holds is
-//!   busy and never goes (`ReclaimHost::probe`); the cargo targets inside
-//!   it are busy only while a process uses them, and otherwise go by their
-//!   own ages.
+//!   below `low_water_pct`. Clean worktrees, stopped Docker containers and
+//!   dangling volumes use `min_age_secs` (6 hours); regenerable filesystem
+//!   caches, targets, Docker images and build cache use
+//!   `regenerable_min_age_secs` (0 by default). At or above `critical_pct`,
+//!   non-regenerable candidates use `critical_min_age_secs` (1 hour by
+//!   default); cache slots have no age wait.
+//!   Slots go least recently used first until free space is back at the target.
+//!   Running CI containers keep their separate max-age policy. A slot a live
+//!   lease holds is busy and never goes (`ReclaimHost::probe`); cargo targets
+//!   inside it are busy only while a process uses them.
 //! * **Cap.** `cache_slot_cap_gib` (0: none) bounds the slots of one cache
 //!   (`<cache_root>/<namespace>`) together; above it the least recently used
 //!   slots go in any mode.
@@ -144,6 +144,21 @@ impl Kind {
         }
     }
 
+    pub(crate) fn is_regenerable(self) -> bool {
+        matches!(
+            self,
+            Self::CacheDir
+                | Self::CacheSlot
+                | Self::CargoIncremental
+                | Self::CargoTarget
+                | Self::RunnerToolCache
+                | Self::RunnerUserCache
+                | Self::TmpEntry
+                | Self::DockerImage
+                | Self::DockerBuildCache
+        )
+    }
+
     /// Kinds every queen understands. Records of other kinds travel in
     /// [`ReclaimStats::recent_ext`], which a queen built before they existed
     /// ignores instead of rejecting the whole heartbeat.
@@ -179,11 +194,17 @@ pub struct ReclaimSettings {
     pub high_water_pct: u8,
     /// Reclaim until usage is projected at or below this (percent).
     pub low_water_pct: u8,
-    /// At or above this usage the minimum age drops to
+    /// At or above this usage non-regenerable candidates use
     /// `critical_min_age_secs`.
     pub critical_pct: u8,
+    /// Minimum pressure age for worktrees and stateful Docker items.
     pub min_age_secs: u64,
+    /// Minimum age for non-regenerable candidates at critical pressure.
+    /// Defaults to 1 hour.
     pub critical_min_age_secs: u64,
+    /// Minimum age for regenerable filesystem and Docker artifacts under
+    /// pressure and at critical pressure. Defaults to 0.
+    pub regenerable_min_age_secs: u64,
     /// Below high water, remove items untouched this long; 0 = never.
     pub idle_max_age_secs: u64,
     /// At most this many deletions per cycle.
@@ -229,9 +250,11 @@ pub struct ReclaimSettings {
 /// volume someone made on purpose. Nothing uses `-f` or `system prune`.
 ///
 /// Ages: below high water each kind goes once it is older than its
-/// `*_max_age_secs` (0 = never by age alone); under pressure the shared
-/// `min_age_secs`, when critical `critical_min_age_secs`, whichever is
-/// younger.
+/// `*_max_age_secs` (0 = never by age alone); under pressure images and build
+/// cache use `regenerable_min_age_secs`, while stopped containers and volumes
+/// use `min_age_secs`. Critical mode uses the regenerable age for images and
+/// build cache, and `critical_min_age_secs` for stopped containers and
+/// volumes; running CI containers keep their separate max-age policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DockerReclaimSettings {
@@ -276,13 +299,14 @@ impl DockerReclaimSettings {
     /// `None`: nothing of that kind is eligible in this mode.
     pub(crate) fn min_age(
         &self,
-        s: &ReclaimSettings,
         mode: Mode,
         hygiene_secs: u64,
+        pressure_min_age_secs: u64,
+        critical_min_age_secs: u64,
     ) -> Option<u64> {
         let by_mode = match mode {
-            Mode::Critical => Some(s.critical_min_age_secs),
-            Mode::Pressure => Some(s.min_age_secs),
+            Mode::Critical => Some(critical_min_age_secs),
+            Mode::Pressure => Some(pressure_min_age_secs),
             Mode::Hygiene | Mode::Idle => None,
         };
         let hygiene = (hygiene_secs > 0).then_some(hygiene_secs);
@@ -308,6 +332,7 @@ impl Default for ReclaimSettings {
             critical_pct: 95,
             min_age_secs: 6 * 3600,
             critical_min_age_secs: 3600,
+            regenerable_min_age_secs: 0,
             idle_max_age_secs: 7 * 24 * 3600,
             max_deletions_per_cycle: 50,
             interval_secs: 600,
@@ -350,7 +375,7 @@ impl ReclaimSettings {
             dry_run: true,
             ..Self::default()
         };
-        *self == off || *self == off.with_previous_thresholds()
+        *self == off || *self == off.clone().with_previous_thresholds()
     }
 
     /// These settings with the thresholds every drone was installed with
@@ -363,11 +388,9 @@ impl ReclaimSettings {
         }
     }
 
-    /// The installer serializes the whole block, so a drone installed before
-    /// the defaults moved to 75/60 keeps 85/70 on disk. A block equal to that
-    /// old installer default was never chosen by anyone: it becomes today's
-    /// default. Any other block (a host's own policy, such as dev-desktop's
-    /// dry run with its roots) is kept as written.
+    /// The installer serializes the whole block, so older drones keep their
+    /// prior default thresholds on disk. Exact previous defaults become
+    /// today's defaults; any customized host policy is kept.
     pub(crate) fn upgraded(self) -> Self {
         if self == Self::default().with_previous_thresholds() {
             Self::default()
@@ -765,9 +788,10 @@ pub fn order(
 
 /// The minimum idle age for a candidate of `kind` in `mode`; `None` when
 /// nothing of that kind is eligible. A build-cache slot is regenerable and
-/// its last use is recorded, so under pressure it waits only the critical
-/// age and when critical none: the least recently used slots go until free
-/// space is back at the target, before admission fails for want of disk.
+/// its last use is recorded, so regenerable caches use their own age under
+/// pressure and critical pressure. Clean worktrees keep the normal pressure
+/// age; critical mode applies its age to non-regenerable candidates. Cache
+/// slots have no age wait in critical mode.
 fn min_age_for(s: &ReclaimSettings, mode: Mode, kind: Kind) -> Option<u64> {
     match (mode, kind) {
         (Mode::Idle, _) => None,
@@ -777,7 +801,9 @@ fn min_age_for(s: &ReclaimSettings, mode: Mode, kind: Kind) -> Option<u64> {
             (s.runner_diag_max_age_secs > 0).then_some(s.runner_diag_max_age_secs)
         }
         (Mode::Critical, Kind::CacheSlot) => Some(0),
-        (Mode::Pressure, Kind::CacheSlot) => Some(s.critical_min_age_secs),
+        (Mode::Pressure | Mode::Critical, kind) if kind.is_regenerable() => {
+            Some(s.regenerable_min_age_secs)
+        }
         (Mode::Critical, _) => Some(s.critical_min_age_secs),
         (Mode::Pressure, _) => Some(s.min_age_secs),
         (Mode::Hygiene, Kind::TmpEntry) => (s.tmp_max_age_secs > 0).then_some(s.tmp_max_age_secs),
@@ -1175,14 +1201,34 @@ mod tests {
     }
 
     #[test]
-    fn installer_default_blocks_from_before_75_60_move_to_the_new_defaults() {
+    fn installer_default_blocks_from_before_default_changes_are_upgraded() {
         // Literal: what installs wrote while the defaults were 85/70.
-        let old_installed = ReclaimSettings {
+        let old_installed_without_age_field = ReclaimSettings {
             high_water_pct: 85,
             low_water_pct: 70,
             ..ReclaimSettings::default()
         };
+        assert_eq!(
+            old_installed_without_age_field.upgraded(),
+            ReclaimSettings::default()
+        );
+        let old_installed = ReclaimSettings {
+            high_water_pct: 85,
+            low_water_pct: 70,
+            critical_min_age_secs: 3600,
+            ..ReclaimSettings::default()
+        };
         assert_eq!(old_installed.clone().upgraded(), ReclaimSettings::default());
+        let one_hour_critical_age: ReclaimSettings = serde_json::from_value(serde_json::json!({
+            "critical_min_age_secs": 3600
+        }))
+        .unwrap();
+        assert_eq!(one_hour_critical_age.critical_min_age_secs, 3600);
+        assert_eq!(one_hour_critical_age.regenerable_min_age_secs, 0);
+        assert_eq!(
+            one_hour_critical_age.clone().upgraded(),
+            one_hour_critical_age
+        );
         let old_disabled = ReclaimSettings {
             enabled: false,
             dry_run: true,
@@ -1222,12 +1268,33 @@ mod tests {
             .iter()
             .map(|p| p.display().to_string())
             .collect();
-        // Incremental first, then target dirs oldest first; stops at 20 GiB;
-        // the worktree is never reached; the 2h-old dir is below min age.
+        // Incremental first, then target dirs oldest first; stops at 20 GiB
+        // before reaching the very large /t/young candidate.
         assert_eq!(order, ["/t/b/incremental", "/t/b", "/t/a"]);
         assert!(c.reclaimed_bytes >= 20 * GIB, "{}", c.reclaimed_bytes);
         assert!(c.usage_pct_after <= 60, "{}", c.usage_pct_after);
         assert_eq!(c.usage_pct_before, 80);
+    }
+
+    #[test]
+    fn pressure_reclaims_fresh_caches_but_keeps_recent_worktrees() {
+        let f = Fake::new(
+            100,
+            90,
+            vec![
+                cand("/t/target", Kind::CargoTarget, 10, 0),
+                cand("/t/incremental", Kind::CargoIncremental, 10, 0),
+                cand("/cache/rebuildable", Kind::CacheDir, 10, 0),
+                cand("/b/recent", Kind::Worktree, 10, H),
+            ],
+        );
+        let c = run(&f, &live(ReclaimSettings::default()));
+        assert_eq!(c.mode, Mode::Pressure);
+        let deleted = f.deleted.borrow();
+        for path in ["/t/target", "/t/incremental", "/cache/rebuildable"] {
+            assert!(deleted.contains(&PathBuf::from(path)), "{deleted:?}");
+        }
+        assert!(!deleted.contains(&PathBuf::from("/b/recent")));
     }
 
     #[test]
@@ -1269,7 +1336,7 @@ mod tests {
             "{}",
             c.records[0].reason
         );
-        // Under the floor itself it is critical (1h minimum age).
+        // Under the floor it is critical; default critical age is zero.
         let f = Fake::new(810, 790, vec![cand("/t/young", Kind::CargoTarget, 6, 2)]);
         let c = run(&f, &live(s.clone()));
         assert_eq!(c.mode, Mode::Critical);
@@ -1334,7 +1401,7 @@ mod tests {
 
     #[test]
     fn critical_usage_relaxes_the_minimum_age() {
-        let items = vec![cand("/t/recent", Kind::CargoTarget, 10, 2)];
+        let items = vec![cand("/b/recent", Kind::Worktree, 10, 2)];
         let f = Fake::new(100, 96, items.clone());
         let c = run(&f, &live(ReclaimSettings::default()));
         assert_eq!(c.mode, Mode::Critical);
@@ -1607,7 +1674,7 @@ mod tests {
                 slot("/c/ci/slots/b", "/c/ci", 8, 2),
                 slot("/c/ci/slots/held", "/c/ci", 30, 5),
                 slot("/c/ci/slots/c", "/c/ci", 8, 1),
-                // Not a slot: the usual critical age still applies.
+                // Not a slot: the configured regenerable age still applies.
                 cand("/t/young", Kind::CargoTarget, 40, 0),
             ],
         );
@@ -1620,6 +1687,7 @@ mod tests {
         );
         let s = ReclaimSettings {
             free_floor_gib: 10,
+            regenerable_min_age_secs: H,
             ..live(ReclaimSettings::default())
         };
         let c = run(&f, &s);
@@ -1631,8 +1699,8 @@ mod tests {
             .map(|p| p.display().to_string())
             .collect();
         // The held slot is skipped (busy), then least recently used first;
-        // the slot used this hour goes too because the floor is not met
-        // without it; the young target directory never qualifies.
+        // slots have no age wait when critical, while the young target obeys
+        // the configured regenerable age.
         assert_eq!(order, ["/c/ci/slots/b", "/c/ci/slots/c", "/c/ci/slots/a"]);
         assert_eq!(c.kept.get("busy"), Some(&1));
         assert_eq!(c.evicted.get("cache_slot"), Some(&3));
@@ -1640,16 +1708,29 @@ mod tests {
     }
 
     #[test]
-    fn pressure_takes_a_slot_only_after_the_critical_age_and_hygiene_after_a_week() {
+    fn pressure_evicts_slots_at_the_regenerable_age_and_hygiene_after_a_week() {
         let items = vec![
             slot("/c/ci/slots/fresh", "/c/ci", 10, 0),
             slot("/c/ci/slots/hour", "/c/ci", 10, 1),
         ];
-        // 90% of 100 GiB: pressure. Only the slot idle for the critical age
-        // (1 h) is eligible; the usual 6 h minimum does not apply to slots.
+        // 90% of 100 GiB: pressure. The default regenerable age is zero, so
+        // both slots are eligible and least-recently-used order applies.
         let f = Fake::new(100, 90, items.clone());
         let c = run(&f, &live(ReclaimSettings::default()));
         assert_eq!(c.mode, Mode::Pressure);
+        assert_eq!(
+            f.deleted.borrow().as_slice(),
+            [
+                PathBuf::from("/c/ci/slots/hour"),
+                PathBuf::from("/c/ci/slots/fresh")
+            ]
+        );
+        let s = ReclaimSettings {
+            regenerable_min_age_secs: H,
+            ..ReclaimSettings::default()
+        };
+        let f = Fake::new(100, 90, items.clone());
+        run(&f, &live(s));
         assert_eq!(
             f.deleted.borrow().as_slice(),
             [PathBuf::from("/c/ci/slots/hour")]
@@ -1808,8 +1889,8 @@ mod tests {
             "a day old, not the 12 h ones; the tool cache waits the hygiene week"
         );
         assert_eq!(c.evicted.get("runner_diag"), Some(&1));
-        // Under pressure the 12 h entries qualify by the 6 h pressure age,
-        // and the tool cache by it too; the 12 h diag still waits its day.
+        // Regenerable 12 h entries qualify immediately under pressure; the
+        // 12 h diagnostic log still waits its own one-day age.
         let f = Fake::new(100, 90, items.clone());
         let c = run(&f, &live(ReclaimSettings::default()));
         assert_eq!(c.mode, Mode::Pressure);

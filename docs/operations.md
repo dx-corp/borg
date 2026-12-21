@@ -953,8 +953,9 @@ busy with the slot (and last week's for the first day of a week, for a job that
 started before the week turned): the cached nextest runner builds, checks its
 result records and then runs the recorded binaries, with no process inside the
 target between those steps. An older generation is busy only while a process
-uses it, and otherwise goes by the `cargo_target` ages (6 h under pressure,
-1 h when critical, 7 days in hygiene). What it frees counts against the cache
+uses it, and otherwise goes by the `cargo_target` ages (`regenerable_min_age_secs`
+under pressure and when critical, 7 days in hygiene; the default regenerable
+age is 0). What it frees counts against the cache
 cap in the same cycle, so the cap pass does not evict another slot for bytes
 already gone.
 Heavy leases reuse a drone's lowest slots, so on a drone that never idles,
@@ -964,9 +965,9 @@ heavy job's target piled up in them: `gcp-burst-q1c8ac8f` reached 98% on
 "No space left on device". With the default roots, each cycle also picks up
 cache namespaces created since the drone started: a fresh burst drone has an
 empty cache root until its first `merge-gate` job creates `mono-ci/slots`. Eviction is least recently used first: under pressure a slot is
-eligible after `critical_min_age_secs` (1 h, not the 6 h other kinds wait),
-and when critical at any age, until free space is back at twice the floor, so
-the disk does not fill while admission still works. A heartbeat that finds
+eligible after `regenerable_min_age_secs` (0 by default), and when critical at
+any age, until free space is back at twice the floor, so the disk does not fill
+while admission still works. A heartbeat that finds
 disk admission blocked runs a cycle at once (at most one a minute) instead of
 waiting for the next `interval_secs` tick. `cache_slot_cap_gib` (default 0,
 none) bounds the slots of one namespace together; above it the least recently
@@ -1017,10 +1018,13 @@ until=<age>` with `--reserved-space <bytes>` (buildx 0.17+) or `--keep-storage
 | Running CI container | started `ci_container_max_age_secs` ago (24h; not shortened by pressure; 0 = off), and provably made by CI: a GitHub Actions job/service container (`<32 hex>_...` name, the runner's 6-hex instance label, `github_network_*` network) or a CI postgres (`ci-postgres-*` with `ci.postgres.owner`). The only forced removal (`docker rm -f -v`) | anything without that provenance (a hand-started nginx stays forever); a running lease's; label `borg.keep` |
 | Volume | dangling and created `volume_max_age_secs` ago (24h), only if anonymous (64-hex name) or created by a borg lease; `prune_dangling_volumes: false` turns it off | named volumes; a running lease's; label `borg.keep` |
 
-Under pressure each age drops to `min_age_secs` (6h), when critical to
-`critical_min_age_secs` (1h), never above its hygiene age; a `*_max_age_secs` of
-0 means "only under pressure". The cap `max_deletions_per_cycle` covers the
-tier's removals. Reclaimed bytes are what the filesystem gained (image sizes
+Under pressure, images and build cache use `regenerable_min_age_secs` (0 by
+default); stopped containers and volumes use `min_age_secs` (6h). In critical
+mode, images and build cache keep using the regenerable age, while stopped
+containers and volumes use `critical_min_age_secs` (1h); cache slots have no
+age wait. Hygiene ages still cap removals; a `*_max_age_secs` of 0 means "only under pressure". The
+cap `max_deletions_per_cycle` covers the tier's removals. Reclaimed bytes are
+what the filesystem gained (image sizes
 overlap through shared layers); they count toward `reclaimed_bytes_total`
 (`borg_reclaim_bytes_total`) and separately `docker_reclaimed_bytes_total`.
 
