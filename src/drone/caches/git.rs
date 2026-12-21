@@ -336,7 +336,7 @@ impl GitMirrors {
 
     /// Only wait for the initial population. An existing mirror can supply
     /// objects while checkout fetches the exact job revision from origin.
-    pub async fn populate_missing(&self) -> bool {
+    pub(super) async fn populate_missing(&self) -> bool {
         let mut warm = false;
         for m in &self.mirrors {
             if self.usable(m) {
