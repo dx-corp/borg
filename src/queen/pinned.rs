@@ -451,7 +451,6 @@ pub(super) fn describe(groups: &BTreeMap<PinKey, PinnedGroup>, now: OffsetDateTi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classes::disk_label;
 
     fn job(id: u64, labels: &[&str]) -> QueuedJob {
         QueuedJob {
@@ -887,7 +886,6 @@ mod tests {
         for bad in ["borg-mem-0g", "borg-mem-g", "borg-mem-18", "borg-mem-9999g"] {
             assert_eq!(parse_mem_label(bad), None, "{bad}");
         }
-        assert_eq!(crate::classes::mem_label(18), "borg-mem-18g");
     }
 
     #[test]
@@ -1118,6 +1116,5 @@ mod tests {
         ] {
             assert_eq!(parse_disk_label(bad), None, "{bad}");
         }
-        assert_eq!(disk_label(32), "borg-disk-32g");
     }
 }

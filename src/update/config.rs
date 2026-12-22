@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DRONE_CONFIG: &str = "/etc/borg-update/update.json";
-pub const DEFAULT_QUEEN_CONFIG: &str = "/etc/borg-update/queen.json";
 /// The projected public repository's release manifest, used when the installer
 /// is not told otherwise.
 pub const DEFAULT_MANIFEST_URL: &str =

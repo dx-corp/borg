@@ -778,15 +778,6 @@ impl GithubClient {
         self.run_jobs(repo, run, workflow_id, "all").await
     }
 
-    /// Compatibility surface for consumers that only need queued demand.
-    pub async fn queued_jobs(&self, repo: &str) -> Result<Vec<QueuedJob>, GithubError> {
-        self.workflow_jobs(repo)
-            .await?
-            .iter()
-            .filter_map(|j| j.queued(repo).transpose())
-            .collect()
-    }
-
     pub async fn job(&self, repo: &str, job_id: u64) -> Result<WorkflowJob, GithubError> {
         self.get(&format!("/repos/{repo}/actions/jobs/{job_id}"))
             .await

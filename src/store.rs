@@ -2420,24 +2420,6 @@ impl Store {
         }
         Ok(changed)
     }
-
-    /// Lease counts by (class, state), for metrics.
-    pub async fn lease_counts(&self) -> Result<Vec<(Class, LeaseStatus, u32)>, StoreError> {
-        let rows =
-            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-            sqlx::query("SELECT class, state, COUNT(*) AS n FROM leases GROUP BY class, state")
-                .fetch_all(&self.pool)
-                .await?;
-        rows.iter()
-            .map(|r| {
-                Ok((
-                    enum_from(&r.get::<String, _>("class"))?,
-                    LeaseStatus::parse(&r.get::<String, _>("state"))?,
-                    u32::try_from(r.get::<i64, _>("n")).unwrap_or(u32::MAX),
-                ))
-            })
-            .collect()
-    }
 }
 
 #[cfg(test)]
