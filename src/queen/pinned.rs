@@ -451,7 +451,7 @@ pub(super) struct PinnedGroup {
     pub(super) mem_labels: BTreeSet<String>,
     /// What the group's runners are sized by when they carry a disk or
     /// memory label ([`size_labelled`]); `None` sizes them as any other.
-    pub(super) sizes: Option<super::job_memory::MintSizes>,
+    sizes: Option<super::job_memory::MintSizes>,
     pub(super) jobs: Vec<QueuedJob>,
 }
 

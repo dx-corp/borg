@@ -144,7 +144,7 @@ impl Kind {
         }
     }
 
-    pub(crate) fn is_regenerable(self) -> bool {
+    fn is_regenerable(self) -> bool {
         matches!(
             self,
             Self::CacheDir
@@ -204,7 +204,7 @@ pub struct ReclaimSettings {
     pub critical_min_age_secs: u64,
     /// Minimum age for regenerable filesystem and Docker artifacts under
     /// pressure and at critical pressure. Defaults to 0.
-    pub regenerable_min_age_secs: u64,
+    pub(crate) regenerable_min_age_secs: u64,
     /// Below high water, remove items untouched this long; 0 = never.
     pub idle_max_age_secs: u64,
     /// At most this many deletions per cycle.
