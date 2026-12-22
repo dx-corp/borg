@@ -2171,6 +2171,9 @@ mod tests {
     #[test]
     fn an_oversized_slot_target_rotates_before_the_lease_uses_it() {
         use crate::drone::exec::SystemExec;
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, Instant};
+
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let work_root = Path::new("/w");
@@ -2202,6 +2205,17 @@ mod tests {
         fill(&publish, 512);
         let cmd = Commands::new(Arc::new(SystemExec), "setpriv".into());
         let cap = 256 * 1024;
+
+        // On ZFS, du can see zero allocated file blocks until writeback.
+        // Wait for the fixture, never retry the rotation under test.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for dir in [&big, &elsewhere, &publish] {
+            let file = dir.join("debug/deps/lib.rlib");
+            while file.metadata().unwrap().blocks() * 512 <= cap {
+                assert!(Instant::now() < deadline, "still under cap: {file:?}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
 
         let dry = rotate_slot_targets(&cmd, &root, &key, cap, true);
         assert_eq!(dry.len(), 2, "{dry:?}");

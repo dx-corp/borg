@@ -12,7 +12,7 @@
 //!   shrunk toward 1000 while there are few samples. Code failures do not
 //!   count against a host.
 //!
-//! Profiles feed bid scoring ([`crate::bid::profile_term`]): a faster, more
+//! Profiles feed the placement score ([`crate::bid::profile_term`]): a faster, more
 //! reliable host scores higher, in proportion to how much evidence there is.
 //! With too little evidence a profile is neutral and has no effect.
 //!

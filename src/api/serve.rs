@@ -102,7 +102,11 @@ pub async fn serve_with_grace(
                 tokio::select! {
                     _ = every.tick() => {
                         if queen.is_leader() {
-                            janitor.pass(janitor.settings().pass_repos(&queen.config().repos)).await;
+                            let repos = janitor.settings().pass_repos(&queen.config().repos);
+                            janitor.pass(repos).await;
+                            if let Err(e) = janitor.conflict_pass(queen.store(), repos).await {
+                                tracing::warn!("janitor conflict pass failed: {e}");
+                            }
                             if let Some(requeuer) = queen.requeuer() {
                                 let now = OffsetDateTime::now_utc().unix_timestamp();
                                 if let Err(e) = requeuer.pass(queen.store(), now).await {
@@ -116,11 +120,7 @@ pub async fn serve_with_grace(
             }
         })
     });
-    let served = axum::serve(
-        listener,
-        router(queen).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let served = axum::serve(listener, router(queen)).with_graceful_shutdown(async move {
         shutdown.await;
         let _ = stop_tx.send(true);
     });

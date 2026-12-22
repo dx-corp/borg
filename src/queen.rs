@@ -52,7 +52,6 @@ use crate::rollout::{
     Check as RolloutCheck, Observed as RolloutObserved, RolloutState, desired_for,
 };
 use crate::store::{DroneRow, LeaseRow, LeaseStatus, PreemptionRow, Store, StoreError};
-use crate::tailnet::TailnetEnroll;
 use crate::telemetry::{Conclusion, FailureClass, MAX_REPORT_ROWS, TelemetryRow};
 use crate::units::{Unit, UnitState};
 
@@ -72,9 +71,9 @@ pub struct Snapshot {
     pub queue: Vec<QueueEntry>,
     pub reserved_for: Vec<Reservation>,
     pub unmet: Vec<Unmet>,
-    /// The warm floors in force at the last pass (base plus schedule).
+    /// The warm floors in force at the last pass.
     pub warm_floors: Vec<WarmFloor>,
-    /// Demand pressure per class from the last pass; published to drones.
+    /// Demand pressure per class from the last pass.
     pub pressure: Vec<ClassPressure>,
     /// Per-drone host health from the last assessment.
     pub health: BTreeMap<String, DroneHealth>,
@@ -112,10 +111,9 @@ pub struct Snapshot {
     pub(crate) deploy_coverage: DeployCoverage,
     /// The burst rule after the last pass; `None` when burst is off.
     pub(super) burst: Option<BurstView>,
-    /// Main and deploy jobs queued past `capacity_alarm.job_wait_secs`.
+    /// Main and deploy jobs queued past their `capacity_alarm` wait bound.
     pub(crate) stuck_jobs: Vec<StuckJob>,
-    /// Cost-aware placement: running totals of where grants went and, in
-    /// dry-run, where they would have gone.
+    /// Cost-aware placement: running totals of where grants went.
     pub(crate) placement: crate::placement::PlacementView,
 }
 
@@ -229,36 +227,13 @@ pub struct QueueEntry {
 /// Families listed per queue entry in `/status`.
 const QUEUE_FAMILIES_SHOWN: usize = 10;
 
-#[derive(Default)]
-struct UnitPlacement {
-    leases: Vec<ActiveLease>,
-    reserved: Vec<Reservation>,
-}
-
 type UnitGroupKey<'a> = (&'a str, Option<&'a str>);
 
 struct UnitPlacementPolicy<'a> {
     share: Option<u8>,
     reserved: &'a [Reservation],
-    spent_bids: &'a [ActiveLease],
     /// Runner demand on the same drones that smaller units make room for.
     larger: &'a [Demand],
-}
-
-/// Heartbeat bids describe additional slots, so grants made earlier in the
-/// same reconciliation pass spend them even when a different queue allocates.
-fn spend_bids(drones: &mut [DroneState], granted: &[ActiveLease]) {
-    for d in drones {
-        for bid in &mut d.bids {
-            let used = granted
-                .iter()
-                .filter(|g| g.drone_id == d.id && g.class == bid.class && g.scope == bid.scope)
-                .count();
-            bid.available_slots = bid
-                .available_slots
-                .saturating_sub(u32::try_from(used).unwrap_or(u32::MAX));
-        }
-    }
 }
 
 pub struct Queen {
@@ -272,7 +247,6 @@ pub struct Queen {
     janitor: Option<Janitor>,
     requeuer: Option<Requeuer>,
     host_lost: Option<HostLostRerunner>,
-    tailnet: Option<TailnetEnroll>,
     mirror_auth: Option<MirrorAuth>,
     profile_cache: std::sync::Mutex<Option<(i64, Vec<ClassProfile>)>>,
     /// Learned per-job memory, between refreshes; see [`crate::jobmem`].
@@ -412,7 +386,6 @@ impl Queen {
             janitor: None,
             requeuer: None,
             host_lost: None,
-            tailnet: None,
             mirror_auth: None,
             profile_cache: std::sync::Mutex::new(None),
             job_memory_cache: std::sync::Mutex::new(None),
@@ -510,13 +483,6 @@ impl Queen {
         self
     }
 
-    /// Enable `POST /v1/enroll` with `verifier` deciding who the caller is.
-    #[must_use]
-    pub fn with_tailnet_enroll(mut self, enroll: TailnetEnroll) -> Self {
-        self.tailnet = Some(enroll);
-        self
-    }
-
     /// Hand drones short-lived read-only tokens for their git mirrors.
     #[must_use]
     pub fn with_mirror_auth(mut self, mirror_auth: MirrorAuth) -> Self {
@@ -553,10 +519,6 @@ impl Queen {
             self.unit_joins.load(Ordering::Relaxed),
             self.unit_receipts.load(Ordering::Relaxed),
         )
-    }
-
-    pub fn tailnet_enroll(&self) -> Option<&TailnetEnroll> {
-        self.tailnet.as_ref()
     }
 
     pub fn janitor(&self) -> Option<&Janitor> {
@@ -779,16 +741,8 @@ impl Queen {
                 merge_blocked_classes(&mut blocked, disk.blocked_classes);
                 state.blocked_classes = blocked;
                 self.load_live_admission(&mut state, d, cap, now_ts);
-                state.profiles = placement_profiles(
-                    &profiles,
-                    &d.name,
-                    &queued_families,
-                    !self.cfg.placement.dry_run,
-                );
-                if !self.cfg.placement.dry_run {
-                    state.cost_permille =
-                        self.cfg.placement.cost_for(&self.cfg.drone_expiry, &d.name);
-                }
+                state.profiles = placement_profiles(&profiles, &d.name, &queued_families);
+                state.cost_permille = self.cfg.placement.cost_for(&self.cfg.drone_expiry, &d.name);
                 drones.push(state);
                 capacities.insert(d.name.clone(), cap.clone());
                 if d.trust.serves_deploy() {
@@ -828,10 +782,7 @@ impl Queen {
         }
         let unit_leases = self.unit_leases().await;
         let leases = placed(&active, &withheld, &drones, &unit_leases);
-        let warm_floors = self
-            .cfg
-            .warm_schedule
-            .effective_floors(&self.cfg.warm_floors, now);
+        let warm_floors = idle_pending::max_floors(&[&self.cfg.warm_floors]);
         let placement_drones = drones.clone();
         let mut placement_leases = leases.clone();
         let preempt_ages = queue_ages.clone();
@@ -851,26 +802,49 @@ impl Queen {
             mint_mem_mib: job_memory.applied_mint(),
             mint_fit: job_memory.applied_fit(),
         };
+        // Pinned deploy jobs claim their few carriers before any other work,
+        // deploy included; see [`pinned::split_scope`].
+        let (deploy_pinned, pinned_groups) = pinned::split_scope(
+            &pinned_groups,
+            &self.cfg.classes,
+            &pool_labels,
+            Scope::Deploy,
+        );
+        let (mut deploy_grants, mut deploy_decisions, mut pinned_unmet, mut pinned_promote) =
+            pinned::place(&deploy_pinned, &mut runner_input, &[], |j| {
+                self.summarize(j, now)
+            });
+        // Held, as `pinned::place` holds them: room taken, never cover for
+        // class demand.
+        let pinned_deploy_held: Vec<ActiveLease> = deploy_grants
+            .iter()
+            .map(|g| ActiveLease::of_grant(g, LeaseState::Held))
+            .collect();
+        let mut pinned_holds = pinned::hold(
+            &deploy_pinned,
+            &mut runner_input,
+            now,
+            (Scope::Deploy, pinned::DEPLOY_HOLD_AFTER_SECS),
+        );
         let mut unit_reserved = Vec::new();
-        let mut deploy_grants = Vec::new();
-        let mut deploy_decisions = Vec::new();
-        let mut spent_bids = Vec::new();
         if self.cfg.units.enabled && self.cfg.units.capacity_share_percent > 0 {
             // Deploy CI retains first claim. Hold these grants while admitting
             // the unit share, then let the ordinary allocator fill the rest.
             // Pressure still comes from the full runner queue after the usual
             // pending/standby coverage, including shared PR runners for Main.
-            let deploy = allocate_scope(&runner_input, Scope::Deploy);
-            deploy_grants = deploy.grants;
-            deploy_decisions = deploy.decisions;
+            let mut deploy = allocate_scope(&runner_input, Scope::Deploy);
             let mut held = placement_leases.clone();
-            spent_bids.extend(
-                deploy_grants
-                    .iter()
-                    .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
-            );
-            held.extend(spent_bids.iter().cloned());
-            let units = self
+            let deploy_leases: Vec<ActiveLease> = deploy
+                .grants
+                .iter()
+                .map(|g| ActiveLease::of_grant(g, LeaseState::Pending))
+                .collect();
+            held.extend(pinned_deploy_held.iter().cloned());
+            deploy.reserved_for.extend(pinned_holds.iter().cloned());
+            deploy_grants.append(&mut deploy.grants);
+            deploy_decisions.append(&mut deploy.decisions);
+            held.extend(deploy_leases.iter().cloned());
+            unit_reserved = self
                 .place_units(
                     now_ts,
                     &placement_drones,
@@ -879,13 +853,10 @@ impl Queen {
                     UnitPlacementPolicy {
                         share: Some(self.cfg.units.capacity_share_percent),
                         reserved: &deploy.reserved_for,
-                        spent_bids: &spent_bids,
-                        larger: &uncovered_demand(&runner_input, &spent_bids),
+                        larger: &uncovered_demand(&runner_input, &deploy_leases),
                     },
                 )
                 .await?;
-            unit_reserved = units.reserved;
-            spent_bids.extend(units.leases);
             // Re-read persisted placements; units hold capacity without
             // offsetting runner demand.
             placement_leases = placed(
@@ -895,31 +866,24 @@ impl Queen {
                 &self.unit_leases().await,
             );
             runner_input.leases = placement_leases.clone();
-            runner_input.leases.extend(
-                deploy_grants
-                    .iter()
-                    .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
-            );
-            // A starving unit needs contiguous room as existing work drains.
-            // Do not refill its eligible reserved host with new CI this tick.
-            spend_bids(&mut runner_input.drones, &spent_bids);
+            runner_input.leases.extend(deploy_leases);
+            runner_input
+                .leases
+                .extend(pinned_deploy_held.iter().cloned());
         }
-        let (mut pinned_grants, mut pinned_decisions, pinned_unmet, pinned_promote) =
+        let (mut pinned_grants, mut pinned_decisions, more_unmet, more_promote) =
             pinned::place(&pinned_groups, &mut runner_input, &unit_reserved, |j| {
                 self.summarize(j, now)
             });
-        let pinned_holds = pinned::hold(&pinned_groups, &mut runner_input, now);
+        pinned_unmet.extend(more_unmet);
+        pinned_promote.extend(more_promote);
+        pinned_holds.extend(pinned::hold(
+            &pinned_groups,
+            &mut runner_input,
+            now,
+            (Scope::Main, pinned::HOLD_AFTER_SECS),
+        ));
         let mut allocation = allocate_reserved(&runner_input, &unit_reserved);
-        // Dry-run: the same pure pass with paid drones costed, for comparison
-        // only. Its grants are never minted.
-        let would_grants = self.cfg.placement.dry_run.then(|| {
-            let mut costed = runner_input.clone();
-            for d in &mut costed.drones {
-                d.cost_permille = self.cfg.placement.cost_for(&self.cfg.drone_expiry, &d.id);
-                d.profiles = placement_profiles(&profiles, &d.id, &queued_families, true);
-            }
-            allocate_reserved(&costed, &unit_reserved).grants
-        });
         let runner_grants = allocation.grants.clone();
         if let Some(f) = &self.cfg.pr_fairness {
             let mut w = self.watch.lock().expect("fleet watch lock");
@@ -948,17 +912,11 @@ impl Queen {
             })
             .collect();
         let mut held = placement_leases.clone();
-        let runner_spent: Vec<ActiveLease> = allocation
-            .grants
-            .iter()
-            .map(|g| ActiveLease::of_grant(g, LeaseState::Pending))
-            .collect();
-        held.extend(runner_spent.iter().cloned());
-        // Deploy grants already occur in spent_bids; add only later CI grants.
-        spent_bids.extend(
-            runner_spent
-                .into_iter()
-                .filter(|g| self.cfg.units.capacity_share_percent == 0 || g.scope != Scope::Deploy),
+        held.extend(
+            allocation
+                .grants
+                .iter()
+                .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
         );
         if let Err(e) = self
             .place_units(
@@ -969,7 +927,6 @@ impl Queen {
                 UnitPlacementPolicy {
                     share: None,
                     reserved: &allocation.reserved_for,
-                    spent_bids: &spent_bids,
                     larger: &runner_unmet,
                 },
             )
@@ -1337,12 +1294,10 @@ impl Queen {
             s.deploy_coverage = deploy_coverage;
             s.stuck_jobs = stuck_jobs;
             s.burst = burst;
-            s.placement.dry_run = self.cfg.placement.dry_run;
             s.placement.burst_cost_permille = self.cfg.placement.burst_cost_permille;
-            s.placement
-                .record(now_ts, &runner_grants, would_grants.as_deref(), |d| {
-                    self.cfg.drone_expiry.is_burst(d)
-                });
+            s.placement.record(now_ts, &runner_grants, |d| {
+                self.cfg.drone_expiry.is_burst(d)
+            });
             s.placement.record_decisions(now_ts, &allocation.decisions);
         });
         if let Err(e) = self
@@ -1664,9 +1619,9 @@ impl Queen {
         capacities: &HashMap<String, Capacity>,
         mut base: Vec<ActiveLease>,
         policy: UnitPlacementPolicy<'_>,
-    ) -> Result<UnitPlacement, QueenError> {
+    ) -> Result<Vec<Reservation>, QueenError> {
         if !self.cfg.units.enabled {
-            return Ok(UnitPlacement::default());
+            return Ok(Vec::new());
         }
         let queued: Vec<Unit> = self
             .store
@@ -1676,7 +1631,7 @@ impl Queen {
             .filter(|u| !u.awaiting_bundle)
             .collect();
         if queued.is_empty() {
-            return Ok(UnitPlacement::default());
+            return Ok(Vec::new());
         }
         let inflight = self
             .store
@@ -1695,7 +1650,7 @@ impl Queen {
         for u in &queued {
             let key = (u.platform.as_str(), u.rust_toolchain.as_deref());
             groups.entry(key).or_insert_with(|| {
-                let mut group: Vec<DroneState> = drones
+                let group: Vec<DroneState> = drones
                     .iter()
                     .filter(|d| d.trust.runs_units())
                     .filter(|d| admission::unit_host(&d.id, capacities, &rows_by_id, &u.platform))
@@ -1732,7 +1687,6 @@ impl Queen {
                         d
                     })
                     .collect();
-                spend_bids(&mut group, policy.spent_bids);
                 group
             });
             let count = backlogs
@@ -1753,12 +1707,6 @@ impl Queen {
                             && d.admission(admission).admits(u.class, u.scope)
                             && !d.blocked_classes.contains(&u.class)
                             && max_slots(d, u.class, self.cfg.classes.spec(u.class)) > 0
-                            && (d.bids.is_empty()
-                                || d.bids.iter().any(|b| {
-                                    b.class == u.class
-                                        && b.scope == u.scope
-                                        && b.available_slots > 0
-                                }))
                     })
                     .map(|d| d.id.as_str())
             })
@@ -1810,7 +1758,7 @@ impl Queen {
             .clone();
         let mut remaining: Vec<usize> = (0..queued.len()).collect();
         let mut reservations = policy.reserved.to_vec();
-        let mut placed = UnitPlacement::default();
+        let mut placed = Vec::new();
         let mut history = VecDeque::new();
         while !remaining.is_empty() {
             // The share is a soft boundary: allow one whole unit to cross it,
@@ -1847,8 +1795,7 @@ impl Queen {
             let i = remaining.remove(next);
             let u = &queued[i];
             let key = (u.platform.as_str(), u.rust_toolchain.as_deref());
-            let mut group = groups[&key].clone();
-            spend_bids(&mut group, &placed.leases);
+            let group = groups[&key].clone();
             let backlog: Vec<Demand> = backlogs[&key]
                 .iter()
                 .filter(|(_, count)| **count > 0)
@@ -1901,7 +1848,7 @@ impl Queen {
             for r in allocation.reserved_for {
                 if !reservations.iter().any(|old| old.drone_id == r.drone_id) {
                     reservations.push(r.clone());
-                    placed.reserved.push(r);
+                    placed.push(r);
                 }
             }
             self.enrich_decisions(
@@ -1957,8 +1904,7 @@ impl Queen {
                     mem_mib: None,
                     mem_floor_mib: None,
                 };
-                base.push(lease.clone());
-                placed.leases.push(lease);
+                base.push(lease);
                 let spec = self.cfg.classes.spec(u.class);
                 used_cpu = used_cpu.saturating_add(u64::from(spec.vcpu));
                 used_mem = used_mem.saturating_add(spec.mem_mib);

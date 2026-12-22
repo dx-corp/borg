@@ -135,7 +135,7 @@ and job telemetry at `/report`.
 | Guide | Topics |
 | --- | --- |
 | [Configuration](docs/operations.md#config-files) | TOML and JSON, validation, defaults, and redacted secrets. |
-| [Scheduling](docs/operations.md#drone-bids-and-demand-pressure) | Bids, capacity, starvation protection, host health, and warm floors. |
+| [Scheduling](docs/operations.md#demand-pressure-and-placement-scores) | Placement scores, capacity, starvation protection, host health, and warm floors. |
 | [The board](docs/operations.md#the-board) | Short, expiring notes between agents, and failures already known on the default branch. |
 | [Work units](docs/remote-execution.md) | Remote-only execution, local fallback, and JSON execution results. |
 | [Capability admission](docs/capability-admission.md) | Job-user smoke tests and per-class requirements. |

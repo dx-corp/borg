@@ -20,23 +20,16 @@ pub(super) fn families_by_class(
     out
 }
 
-/// The per-class profiles placement uses for `drone`: weighted by what is
-/// queued when `family_aware`, else the plain class profile.
+/// The per-class profiles placement uses for `drone`, weighted by what is
+/// queued.
 pub(super) fn placement_profiles(
     profiles: &[ClassProfile],
     drone: &str,
     queued: &BTreeMap<Class, QueuedFamilies>,
-    family_aware: bool,
 ) -> Vec<crate::bid::ProfileScore> {
     profiles
         .iter()
         .filter(|p| p.drone == drone)
-        .map(|p| {
-            if family_aware {
-                p.queue_weighted(queued.get(&p.class))
-            } else {
-                p.score()
-            }
-        })
+        .map(|p| p.queue_weighted(queued.get(&p.class)))
         .collect()
 }

@@ -65,6 +65,9 @@
 //!   `uncancellable`;
 //! * every cancellation (or, in dry-run, every would-be cancellation) is logged.
 //!
+//! `conflicting_pr_workflows` parks the runs of a pull request that conflicts
+//! with its base and re-runs them once it merges again (see `conflicts`).
+//!
 //! `superseded_promotions` blocks thin one promotion workflow each (see
 //! `promotions`): a pending run whose apply never ran yields to a newer
 //! started or successful run covering its services, a run older than
@@ -85,10 +88,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::JanitorSettings;
 
+#[path = "janitor_conflicts.rs"]
+mod conflicts;
 #[path = "janitor_promotions.rs"]
 mod promotions;
 use crate::github::{GithubError, RateLimit, TokenSource};
 use crate::secret::Secret;
+pub use conflicts::ConflictReport;
 
 /// Upper bound on pages of queued runs read per repository (100 per page).
 const MAX_PAGES: u32 = 5;
@@ -196,6 +202,10 @@ pub struct JanitorView {
     /// Sums over every pass since `since`. A run that stays queued is counted
     /// once per pass, so these grow with time even when nothing changes.
     pub total: PassReport,
+    /// What the last conflict pass did (`conflicting_pr_workflows`).
+    pub conflicts: ConflictReport,
+    /// Sums over every conflict pass since `since`.
+    conflicts_total: ConflictReport,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1246,12 +1256,15 @@ struct JobStates {
     /// run waiting on that group lists none, while a holder whose jobs wait on
     /// job-level groups reads `pending` too.
     listed: bool,
+    /// A job is running now.
+    running: bool,
 }
 
 impl JobStates {
     fn include(&mut self, status: &str, conclusion: Option<&str>) {
         // Explicit skips never acquired a runner. Keep unknown completions
         // conservative so they still protect work that may have started.
+        self.running |= status == "in_progress";
         self.started |=
             status == "in_progress" || (status == "completed" && conclusion != Some("skipped"));
     }

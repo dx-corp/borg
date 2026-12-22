@@ -4,6 +4,10 @@
 //! active capacity from GitHub and drone heartbeats, but losing a binding can
 //! lose the completion sample once its workflow leaves the active queue.
 
+#[path = "store/parked_runs.rs"]
+mod parked_runs;
+pub use parked_runs::ParkedRun;
+
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -16,7 +20,6 @@ use sqlx::{ConnectOptions, Connection, Row, SqlitePool};
 
 use crate::allocator::{DroneState, HostCaps};
 use crate::api::CacheStat;
-use crate::bid::DroneBid;
 use crate::classes::{Class, Scope, Trust};
 use crate::envcontract::EnvFacts;
 use crate::health::{Action, Hold};
@@ -47,7 +50,7 @@ CREATE TABLE IF NOT EXISTS drones (
     quarantine_reason TEXT,
     version        TEXT,
     extra_labels   TEXT,
-    bids           TEXT,
+    bids           TEXT, -- unused: drones no longer bid
     quarantine_source TEXT,
     quarantined_at INTEGER,
     probation_since INTEGER,
@@ -245,6 +248,17 @@ CREATE TABLE IF NOT EXISTS preemptions (
     at           INTEGER NOT NULL,
     requeued_at  INTEGER
 );
+-- Runs the janitor cancelled because their pull request conflicts with its
+-- base, until they are re-run or no longer matter; see janitor_conflicts.rs.
+CREATE TABLE IF NOT EXISTS parked_runs (
+    repo         TEXT NOT NULL,
+    run_id       INTEGER NOT NULL,
+    pr           INTEGER NOT NULL,
+    head_sha     TEXT NOT NULL,
+    run_attempt  INTEGER NOT NULL,
+    parked_at    INTEGER NOT NULL,
+    PRIMARY KEY (repo, run_id)
+);
 -- Leases that ended because their drone was lost, and what the queen did
 -- about the job each was running; see hostlost.rs. `outcome` is NULL until
 -- the job is re-run or left alone.
@@ -376,8 +390,6 @@ pub struct DroneRow {
     pub extra_labels: Vec<String>,
     /// The trust the drone last reported.
     pub trust: Trust,
-    /// The drone's last reported bids (may have expired; see `expires_at`).
-    pub bids: Vec<DroneBid>,
     /// `operator` or `auto` while quarantined.
     pub quarantine_source: Option<String>,
     pub quarantined_at: Option<i64>,
@@ -451,12 +463,6 @@ impl DroneRow {
         if self.on_probation() {
             s.max_leases = Some(s.max_leases.map_or(1, |m| m.min(1)));
         }
-        s.bids = self
-            .bids
-            .iter()
-            .filter(|b| b.expires_at > now)
-            .copied()
-            .collect();
         s
     }
 }
@@ -1280,7 +1286,7 @@ impl Store {
     pub async fn drones(&self) -> Result<Vec<DroneRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT name, enrolled_at, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, extra_labels, bids, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
+            "SELECT name, enrolled_at, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, extra_labels, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1338,12 +1344,6 @@ impl Store {
                         .as_deref()
                         .map(from_text)
                         .transpose()?,
-                    bids: r
-                        .get::<Option<String>, _>("bids")
-                        .as_deref()
-                        .map(from_text)
-                        .transpose()?
-                        .unwrap_or_default(),
                 })
             })
             .collect()
@@ -1942,17 +1942,6 @@ impl Store {
         facts.as_deref().map(from_text).transpose()
     }
 
-    /// Replace the bids a drone last reported.
-    pub async fn set_bids(&self, name: &str, bids: &[DroneBid]) -> Result<(), StoreError> {
-        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        sqlx::query("UPDATE drones SET bids = ? WHERE name = ?")
-            .bind(to_text(&bids)?)
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// Record the borg version a drone reported in its heartbeat.
     pub async fn set_version(
         &self,
@@ -2404,24 +2393,6 @@ impl Store {
             .rows_affected();
         }
         Ok(changed)
-    }
-
-    /// Lease counts by (class, state), for metrics.
-    pub async fn lease_counts(&self) -> Result<Vec<(Class, LeaseStatus, u32)>, StoreError> {
-        let rows =
-            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-            sqlx::query("SELECT class, state, COUNT(*) AS n FROM leases GROUP BY class, state")
-                .fetch_all(&self.pool)
-                .await?;
-        rows.iter()
-            .map(|r| {
-                Ok((
-                    enum_from(&r.get::<String, _>("class"))?,
-                    LeaseStatus::parse(&r.get::<String, _>("state"))?,
-                    u32::try_from(r.get::<i64, _>("n")).unwrap_or(u32::MAX),
-                ))
-            })
-            .collect()
     }
 }
 

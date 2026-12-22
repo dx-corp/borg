@@ -1,5 +1,6 @@
 //! The `job_stuck` alarm: one health event per main or deploy job that has
-//! waited in GitHub's queue for `capacity_alarm.job_wait_secs`, naming the job.
+//! waited in GitHub's queue for its scope's bound (`capacity_alarm.job_wait_secs`
+//! for main, `deploy_job_wait_secs` for deploy), naming the job.
 //!
 //! The class alarm (`capacity_starved`) judges class demand only, and a job
 //! pinned to labelled drones is split out of class demand (see
@@ -84,7 +85,7 @@ impl StuckReason {
     }
 }
 
-/// A queued job past `capacity_alarm.job_wait_secs`, as `/status` shows it.
+/// A queued job past its scope's wait bound, as `/status` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StuckJob {
     pub repo: String,
@@ -194,7 +195,7 @@ fn reason(
 }
 
 /// One pass: the main and deploy jobs of `jobs` that have waited at least
-/// `job_wait_secs`, longest first. Raises `job_stuck` once per job, and
+/// their scope's wait bound, longest first. Raises `job_stuck` once per job, and
 /// `job_unstuck` when a raised job leaves the queue (it started or was
 /// cancelled). `raised` is the watch's memory between passes. Pull-request
 /// jobs are left out: they yield to main by design.
@@ -206,33 +207,30 @@ pub(super) fn stuck_pass(
     (jobs, idle, picked): (&[QueuedJob], &[IdleRunner], &[PickedJob]),
     events: &mut Vec<FleetEvent>,
 ) -> Vec<StuckJob> {
-    let mut stuck: Vec<StuckJob> = if alarm.enabled && alarm.job_wait_secs > 0 {
-        jobs.iter()
-            .filter_map(|j| {
-                let (class, scope) = j.labels.iter().find_map(|l| classes.parse_label(l))?;
-                let queued_at = j.created_at.unix_timestamp();
-                let waited_secs = now.saturating_sub(queued_at);
-                (scope != Scope::Pr && waited_secs >= alarm.job_wait_secs).then(|| {
-                    let (reason, reason_detail) = reason(j, class, scope, (idle, picked), now);
-                    StuckJob {
-                        repo: j.repo.clone(),
-                        run_id: j.run_id,
-                        job_id: j.id,
-                        name: j.name.clone(),
-                        labels: j.labels.clone(),
-                        class,
-                        scope,
-                        queued_at,
-                        waited_secs,
-                        reason,
-                        reason_detail,
-                    }
-                })
+    let mut stuck: Vec<StuckJob> = jobs
+        .iter()
+        .filter_map(|j| {
+            let (class, scope) = j.labels.iter().find_map(|l| classes.parse_label(l))?;
+            let queued_at = j.created_at.unix_timestamp();
+            let waited_secs = now.saturating_sub(queued_at);
+            (waited_secs >= alarm.job_wait_for(scope)?).then(|| {
+                let (reason, reason_detail) = reason(j, class, scope, (idle, picked), now);
+                StuckJob {
+                    repo: j.repo.clone(),
+                    run_id: j.run_id,
+                    job_id: j.id,
+                    name: j.name.clone(),
+                    labels: j.labels.clone(),
+                    class,
+                    scope,
+                    queued_at,
+                    waited_secs,
+                    reason,
+                    reason_detail,
+                }
             })
-            .collect()
-    } else {
-        Vec::new()
-    };
+        })
+        .collect();
     stuck.sort_by(|a, b| {
         b.waited_secs
             .cmp(&a.waited_secs)
@@ -367,7 +365,7 @@ mod tests {
         assert_eq!(stuck.len(), 1);
         assert_eq!(stuck[0].scope, Scope::Deploy);
 
-        alarm.job_wait_secs = 0;
+        alarm.deploy_job_wait_secs = 0;
         events.clear();
         let stuck = stuck_pass(
             &mut raised,
@@ -380,6 +378,33 @@ mod tests {
         assert!(stuck.is_empty());
         // Still queued, so no `job_unstuck`: the alarm only stopped watching.
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn a_deploy_job_is_stuck_after_twelve_minutes_and_a_main_job_after_an_hour() {
+        let alarm = CapacityAlarmSettings::default();
+        let stuck_after = |age: i64| {
+            let jobs = [
+                job(1, &["borg-ci-medium-deploy"], age),
+                job(2, &["borg-ci-medium"], age),
+                job(3, &["borg-ci-medium-pr"], age),
+            ];
+            stuck_pass(
+                &mut BTreeMap::new(),
+                &alarm,
+                &Classes::default(),
+                NOW,
+                (&jobs, &[], &[]),
+                &mut Vec::new(),
+            )
+            .iter()
+            .map(|s| s.job_id)
+            .collect::<Vec<_>>()
+        };
+        assert!(stuck_after(719).is_empty());
+        assert_eq!(stuck_after(720), [1]);
+        assert_eq!(stuck_after(3599), [1]);
+        assert_eq!(stuck_after(3600), [1, 2]);
     }
 
     fn runner(name: &str, labels: &[&str], class: Class, scope: Scope, age: i64) -> IdleRunner {

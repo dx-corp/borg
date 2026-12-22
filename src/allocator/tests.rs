@@ -21,7 +21,6 @@ fn host(id: &str) -> DroneState {
         accepting: true,
         max_leases: None,
         class_caps: BTreeMap::new(),
-        bids: vec![],
         profiles: vec![],
         blocked_classes: vec![],
         cpu_psi_pm: None,
@@ -1057,31 +1056,7 @@ fn never_over_grants_across_a_demand_sweep() {
     }
 }
 
-// ---- bids -----------------------------------------------------------
-
-use crate::bid::DroneBid;
-
-fn bid(class: Class, scope: Scope) -> DroneBid {
-    DroneBid {
-        class,
-        scope,
-        available_slots: 8,
-        estimated_start_ms: 0,
-        cache_affinity: 0,
-        resource_pressure: 0,
-        estimated_cost: 1000,
-        confidence: 1000,
-        expires_at: i64::MAX,
-        min_pressure: 0,
-    }
-}
-
-fn bidder(id: &str, b: DroneBid) -> DroneState {
-    DroneState {
-        bids: vec![b],
-        ..host(id)
-    }
-}
+// ---- scores ---------------------------------------------------------
 
 fn only_drone(a: &Allocation) -> &str {
     assert_eq!(a.grants.len(), 1, "{a:?}");
@@ -1089,43 +1064,8 @@ fn only_drone(a: &Allocation) -> &str {
 }
 
 #[test]
-fn the_warmest_bid_wins_over_the_tightest_fit() {
-    let mut cold = bid(Class::Light, Scope::Pr);
-    cold.cache_affinity = 100;
-    let mut warm = bid(Class::Light, Scope::Pr);
-    warm.cache_affinity = 900;
-    // "a" is the emptier host and would lose a pure tightest-fit contest
-    // only if it were fuller; give "b" a lease so tightest-fit prefers b.
-    let mut i = input(
-        &[(Class::Light, Scope::Pr, 1)],
-        vec![bidder("a", warm), bidder("b", cold)],
-    );
-    i.leases = vec![lease("b", Class::Medium, Scope::Pr, LeaseState::Running)];
-    let a = allocate(&i);
-    assert_eq!(only_drone(&a), "a");
-}
-
-#[test]
-fn loaded_slow_expensive_hosts_lose_and_ties_fall_back_to_fit_then_id() {
-    let mut loaded = bid(Class::Light, Scope::Pr);
-    loaded.resource_pressure = 800;
-    let i = input(
-        &[(Class::Light, Scope::Pr, 1)],
-        vec![
-            bidder("a", loaded),
-            bidder("b", bid(Class::Light, Scope::Pr)),
-        ],
-    );
-    assert_eq!(only_drone(&allocate(&i)), "b");
-
-    // Equal bids: tightest fit (b has a lease), then id.
-    let mut i = input(
-        &[(Class::Light, Scope::Pr, 1)],
-        vec![
-            bidder("a", bid(Class::Light, Scope::Pr)),
-            bidder("b", bid(Class::Light, Scope::Pr)),
-        ],
-    );
+fn equal_scores_go_to_the_tightest_fit_then_the_lower_id() {
+    let mut i = input(&[(Class::Light, Scope::Pr, 1)], vec![host("a"), host("b")]);
     i.leases = vec![lease("b", Class::Light, Scope::Pr, LeaseState::Running)];
     assert_eq!(only_drone(&allocate(&i)), "b");
     i.leases.clear();
@@ -1133,99 +1073,19 @@ fn loaded_slow_expensive_hosts_lose_and_ties_fall_back_to_fit_then_id() {
 }
 
 #[test]
-fn a_bidding_drone_declines_keys_it_did_not_bid_on_and_exhausted_bids() {
-    let i = input(
-        &[(Class::Medium, Scope::Pr, 1)],
-        vec![bidder("a", bid(Class::Light, Scope::Pr))],
-    );
-    assert!(allocate(&i).grants.is_empty());
-
-    let mut one = bid(Class::Light, Scope::Pr);
-    one.available_slots = 2;
-    let i = input(&[(Class::Light, Scope::Pr, 5)], vec![bidder("a", one)]);
-    let a = allocate(&i);
-    assert_eq!(count(&a, Class::Light, Scope::Pr), 2);
-    assert_eq!(a.unmet[0].count, 3);
-}
-
-#[test]
-fn legacy_drones_without_bids_stay_eligible_with_a_neutral_score() {
-    let mut bad = bid(Class::Light, Scope::Pr);
-    bad.resource_pressure = 900;
-    // The legacy drone ("a", no bids) beats a heavily loaded bidder.
-    let i = input(
-        &[(Class::Light, Scope::Pr, 1)],
-        vec![host("a"), bidder("b", bad)],
-    );
-    assert_eq!(only_drone(&allocate(&i)), "a");
-}
-
-#[test]
-fn response_thresholds_gate_participation_on_demand_pressure() {
-    let mut shy = bid(Class::Light, Scope::Pr);
-    shy.min_pressure = 600;
-    // One queued job against eight idle slots: low pressure, shy host out.
-    let i = input(&[(Class::Light, Scope::Pr, 1)], vec![bidder("a", shy)]);
-    let a = allocate(&i);
-    assert!(a.grants.is_empty());
-    assert!(
-        a.pressure
-            .iter()
-            .any(|p| p.class == Class::Light && p.pressure < 600)
-    );
-
-    // Many queued jobs against the same room: pressure crosses the
-    // threshold and the shy host joins.
-    let i = input(&[(Class::Light, Scope::Pr, 30)], vec![bidder("a", shy)]);
-    let a = allocate(&i);
-    assert!(!a.grants.is_empty());
-    assert_eq!(
-        a.pressure
-            .iter()
-            .find(|p| p.class == Class::Light)
-            .map(|p| p.pressure),
-        Some(1000)
-    );
-}
-
-#[test]
-fn starving_demand_overrides_every_threshold() {
-    let mut shy = bid(Class::Light, Scope::Pr);
-    shy.min_pressure = 1000;
-    let mut i = input(&[(Class::Light, Scope::Pr, 1)], vec![bidder("a", shy)]);
-    assert!(allocate(&i).grants.is_empty());
-    aged(&mut i, Class::Light, Scope::Pr, 500);
-    assert_eq!(only_drone(&allocate(&i)), "a");
-}
-
-#[test]
-fn a_warm_floor_is_placed_only_on_always_willing_hosts() {
-    let mut shy = bid(Class::Medium, Scope::Main);
-    shy.min_pressure = 200;
-    let mut i = input(&[], vec![bidder("a", shy)]);
-    i.warm_floors = default_warm_floors();
-    assert!(allocate(&i).grants.is_empty());
-    let eager = bid(Class::Medium, Scope::Main);
-    i.drones = vec![bidder("b", eager)];
-    assert_eq!(only_drone(&allocate(&i)), "b");
-}
-
-#[test]
-fn bid_scoring_is_deterministic_and_never_over_grants() {
-    let mut drones = Vec::new();
-    for (n, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
-        let mut b = bid(Class::Light, Scope::Pr);
-        b.cache_affinity = u16::try_from(n * 250).unwrap();
-        b.available_slots = 3;
-        drones.push(bidder(id, b));
-    }
-    let i = input(&[(Class::Light, Scope::Pr, 9)], drones);
-    let first = allocate(&i);
-    assert_eq!(first, allocate(&i));
-    assert_within_budget(&i, &first);
-    assert_eq!(count(&first, Class::Light, Scope::Pr), 9);
-    // The warmest host fills its three slots first.
-    assert_eq!(first.grants.iter().filter(|g| g.drone_id == "d").count(), 3);
+fn demand_pressure_rises_with_the_backlog() {
+    let light = |queued| {
+        allocate(&input(
+            &[(Class::Light, Scope::Pr, queued)],
+            vec![host("a")],
+        ))
+        .pressure
+        .iter()
+        .find(|p| p.class == Class::Light)
+        .map(|p| p.pressure)
+    };
+    assert!(light(1) < Some(600));
+    assert_eq!(light(30), Some(1000));
 }
 
 // ---- learned profiles -------------------------------------------------
@@ -1276,7 +1136,7 @@ fn unreliable_hosts_lose_and_unproven_profiles_change_nothing() {
 }
 
 #[test]
-fn profiles_are_per_class_and_stack_with_bids() {
+fn profiles_are_per_class() {
     // The profile for medium does not help a light placement.
     let i = input(
         &[(Class::Light, Scope::Pr, 1)],
@@ -1286,20 +1146,6 @@ fn profiles_are_per_class_and_stack_with_bids() {
         ],
     );
     assert_eq!(only_drone(&allocate(&i)), "a");
-    // A bidding drone's score includes its profile.
-    let mut warm = bid(Class::Light, Scope::Pr);
-    warm.cache_affinity = 100;
-    let fast = DroneState {
-        bids: vec![bid(Class::Light, Scope::Pr)],
-        ..profiled("b", Class::Light, 2000, 1000, 1000)
-    };
-    let i = input(
-        &[(Class::Light, Scope::Pr, 1)],
-        vec![bidder("a", warm), fast],
-    );
-    // a: 3*100 = 300; b: 1000 from the profile.
-    assert_eq!(only_drone(&allocate(&i)), "b");
-    assert_eq!(allocate(&i), allocate(&i));
 }
 
 /// A big, fast, idle cloud drone, as the 52 vCPU burst VMs look on 11/07.
@@ -1314,7 +1160,7 @@ fn burst(id: &str, class: Class, cost: u32) -> DroneState {
 
 #[test]
 fn without_a_cost_a_faster_burst_drone_takes_work_from_an_idle_owned_host() {
-    // The behaviour seen live on 11/07: no drone bids, so nothing prices
+    // The behaviour seen live on 11/07: nothing prices
     // the burst drone and its learned speed wins every grant.
     for class in Class::ALL {
         let i = input(
@@ -1419,18 +1265,6 @@ fn each_decision_names_the_term_that_separated_winner_from_runner_up() {
     assert_eq!(
         reason(vec![loaded, host("b")], vec![]),
         r("b", PlacementReason::Host)
-    );
-    let mut warm = bid(Class::Medium, Scope::Main);
-    warm.cache_affinity = 900;
-    assert_eq!(
-        reason(
-            vec![
-                bidder("a", bid(Class::Medium, Scope::Main)),
-                bidder("b", warm)
-            ],
-            vec![]
-        ),
-        r("b", PlacementReason::Bid)
     );
     assert_eq!(
         reason(vec![host("a"), host("b")], vec![]),

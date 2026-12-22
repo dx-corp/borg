@@ -160,7 +160,6 @@ pub(super) fn place<Q, F>(
             // this tick's class pass and, from its labels, after.
             .map(|g| ActiveLease::of_grant(g, LeaseState::Held))
             .collect();
-        super::spend_bids(&mut input.drones, &held);
         input.leases.extend(held);
         grants.extend(placed.grants);
         decisions.extend(placed.decisions);
@@ -179,8 +178,67 @@ pub(super) fn place<Q, F>(
 /// those drones is held for it.
 pub(super) const HOLD_AFTER_SECS: i64 = 30 * 60;
 
-/// Hold a drone for each pinned group whose main job has waited
-/// [`HOLD_AFTER_SECS`] with no runner minted for it. Run after [`place`] and
+/// How long a deploy job pinned to labelled drones may wait before one of
+/// those drones is held for it. Deploy work keeps first claim and pages at 15
+/// minutes queued (`BorgDeployJobQueuedNoRunner`), so its hold comes sooner.
+pub(super) const DEPLOY_HOLD_AFTER_SECS: i64 = 5 * 60;
+
+/// Split `groups` by the scope of each job's class label: the groups with
+/// only their `scope` jobs, and the groups with the rest. A group left with
+/// no job is not returned on that side. Deploy work keeps first claim on the
+/// fleet, and that includes a deploy job pinned to a few labelled drones:
+/// placed after the scope-wide deploy pass, it found its only carriers
+/// already filled with deploy work any other deploy drone could take
+/// (2026-12-21: the Dex live gate, pinned by `cgroup-host-ns` to
+/// borg-deploy-pve50, queued 15 to 17 minutes at a time while light deploy
+/// checks took every slot that freed there and three GCE deploy drones had
+/// room).
+///
+/// A group pinned by a burst pool's own label (`pool_labels`) stays whole in
+/// the rest: every drone of that pool carries it, so it is not scarce, and
+/// the hundreds of publish jobs that ask for one would otherwise all go
+/// before the deploy work any deploy drone can take.
+pub(super) fn split_scope(
+    groups: &BTreeMap<PinKey, PinnedGroup>,
+    classes: &Classes,
+    pool_labels: &[String],
+    scope: Scope,
+) -> (BTreeMap<PinKey, PinnedGroup>, BTreeMap<PinKey, PinnedGroup>) {
+    let mut matching = BTreeMap::new();
+    let mut rest = BTreeMap::new();
+    for (key, group) in groups {
+        if pool_labels
+            .iter()
+            .any(|l| group.wants.contains(&l.to_ascii_lowercase()))
+        {
+            rest.insert(key.clone(), group.clone());
+            continue;
+        }
+        let (in_scope, others): (Vec<QueuedJob>, Vec<QueuedJob>) =
+            group.jobs.iter().cloned().partition(|j| {
+                j.labels
+                    .iter()
+                    .find_map(|l| classes.parse_label(l))
+                    .is_some_and(|(_, s)| s == scope)
+            });
+        for (side, jobs) in [(&mut matching, in_scope), (&mut rest, others)] {
+            if !jobs.is_empty() {
+                side.insert(
+                    key.clone(),
+                    PinnedGroup {
+                        jobs,
+                        ..group.clone()
+                    },
+                );
+            }
+        }
+    }
+    (matching, rest)
+}
+
+/// Hold a drone for each pinned group whose `scope` job has waited
+/// `after_secs` ([`HOLD_AFTER_SECS`] for main, [`DEPLOY_HOLD_AFTER_SECS`] for
+/// deploy) with no runner minted for it. Run after [`place`] and
 /// before class demand: the held drone takes no class this pass (its
 /// `blocked_classes` is every class), so its room is not refilled with other
 /// work as its leases finish, and the next pinned pass places the job on it
@@ -197,15 +255,16 @@ pub(super) fn hold(
     groups: &BTreeMap<PinKey, PinnedGroup>,
     input: &mut AllocatorInput,
     now: OffsetDateTime,
+    (scope, after_secs): (Scope, i64),
 ) -> Vec<Reservation> {
     let mut holds: Vec<Reservation> = Vec::new();
     for group in groups.values() {
         let Some(class) = group
             .jobs
             .iter()
-            .filter(|j| (now - j.created_at).whole_seconds() >= HOLD_AFTER_SECS)
+            .filter(|j| (now - j.created_at).whole_seconds() >= after_secs)
             .filter_map(|j| j.labels.iter().find_map(|l| input.classes.parse_label(l)))
-            .filter(|&(_, scope)| scope == Scope::Main)
+            .filter(|&(_, s)| s == scope)
             .map(|(class, _)| class)
             .max()
         else {
@@ -215,7 +274,7 @@ pub(super) fn hold(
         let covered = input.leases.iter().any(|l| {
             group.drones.contains(&l.drone_id)
                 && matches!(l.state, LeaseState::Pending | LeaseState::Held)
-                && l.scope == Scope::Main
+                && l.scope == scope
                 && l.class == class
                 && (mem_need.is_none() || l.mem_floor_mib == mem_need)
         });
@@ -229,7 +288,7 @@ pub(super) fn hold(
             .filter(|d| {
                 group.drones.contains(&d.id)
                     && d.accepting
-                    && d.trust.admits(Scope::Main)
+                    && d.trust.admits(scope)
                     && !d.blocked_classes.contains(&class)
                     && d.vcpu >= spec.vcpu
                     && d.mem_mib >= mem_need.unwrap_or(spec.mem_mib)
@@ -245,13 +304,14 @@ pub(super) fn hold(
             d.blocked_classes = Class::ALL.to_vec();
         }
         tracing::info!(
-            "pinned hold: {id} held for {} ({class:?} main, waited over {HOLD_AFTER_SECS}s)",
+            "pinned hold: {id} held for {} ({class:?} {}, waited over {after_secs}s)",
             describe_key(&group.wants, &group.mem_labels, &group.disk_labels),
+            scope.as_str(),
         );
         holds.push(Reservation {
             drone_id: id,
             class,
-            scope: Scope::Main,
+            scope,
         });
     }
     holds
@@ -451,7 +511,6 @@ pub(super) fn describe(groups: &BTreeMap<PinKey, PinnedGroup>, now: OffsetDateTi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classes::disk_label;
 
     fn job(id: u64, labels: &[&str]) -> QueuedJob {
         QueuedJob {
@@ -656,6 +715,8 @@ mod tests {
         (jobs, groups, drones)
     }
 
+    const MAIN: (Scope, i64) = (Scope::Main, HOLD_AFTER_SECS);
+
     fn after(secs: i64) -> OffsetDateTime {
         OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(secs)
     }
@@ -664,7 +725,7 @@ mod tests {
     fn a_main_job_pinned_past_the_threshold_holds_the_largest_carrier_from_class_work() {
         let (_, groups, drones) = hawk_fleet();
         let mut input = hold_input(drones, Vec::new());
-        let holds = hold(&groups, &mut input, after(HOLD_AFTER_SECS));
+        let holds = hold(&groups, &mut input, after(HOLD_AFTER_SECS), MAIN);
         assert_eq!(
             holds,
             [Reservation {
@@ -702,7 +763,7 @@ mod tests {
         let (_, groups, drones) = hawk_fleet();
         // Younger than the threshold.
         let mut input = hold_input(drones.clone(), Vec::new());
-        assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS - 1)).is_empty());
+        assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS - 1), MAIN).is_empty());
         assert!(input.drones.iter().all(|d| d.blocked_classes.is_empty()));
         // A runner minted for it (pending, with its memory floor) covers it.
         let pending = ActiveLease {
@@ -715,7 +776,7 @@ mod tests {
             mem_floor_mib: Some(18 << 10),
         };
         let mut input = hold_input(drones.clone(), vec![pending]);
-        assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS)).is_empty());
+        assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS), MAIN).is_empty());
         // Pull-request work never holds a drone.
         let pr = [job(
             2,
@@ -725,7 +786,86 @@ mod tests {
             [("big".to_owned(), vec!["cgroup-host-ns".to_owned()])].into();
         let (_, pr_groups) = split(&pr, &Classes::default(), &extra, &[]);
         let mut input = hold_input(drones, Vec::new());
-        assert!(hold(&pr_groups, &mut input, after(10 * HOLD_AFTER_SECS)).is_empty());
+        assert!(hold(&pr_groups, &mut input, after(10 * HOLD_AFTER_SECS), MAIN).is_empty());
+    }
+
+    #[test]
+    fn deploy_jobs_split_from_their_group_and_hold_a_deploy_carrier_sooner() {
+        let jobs = [
+            job(1, &["borg-ci-medium-deploy", "cgroup-host-ns"]),
+            job(2, &["borg-ci-heavy", "cgroup-host-ns"]),
+        ];
+        let extra: HashMap<String, Vec<String>> = [
+            ("pve".to_owned(), vec!["cgroup-host-ns".to_owned()]),
+            ("shared".to_owned(), vec!["cgroup-host-ns".to_owned()]),
+        ]
+        .into();
+        let (_, groups) = split(&jobs, &Classes::default(), &extra, &[]);
+        let (deploy, rest) = split_scope(&groups, &Classes::default(), &[], Scope::Deploy);
+        let only = |g: &BTreeMap<PinKey, PinnedGroup>| -> Vec<u64> {
+            g.values()
+                .flat_map(|g| g.jobs.iter().map(|j| j.id))
+                .collect()
+        };
+        assert_eq!(only(&deploy), [1]);
+        assert_eq!(only(&rest), [2]);
+        assert_eq!(deploy.values().next().unwrap().drones.len(), 2);
+
+        // Only the deploy-trusted carrier can be held for the deploy job.
+        let mut pve = drone("pve", 200);
+        pve.trust = crate::classes::Trust::Deploy;
+        let mut shared = drone("shared", 200);
+        shared.mem_mib = 122_880;
+        let deploy_rule = (Scope::Deploy, DEPLOY_HOLD_AFTER_SECS);
+        let mut input = hold_input(vec![pve.clone(), shared.clone()], Vec::new());
+        assert!(
+            hold(
+                &deploy,
+                &mut input,
+                after(DEPLOY_HOLD_AFTER_SECS - 1),
+                deploy_rule
+            )
+            .is_empty()
+        );
+        let mut input = hold_input(vec![pve, shared], Vec::new());
+        assert_eq!(
+            hold(
+                &deploy,
+                &mut input,
+                after(DEPLOY_HOLD_AFTER_SECS),
+                deploy_rule
+            ),
+            [Reservation {
+                drone_id: "pve".into(),
+                class: Class::Medium,
+                scope: Scope::Deploy,
+            }]
+        );
+        let pve = input.drones.iter().find(|d| d.id == "pve").unwrap();
+        assert_eq!(pve.blocked_classes, Class::ALL.to_vec());
+    }
+
+    #[test]
+    fn a_burst_pools_own_label_gives_its_deploy_jobs_no_first_claim() {
+        let jobs = [
+            job(1, &["borg-ci-medium-deploy", "GCP-usc1"]),
+            job(2, &["borg-ci-medium-deploy", "cgroup-host-ns"]),
+        ];
+        let pool = ["GCP-usc1".to_owned()];
+        let extra: HashMap<String, Vec<String>> = [
+            ("gce".to_owned(), vec!["gcp-usc1".to_owned()]),
+            ("pve".to_owned(), vec!["cgroup-host-ns".to_owned()]),
+        ]
+        .into();
+        let (_, groups) = split(&jobs, &Classes::default(), &extra, &pool);
+        let (first, rest) = split_scope(&groups, &Classes::default(), &pool, Scope::Deploy);
+        let ids = |g: &BTreeMap<PinKey, PinnedGroup>| -> Vec<u64> {
+            g.values()
+                .flat_map(|g| g.jobs.iter().map(|j| j.id))
+                .collect()
+        };
+        assert_eq!(ids(&first), [2]);
+        assert_eq!(ids(&rest), [1]);
     }
 
     #[test]
@@ -887,7 +1027,6 @@ mod tests {
         for bad in ["borg-mem-0g", "borg-mem-g", "borg-mem-18", "borg-mem-9999g"] {
             assert_eq!(parse_mem_label(bad), None, "{bad}");
         }
-        assert_eq!(crate::classes::mem_label(18), "borg-mem-18g");
     }
 
     #[test]
@@ -1118,6 +1257,5 @@ mod tests {
         ] {
             assert_eq!(parse_disk_label(bad), None, "{bad}");
         }
-        assert_eq!(disk_label(32), "borg-disk-32g");
     }
 }

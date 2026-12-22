@@ -95,8 +95,7 @@ Do not expose the entire queen: its status, metrics and diagnostic routes are
 unauthenticated private endpoints. An application gateway must allow only the
 authenticated client work-unit methods needed by the client, enforce body/log
 limits and redact Authorization headers. Drone, bootstrap and administrator
-surfaces must stay private. Existing tailnet drone enrollment depends on direct
-peer identity and must not be put behind a generic reverse proxy.
+surfaces must stay private.
 
 The current dx-corp queen is a private Proxmox/LAN service, not a deployed K8s
 public ingress. IaC owns network/DNS changes and K8s owns any proposed cluster

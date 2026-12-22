@@ -268,7 +268,6 @@ mod tests {
             accepting: true,
             max_leases: None,
             class_caps: std::collections::BTreeMap::new(),
-            bids: Vec::new(),
             profiles: Vec::new(),
             blocked_classes: Vec::new(),
             trust: crate::classes::Trust::Shared,

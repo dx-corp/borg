@@ -43,10 +43,10 @@ fn one() -> Allocation {
 }
 
 #[test]
-fn traces_actual_winner_and_order_with_bid_and_profile_terms() {
+fn traces_actual_winner_and_order_with_the_profile_term() {
     let mut a = host("a");
-    a.bids = serde_json::from_value(json!([{"class":"light","scope":"main","available_slots":1,"cache_affinity":1000,"expires_at":100}])).unwrap();
     a.profiles = serde_json::from_value(json!([{"class":"light","speed_permille":1500,"speed_confidence_permille":1000,"reliability_permille":1000}])).unwrap();
+    a.class_caps.insert(Class::Light, 1);
     let result = allocate(&input(vec![a, host("b")], 2));
     assert_eq!(
         result
@@ -66,12 +66,9 @@ fn traces_actual_winner_and_order_with_bid_and_profile_terms() {
     );
     assert_eq!(result.decisions[1].grant_order, 1);
     let first = &result.decisions[0].candidates[0];
-    assert_eq!(
-        (first.bid_score, first.profile_score, first.score),
-        (3000, 500, Some(3500))
-    );
+    assert_eq!((first.profile_score, first.score), (500, Some(500)));
     let second = &result.decisions[1].candidates[0];
-    assert!(second.rejection_reasons.contains(&Rejection::BidExhausted));
+    assert!(second.rejection_reasons.contains(&Rejection::ClassCap));
     assert_eq!(
         second.room.mem_mib,
         first.room.mem_mib - result.grants[0].mem_mib
@@ -200,11 +197,9 @@ fn inherited_reservations_are_enforced_and_explained_at_the_selection_boundary()
 }
 
 #[test]
-fn fair_single_unit_selection_uses_the_real_backlog_for_bid_pressure() {
-    let mut drone = host("a");
-    drone.bids = serde_json::from_value(json!([{"class":"light","scope":"main","available_slots":10,"min_pressure":500,"expires_at":100}])).unwrap();
-    let i = input(vec![drone], 1);
-    assert!(allocate(&i).grants.is_empty());
+fn fair_single_unit_selection_reports_the_real_backlog_pressure() {
+    let i = input(vec![host("a")], 1);
+    assert!(allocate(&i).decisions[0].pressure < 500);
     let backlog = [Demand {
         class: Class::Light,
         scope: Scope::Main,
@@ -218,44 +213,6 @@ fn fair_single_unit_selection_uses_the_real_backlog_for_bid_pressure() {
     );
     assert_eq!(result.decisions[0].pressure, 1000);
     assert_eq!(result.decisions[0].winner.as_deref(), Some("a"));
-}
-
-#[test]
-fn starvation_never_reserves_a_host_that_declines_the_demand() {
-    let mut drone = host("a");
-    drone.bids = serde_json::from_value(
-        json!([{"class":"heavy","scope":"main","available_slots":0,"expires_at":100}]),
-    )
-    .unwrap();
-    let mut i = input(vec![drone], 0);
-    i.demand.push(Demand {
-        class: Class::Heavy,
-        scope: Scope::Main,
-        count: 1,
-    });
-    i.leases.push(ActiveLease {
-        drone_id: "a".into(),
-        class: Class::Light,
-        scope: Scope::Main,
-        state: LeaseState::Running,
-        disk_mib: None,
-        mem_mib: None,
-        mem_floor_mib: None,
-    });
-    i.queue_ages.push(QueueAge {
-        class: Class::Heavy,
-        scope: Scope::Main,
-        oldest_age_secs: 60,
-    });
-    i.starvation_after_secs = Some(30);
-    let result = allocate(&i);
-    assert!(result.reserved_for.is_empty());
-    assert_eq!(result.decisions[0].reservation, None);
-    assert!(
-        result.decisions[0].candidates[0]
-            .rejection_reasons
-            .contains(&Rejection::BidExhausted)
-    );
 }
 
 #[test]

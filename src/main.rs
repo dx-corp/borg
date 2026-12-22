@@ -21,7 +21,6 @@ use borg::probe::{self, system::SystemHost};
 use borg::queen::Queen;
 use borg::requeue::Requeuer;
 use borg::store::Store;
-use borg::tailnet::{TailnetEnroll, TailscaledWhois};
 use borg::update;
 use clap::{Args, Parser, Subcommand};
 
@@ -1111,16 +1110,6 @@ async fn run_queen(path: &Path) -> Result<()> {
         }
         None => None,
     };
-    let tailnet = cfg.tailnet_enroll.clone().map(|settings| {
-        tracing::info!(
-            "tailnet enrollment enabled via {}",
-            settings.socket_path.display()
-        );
-        TailnetEnroll {
-            verifier: Arc::new(TailscaledWhois::new(settings.socket_path.clone())),
-            settings,
-        }
-    });
     let control_token = match &cfg.control {
         Some(c) => Some(
             borg::control::load_token(&c.token_path)
@@ -1140,9 +1129,6 @@ async fn run_queen(path: &Path) -> Result<()> {
     }
     if let Some(client) = gce {
         queen = queen.with_gce(client);
-    }
-    if let Some(t) = tailnet {
-        queen = queen.with_tailnet_enroll(t);
     }
     if let Some(j) = janitor {
         queen = queen.with_janitor(j);

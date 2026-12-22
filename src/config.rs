@@ -9,14 +9,12 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::allocator::{AdmissionThresholds, WarmFloor, default_warm_floors};
-use crate::classes::{Class, Classes, ClassesError};
+use crate::classes::{Class, Classes, ClassesError, Scope};
 use crate::envcontract::ContractSettings;
 use crate::health::HealthSettings;
 use crate::preempt::PreemptSettings;
 use crate::profile::ProfileSettings;
 use crate::rollout::RolloutSettings;
-use crate::schedule::WarmSchedule;
-use crate::tailnet::TailnetEnrollSettings;
 use crate::units::UnitSettings;
 
 #[derive(Debug, thiserror::Error)]
@@ -125,6 +123,12 @@ pub struct JanitorSettings {
     /// merged. Leave out workflows that run on the `closed` event.
     #[serde(default)]
     pub(crate) closed_pr_workflows: Vec<String>,
+    /// Workflows, by file path or name, whose `pull_request` runs are cancelled
+    /// while the pull request conflicts with its base, and re-run on their own
+    /// if the same head merges again (`janitor_conflicts.rs`). List only
+    /// workflows whose result is useless until the conflict is gone.
+    #[serde(default)]
+    pub(crate) conflicting_pr_workflows: Vec<String>,
     /// Branches whose queued `push` runs are cancelled when a newer run of the
     /// same workflow on the branch is queued or running. Running push runs
     /// are never cancelled.
@@ -285,14 +289,12 @@ fn default_janitor_max() -> u32 {
 /// allocator fills idle owned hosts first and a burst drone only gets work
 /// owned hosts have no room or admission for. A burst drone that stops getting
 /// leases then drains on the burst rule's idle timer.
-///
-/// With `dry_run` (the default) placement is unchanged: each pass the queen
-/// also runs the allocator with the cost applied and reports in `/status`
-/// `placement` where those grants would have gone against where they went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PlacementSettings {
-    pub(crate) dry_run: bool,
+    /// Accepted and ignored when `false`, so a config written for the removed
+    /// comparison mode still loads; `true` is rejected.
+    dry_run: bool,
     /// Relative slot-hour cost of a burst drone (1000 = owned). The default,
     /// 5000, outweighs the largest speed and idle terms, so a faster idle
     /// burst drone still loses to an owned host with room.
@@ -302,7 +304,7 @@ pub struct PlacementSettings {
 impl Default for PlacementSettings {
     fn default() -> Self {
         Self {
-            dry_run: true,
+            dry_run: false,
             burst_cost_permille: 5000,
         }
     }
@@ -373,9 +375,25 @@ pub struct CapacityAlarmSettings {
     pub(crate) classes: Vec<Class>,
     pub(crate) max_slots: u32,
     pub(crate) after_secs: i64,
-    /// A main or deploy job queued this long raises `job_stuck`, naming the
-    /// job, whatever class demand says; 0 turns it off.
+    /// A main job queued this long raises `job_stuck`, naming the job,
+    /// whatever class demand says; 0 turns it off.
     pub(crate) job_wait_secs: i64,
+    /// The same for a deploy job. Shorter: a deploy job normally starts
+    /// within minutes, and production waits on it.
+    pub(crate) deploy_job_wait_secs: i64,
+}
+
+impl CapacityAlarmSettings {
+    /// How long a job of `scope` may queue before it is stuck. `None`: never,
+    /// as for pull-request jobs, which yield to main by design.
+    pub(crate) fn job_wait_for(&self, scope: Scope) -> Option<i64> {
+        let secs = match scope {
+            Scope::Deploy => self.deploy_job_wait_secs,
+            Scope::Main => self.job_wait_secs,
+            Scope::Pr => 0,
+        };
+        (self.enabled && secs > 0).then_some(secs)
+    }
 }
 
 impl Default for CapacityAlarmSettings {
@@ -386,6 +404,7 @@ impl Default for CapacityAlarmSettings {
             max_slots: 2,
             after_secs: 600,
             job_wait_secs: 3600,
+            deploy_job_wait_secs: 720,
         }
     }
 }
@@ -661,12 +680,6 @@ pub struct QueenConfig {
     pub classes: Classes,
     #[serde(default = "default_warm_floors")]
     pub warm_floors: Vec<WarmFloor>,
-    /// Time-of-day raises to the warm floors; see [`crate::schedule`].
-    #[serde(default)]
-    pub warm_schedule: WarmSchedule,
-    /// Absent (the default) disables `POST /v1/enroll`; see [`crate::tailnet`].
-    #[serde(default)]
-    pub tailnet_enroll: Option<TailnetEnrollSettings>,
     /// The build environment contract checked before work is placed on a drone;
     /// off by default. See [`crate::envcontract`].
     #[serde(default)]
@@ -1015,12 +1028,6 @@ impl QueenConfig {
         if let Some(st) = &self.standby {
             st.validate().map_err(ConfigError::Invalid)?;
         }
-        if let Some(t) = &self.tailnet_enroll {
-            t.validate().map_err(ConfigError::Invalid)?;
-        }
-        self.warm_schedule
-            .validate()
-            .map_err(ConfigError::Invalid)?;
         if let Some(j) = &self.supersede_janitor
             && (j.interval_secs == 0 || j.max_cancels_per_pass == 0)
         {
@@ -1043,6 +1050,9 @@ impl QueenConfig {
         }
         if let Some(p) = &self.preemption {
             p.validate().map_err(ConfigError::Invalid)?;
+        }
+        if self.placement.dry_run {
+            return bad("placement.dry_run was removed: the burst cost always applies");
         }
         if !(crate::allocator::OWNED_COST_PERMILLE..=100_000)
             .contains(&self.placement.burst_cost_permille)
@@ -1393,28 +1403,6 @@ mod tests {
     fn zero_telemetry_retention_is_rejected() {
         let json = MIN.replace("\"repos\"", "\"telemetry_retention_days\":0,\"repos\"");
         assert!(QueenConfig::from_json(&json).is_err());
-    }
-
-    #[test]
-    fn tailnet_enroll_is_off_by_default_and_needs_an_allowlist() {
-        assert!(
-            QueenConfig::from_json(MIN)
-                .unwrap()
-                .tailnet_enroll
-                .is_none()
-        );
-        let with = |t: &str| {
-            QueenConfig::from_json(
-                &MIN.replace("\"repos\"", &format!("\"tailnet_enroll\":{t},\"repos\"")),
-            )
-        };
-        assert!(with("{}").is_err());
-        assert!(with(r#"{"allowed_tags":["ci"]}"#).is_err());
-        let ok = with(r#"{"allowed_tags":["tag:ci"]}"#).unwrap();
-        assert_eq!(
-            ok.tailnet_enroll.unwrap().socket_path.to_str(),
-            Some("/var/run/tailscale/tailscaled.sock")
-        );
     }
 
     #[test]

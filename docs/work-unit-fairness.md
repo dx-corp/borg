@@ -16,7 +16,7 @@ capacity_share_percent = 25
 
 Set the share to zero to retain strict CI-first scheduling. Placement within the
 scheduling budget still depends on owner caps, available CPU and memory, lease
-limits, trust, quarantine, platform, toolchain, environment contracts and bids. A host with no eligible capacity
+limits, trust, quarantine, platform, toolchain and environment contracts. A host with no eligible capacity
 cannot make progress on a queued unit.
 
 Client selection considers units already in flight and rotates across clients.

@@ -11,7 +11,7 @@ Configuration, scheduling, drone administration, and protocol details for
 - [Queen](#queen)
   - [Job telemetry](#job-telemetry)
   - [Per-job host diagnostics](#per-job-host-diagnostics)
-  - [Drone bids and demand pressure](#drone-bids-and-demand-pressure)
+  - [Demand pressure and placement scores](#demand-pressure-and-placement-scores)
   - [Build environment contract](#build-environment-contract)
   - [borg run](#borg-run)
   - [Work units (gate and hook runs)](#work-units-gate-and-hook-runs)
@@ -22,7 +22,6 @@ Configuration, scheduling, drone administration, and protocol details for
   - [Learned job memory](#learned-job-memory)
   - [Owned hosts before burst](#owned-hosts-before-burst)
   - [Host health](#host-health)
-  - [Tailnet enrollment](#tailnet-enrollment)
   - [Cloud burst drones](#cloud-burst-drones)
   - [Deploy-trust drone](#deploy-trust-drone)
   - [Starvation guard](#starvation-guard)
@@ -138,12 +137,8 @@ version. The queen sends that target as `desired_version`; drones update
 between jobs. Configure `rollout.previous_version` to gate the rollout
 through canaries and waves (see [Quorum rollout](#quorum-rollout)).
 
-`warm_floors` keep idle runners alive per class and scope; the optional
-`warm_schedule` raises them in time-of-day windows (`{"class": "light", "scope":
-"pr", "count": 4, "start": "08:00", "end": "20:00", "days": ["mon", "tue"]}`)
-at a fixed `utc_offset_minutes`. A window never lowers a floor. Floors and
-windows may name `"scope": "deploy"`; the allocator keeps those runners on
-deploy drones.
+`warm_floors` keep idle runners alive per class and scope. A floor may name
+`"scope": "deploy"`; the allocator keeps those runners on deploy drones.
 
 Pending runners absorb queued demand of the same label: a pending
 pull-request runner (it carries the bare label) may absorb main demand, but
@@ -339,36 +334,16 @@ lookup found it afterwards (see [GitHub job feedback](#github-job-feedback)).
 A job that starts and finishes between polls has a row without `job_id`, and
 `/jobs/{job_id}` returns 404 for it.
 
-### Drone bids and demand pressure
+### Demand pressure and placement scores
 
-A drone may add `bids` to its heartbeat: at most one per `(class, scope)` it is
-willing to serve. The queen answers every heartbeat with `pressure`, the
-demand pressure (0 to 1000) per class, so the drone can set its bids against it.
+`/status` and `borg_demand_pressure{class}` show a demand pressure (0 to 1000)
+per class: 0 when every queued job has a runner coming, 1000 when unplaced jobs
+outnumber idle slots two to one or a job is starving.
 
-```json
-{ "class": "medium", "scope": "pr", "available_slots": 2,
-  "estimated_start_ms": 1500, "cache_affinity": 800, "resource_pressure": 150,
-  "estimated_cost": 1000, "confidence": 900, "min_pressure": 0, "expires_at": 1760000000 }
-```
-
-`cache_affinity`, `resource_pressure`, `confidence` and `min_pressure` are
-permille (0 to 1000; larger values are clamped); `estimated_cost` is relative
-(1000 is fleet typical); `expires_at` is Unix seconds, after which the queen
-ignores the bid. `min_pressure` is the drone's response threshold: it does not
-want this work while the class's pressure is below it, so a warm idle host
-reports 0, a cold host something higher, and a workstation whose owner is
-active something high. Starving demand overrides every threshold.
-
-The allocator drops a bid with no `available_slots` or above the current
-pressure, and scores the rest with integers:
-`3*cache_affinity - 3*resource_pressure - 2*start - 1*(cost-1000)`, where
-`start` is `estimated_start_ms` as permille of 60 s, all scaled by
-`confidence/1000`. A drone's total score is that bid score plus its learned
-profile term (see [Learned profiles](#learned-profiles)) plus a host term. The
-highest score wins; ties go to the tightest memory fit, then the drone name. A drone that sends no bids, or only expired ones, is
-treated as before (always eligible, neutral score); a drone that bids but not
-for a key declines that key. GitHub still chooses which queued job a runner
-takes: bids steer only which host receives a freshly minted runner.
+Among drones that may take a lease, the highest score wins: the learned profile
+term (see [Learned profiles](#learned-profiles)) plus the host and cost terms.
+Ties go to the tightest memory fit, then the drone name. GitHub still chooses
+which queued job a runner takes, so scores decide only which host gets it.
 
 ### Build environment contract
 
@@ -586,7 +561,7 @@ that also serves people (`{"wsl-desktop": ["light", "medium"]}` keeps heavy unit
 off the desktop that hosts desk-build). A drone it does not name runs any class;
 runner leases are unaffected.
 
-Units are placed by the runner allocator (class capacity, owner caps, bids,
+Units are placed by the runner allocator (class capacity, owner caps,
 profiles, quarantine and probation) on drones whose `<os>-<arch>` matches, using
 capacity left after CI runner demand. Among queued units the order is the one
 runner leases use: `deploy` before `main` before `pr`, older first within a
@@ -1102,7 +1077,7 @@ version before the gate's first pass.
 
 The queen builds per-drone, per-class profiles from telemetry: speed against the
 fleet median for the same job family (the job name without matrix suffixes) and
-reliability from host-caused failures only. They add to the bid score in
+reliability from host-caused failures only. They add to the placement score in
 proportion to the evidence, so proven faster and more reliable hosts are
 preferred when placing a runner. See `profiles` in the queen config and
 `profiles[]` in `/status`.
@@ -1117,7 +1092,7 @@ drones that are fast and idle first. A host that is historically slow (speed
 550 permille costs 450 points) or loaded (PSI 450 permille costs 450 points)
 gets work only when nothing better has room, and above the admission
 thresholds it gets none. Light work keeps packing onto the tightest fit.
-`/explain` shows each candidate's `host` term next to `bid` and `profile`.
+`/explain` shows each candidate's `host` term next to `profile`.
 
 ### Learned job memory
 
@@ -1264,13 +1239,13 @@ guard still apply.
 ### Owned hosts before burst
 
 Paid burst drones (names matching `drone_expiry.burst_prefixes`) carry a cost
-term: `-(burst_cost_permille - 1000)`, 0 for owned hosts. Drones send no bids
-today, so without it a burst VM's larger, faster profile wins every grant, the
+term: `-(burst_cost_permille - 1000)`, 0 for owned hosts.
+Without it a burst VM's larger, faster profile wins every grant, the
 VM is never idle long enough to drain, and owned hosts sit empty. The default
 `burst_cost_permille` of 5000 (a 4000-point penalty) outweighs the speed and
 idle terms, so a burst drone only gets work no owned host has room or admission
 for. The cost reorders eligible drones only: trust, admission, environment,
-owner caps and bid thresholds still decide who may take a lease.
+and owner caps still decide who may take a lease.
 
 Among burst drones, medium, heavy and light work goes to the one with the
 largest share of its vCPUs in use that still has room, so one paid machine fills
@@ -1279,16 +1254,12 @@ opposite rule for medium and heavy work: the idle one first. CPU and memory
 admission still close a burst drone that is saturated.
 
 ```json
-"placement": {"dry_run": true, "burst_cost_permille": 5000}
+"placement": {"burst_cost_permille": 5000}
 ```
 
-`dry_run` is the default. Placement is unchanged, and each pass the queen also
-runs the allocator with the cost applied and reports in `/status` `placement`:
-`grants` and `burst_grants` (what it did), `would_grants` and
-`would_burst_grants` (what the costed pass would have done), `moved` (actual
-grants the costed pass would have placed on another drone or not at all) and
-the newest `recent` moves. Set `dry_run: false` once the comparison looks
-right; `/explain` then shows each candidate's `cost_score`.
+`/status` `placement` counts `grants` and `burst_grants` since the queen
+started, and `/explain` shows each candidate's `cost_score`. `dry_run: false`
+from an older config is accepted and ignored; `dry_run: true` is rejected.
 
 The same switch makes the profile term follow the queue. GitHub, not borg,
 picks which queued job a fresh runner takes, so a runner is minted for the
@@ -1300,8 +1271,8 @@ drone that runs it fastest, and new or rare families fall back to the class
 profile. `/status` `queue[].families` lists the most-queued families per label.
 
 Every allocator decision records a `reason`: the term that separated the
-winner from the best other eligible drone (`cost`, `profile`, `host` or
-`bid`), `spares_larger` when it was kept off a drone that larger waiting
+winner from the best other eligible drone (`cost`, `profile` or
+`host`), `spares_larger` when it was kept off a drone that larger waiting
 work can use, or `only_eligible`, `tightest_fit` or `name` when nothing else
 did.
 `/explain` shows it with each candidate's terms, and `/status`
@@ -1373,8 +1344,9 @@ alarm is on by default for heavy and medium, with `max_slots` 2 and
 
 `capacity_starved` judges class demand, and a job pinned to labelled drones
 (`cgroup-host-ns`, `borg-mem-<N>g`, ...) is split out of class demand, so it
-never sees one. The per-job alarm does: a main or deploy job queued for
-`capacity_alarm.job_wait_secs` (default 3600; 0 turns it off) logs a
+never sees one. The per-job alarm does: a main job queued for
+`capacity_alarm.job_wait_secs` (default 3600) or a deploy job queued for
+`capacity_alarm.deploy_job_wait_secs` (default 720), 0 turning either off, logs a
 `job_stuck` event (drone `fleet`) naming the repository, run, job, labels and
 wait, once per job, and `job_unstuck` when it leaves the queue. `/status`
 `stuck_jobs` lists them longest first, and `borg_stuck_jobs{scope}` counts
@@ -1439,17 +1411,7 @@ Production Prometheus scrapes `/metrics` through the tailnet (job
 | `borg_drone_host_invariant_failing{drone,check}` | 1 per host invariant the drone reports broken (`ip_forward`, `docker_daemon`, `container_network`, `disk`, `slots`; `drone::invariants`). The drone takes no leases while any but `disk` fails (disk has its own admission). `slots` means every slot directory holds files the drone could not remove, as root through Docker either, so it can start nothing (see [slots](#slots-path-remapping-and-compile-cache-keys)). The container network check runs a `busybox` container on the default bridge that must resolve and connect to `host_invariants.probe_host:probe_port` (github.com:443) at startup and every `interval_secs` (600). A failed probe is run again after 60 seconds, so a probe that did not finish keeps the drone out for about a minute; it still takes no leases until a probe passes. A probe that did not finish reports why in `host_invariant_failures[].detail` (at most 300 characters): timed out after 120 s, or the exit code (125 means docker could not run the container, an image pull or daemon error), then the first three stderr lines. The image comes from `host_invariants.probe_image` (`busybox:1.37`, which is Docker Hub unless the daemon has a registry mirror), pulled when missing; point it at a mirror a host without Docker Hub access can reach. |
 | `borg_drone_active_leases{drone}` / `borg_drone_accepting{drone}` | Leases the drone runs, and whether it takes new ones: a drone with free capacity 0 and no leases while its class has queued jobs is stuck. |
 
-### Tailnet enrollment
-
-Optional and off by default. With a `tailnet_enroll` block
-(`allowed_tags`, `allowed_users`, optional `socket_path` for the local
-tailscaled), `POST /v1/enroll` identifies the caller through the local
-tailscaled (`whois` by remote address) and, if the node carries an allowed tag
-(or, for an untagged node, belongs to an allowed user), enrolls a drone named
-after the node and returns `{"name", "token"}` once. The queen must see the
-caller's tailnet address directly (bind it to the tailnet address, no proxy in
-front), and its service user needs access to the tailscaled socket
-(`tailscale set --operator=<user>`). A node that is already enrolled gets 409.
+### Supersede janitor
 
 The optional supersede janitor cancels queued pull-request workflow runs whose
 head commit is no longer the pull request's head. Add a `supersede_janitor`
@@ -1611,6 +1573,36 @@ live; set it to false after reading the log. The janitor's own `dry_run` and
 `max_cancels_per_pass` apply as well. The App needs
 Contents: read on each `source_repos` repository for the compare.
 
+#### Conflicting pull requests (`conflicting_pr_workflows`)
+
+A pull request that conflicts with main cannot land at its current head, yet its
+queued jobs take a runner from one that can. For the listed workflows (paths or
+names) the janitor *parks* such a run: it records the run in the queen's
+`parked_runs` table, then cancels it. A run is parked only when it is a queued
+or running `pull_request` run from the repository itself, not on a `mergify/`
+branch, none of its jobs is running, and a pull request read in that pass is
+open at the run's head with `mergeable: false` and `mergeable_state: dirty`.
+While GitHub answers `mergeable: null` the run is kept. At most ten runs are
+parked in a pass.
+
+Each pass then reads the pull request of every parked run:
+
+* closed, or at another head: the row is dropped. A push or a reopen starts its
+  own runs.
+* mergeable again at the same head, because main moved: the queen calls
+  `POST /repos/{repo}/actions/runs/{run}/rerun-failed-jobs`, which re-runs the
+  cancelled and failed jobs and keeps the passed ones, then drops the row.
+* anything else, a refused re-run included: the row stays for the next pass.
+
+Rows are resumed even after the list is emptied. `/status` `janitor.conflicts`
+(last pass) and `janitor.conflicts_total` count `parked`, `resumed`, `dropped`,
+`waiting`, `would_park` (in `dry_run`) and `errors`.
+
+A run with a failed job is not treated this way: a red job does not mean the
+required check failed (`merge-gate` passes on failures main already has), its
+other jobs report what else is wrong, and re-running the one failed job by hand
+would not bring cancelled siblings back.
+
 When the janitor is enabled, `GET /status` has a `janitor` object:
 
 * `since`: unix time the queen started; `total` counts from here.
@@ -1710,8 +1702,6 @@ untrusted:
 - Join with an ephemeral, pre-approved, tagged auth key (for example
   `tag:borg-drone`). In the tailnet policy, allow that tag to reach only the
   queen's port. Nothing else on the tailnet should be reachable from it.
-- Enroll through [tailnet enrollment](#tailnet-enrollment) with that tag in
-  `allowed_tags`, so no token is copied onto the VM by hand.
 - Create the VM without cloud credentials: no service account and no API
   scopes, so a job cannot read the metadata server for a cloud token.
 - Put the VM on a dedicated network with no inbound firewall rules. Manage it
@@ -1828,6 +1818,38 @@ While they apply, `/status` `burst.budget.temporary` shows every active raise
 with its `expires_at`, `approved_by` and `reason`. `borg queen-ctl status`
 prints one `budget: temporary until <expires_at>` line per active raise.
 
+#### Pacing the day's dollars (`burst.pacing`)
+
+The budget day is a UTC day, so it resets at 16:00 Pacific. Without pacing the
+shared pools spend it first come, first served, and every shared drone drains at
+once when the line is reached: on 2026-12-21 that was 15:15 UTC, 07:15 Pacific.
+
+```json
+"pacing": {"front_share": 0.9, "cover_hours": 4}
+```
+
+`front_share` of a shared pool's line is available from 00:00 UTC and the rest
+is released evenly over the day. A drone is created only when the release at
+`cover_hours` from now (or at the day's end, if sooner) covers what is spent
+plus those hours of every running drone and the new one. As the line comes near,
+the pool runs fewer drones for longer. What is not spent stays released, and all
+of it is out by the end of the day.
+
+- Pacing only holds back creates (pool outcome `paced`). It never drains a
+  drone, and the caps above still decide when one must stop.
+- Deploy-only pools are not paced; what they spend counts. A shared pool's own
+  `reserve_usd_per_day` is already set aside for it, so creates that fit in it
+  are not paced either.
+- With pacing on, hours past midnight UTC are not held back from today's
+  headroom, and a pool's `reserve_usd_per_day` holds no more than the pool at its
+  `max_drones` could still spend before midnight. Otherwise the last hours'
+  dollars would go unspent.
+
+`src/burst/tests/replay.rs` replays the recorded demand of 2026-12-20 and
+2026-12-21 with the committed config, with and without pacing. Print waits and
+machines by hour with
+`cargo test -p borg --lib burst::tests::replay -- --nocapture`.
+
 #### Burst rule (`burst`)
 
 With `reserve_deploy_slot: true`, other burst pools leave one global drone
@@ -1882,7 +1904,7 @@ What it would do is logged as `burst_would_create`, `burst_would_drain`,
 `burst_would_undrain` and `burst_would_delete` health events under the drone
 name `burst`. `/status` `burst` shows the demand weight, the outcome of the
 last pass (`no_demand`, `sustaining`, `provisioning`, `at_max_drones`,
-`no_headroom`, `over_budget` or `create`) with a count per outcome since the
+`no_headroom`, `paced`, `over_budget` or `create`) with a count per outcome since the
 queen started, simulated spend in drone-hours and dollars, and the simulated
 VMs. Metrics: `borg_burst_dry_run`, `borg_burst_drones{kind}`,
 `borg_burst_drone_hours{window}`, `borg_burst_budget_drone_hours{window}`,

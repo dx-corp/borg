@@ -48,11 +48,6 @@ pub fn disk_labels_mib(labels: &[String]) -> Option<u64> {
         .map(|gib| gib << 10)
 }
 
-/// The label that asks for `gib` GiB of free work disk.
-pub fn disk_label(gib: u64) -> String {
-    format!("{DISK_LABEL_PREFIX}{gib}g")
-}
-
 /// A job label declaring the least memory the job needs on top of its class:
 /// `borg-mem-<N>g` reserves at least N GiB, whatever the queen learned the job
 /// uses ([`crate::jobmem`]). Like a disk label no drone carries it: the queen
@@ -82,11 +77,6 @@ pub fn mem_labels_mib(labels: &[String]) -> Option<u64> {
         .filter_map(|l| parse_mem_label(l))
         .max()
         .map(|gib| gib << 10)
-}
-
-/// The label that declares `gib` GiB of memory.
-pub fn mem_label(gib: u64) -> String {
-    format!("{MEM_LABEL_PREFIX}{gib}g")
 }
 
 /// Whether `label` asks the queen for resources (`borg-disk-<N>g`,

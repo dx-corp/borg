@@ -1,5 +1,8 @@
 use super::*;
 
+mod pacing;
+#[cfg(borg_mono)]
+mod replay;
 mod reserve;
 
 const BLOCK: &str = r#"{
@@ -2684,8 +2687,8 @@ fn a_pool_reserve_keeps_light_gates_running_after_the_shared_pool_spends_its_lin
     assert!(pools_with(|v| v["pools"][1]["reserve_usd_per_day"] = json!(-1.0)).is_err());
 }
 
-/// The committed config's day raise expires independently of the year-end
-/// raise; after both expire, the base budget applies without a cleanup edit.
+/// The committed config's raise lasts through the end of the year; after it
+/// expires, the base budget applies without a cleanup edit.
 #[cfg(borg_mono)]
 #[test]
 fn the_committed_year_end_raise_expires_on_its_own() {
@@ -2694,7 +2697,6 @@ fn the_committed_year_end_raise_expires_on_its_own() {
         .unwrap()
         .burst
         .expect("burst settings");
-    let one_day_end = rfc3339_unix("2026-12-15T08:00:00Z").unwrap();
     let year_end = rfc3339_unix("2027-01-01T08:00:00Z").unwrap();
     let shared = |s: &BurstSettings| {
         s.pools
@@ -2704,32 +2706,8 @@ fn the_committed_year_end_raise_expires_on_its_own() {
             .map(|p| p.max_drones)
     };
 
-    let during = c.at(one_day_end - 1);
+    let during = c.at(year_end - 1);
     let b = &during.budget;
-    assert_eq!(
-        (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
-        (Some(450.0), Some(9000.0))
-    );
-    assert_eq!(
-        (b.drone_hours_per_day, b.drone_hours_per_month),
-        (480.0, 9000.0)
-    );
-    assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
-    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(425.0));
-    assert_eq!((during.max_drones, shared(&during)), (20, Some(6)));
-    assert_eq!(b.temporary.len(), 2);
-    assert_eq!(b.temporary[0].expires_at, "2027-01-01T08:00:00Z");
-    assert_eq!(b.temporary[1].expires_at, "2026-12-15T08:00:00Z");
-    let light = during
-        .pools()
-        .into_iter()
-        .find(|p| p.name == "light")
-        .expect("light pool");
-    assert_eq!(light.reserve_usd_per_day, 40.0, "light gates keep a floor");
-    assert_eq!(light.max_drones, 10, "the one-day light pool raise");
-
-    let year_end_raise = c.at(one_day_end);
-    let b = &year_end_raise.budget;
     assert_eq!(
         (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
         (Some(300.0), Some(9000.0))
@@ -2738,14 +2716,19 @@ fn the_committed_year_end_raise_expires_on_its_own() {
         (b.drone_hours_per_day, b.drone_hours_per_month),
         (360.0, 9000.0)
     );
+    assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0));
+    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
+    assert_eq!((during.max_drones, shared(&during)), (16, Some(6)));
     assert!(b.temporary_overrides.is_empty());
     assert_eq!(b.temporary.len(), 1);
     assert_eq!(b.temporary[0].expires_at, "2027-01-01T08:00:00Z");
-    assert_eq!(b.usd_per_day_for(Trust::Shared), Some(275.0));
-    assert_eq!(
-        (year_end_raise.max_drones, shared(&year_end_raise)),
-        (16, Some(6))
-    );
+    let light = during
+        .pools()
+        .into_iter()
+        .find(|p| p.name == "light")
+        .expect("light pool");
+    assert_eq!(light.reserve_usd_per_day, 40.0, "light gates keep a floor");
+    assert_eq!(light.max_drones, 6);
 
     for now in [year_end, year_end + 1, year_end + 30 * 86_400] {
         let after = c.at(now);

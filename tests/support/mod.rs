@@ -85,6 +85,9 @@ pub struct MockState {
     pub pr_runs: Vec<Value>,
     /// Current head sha per pull request number.
     pub pulls: HashMap<u64, String>,
+    /// Fields a pull request read answers besides its head: `state`,
+    /// `mergeable`, `mergeable_state`.
+    pub pull_fields: HashMap<u64, Value>,
     /// Pull requests per head branch as `GET /pulls?head=` lists them,
     /// newest first; a branch without an entry lists none.
     pub pulls_by_head: HashMap<String, Vec<Value>>,
@@ -113,6 +116,9 @@ pub struct MockState {
     pub reruns: Vec<u64>,
     /// Status code a job's rerun answers instead of 201.
     pub rerun_status: HashMap<u64, u16>,
+    /// Runs whose failed and cancelled jobs were re-run. `rerun_status`
+    /// applies to them by run id.
+    pub run_reruns: Vec<u64>,
     /// Reads of a single run (janitor or requeuer).
     pub run_reads: u32,
     /// When set, the next single-run read signals the first `Notify` and
@@ -537,6 +543,22 @@ async fn rerun_job(
     StatusCode::CREATED
 }
 
+async fn rerun_failed_jobs(
+    State(s): State<Shared>,
+    h: HeaderMap,
+    Path((_o, _r, id)): Path<(String, String, u64)>,
+) -> StatusCode {
+    if check_janitor(&h).is_err() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let mut st = lock(&s);
+    if let Some(code) = st.rerun_status.get(&id) {
+        return StatusCode::from_u16(*code).unwrap();
+    }
+    st.run_reruns.push(id);
+    StatusCode::CREATED
+}
+
 fn check_pulls(st: &MockState, h: &HeaderMap) -> Result<(), StatusCode> {
     match bearer(h) {
         Some(MIRROR_TOKEN) => Ok(()),
@@ -574,7 +596,11 @@ async fn pull(
         .get(&n)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(json!({"state": "open", "head": {"sha": sha}})))
+    let mut body = json!({"state": "open", "head": {"sha": sha}});
+    if let Some(fields) = lock(&s).pull_fields.get(&n).and_then(Value::as_object) {
+        body.as_object_mut().unwrap().extend(fields.clone());
+    }
+    Ok(Json(body))
 }
 
 async fn branch_ref(
@@ -789,7 +815,7 @@ pub fn capacity() -> Capacity {
 impl Harness {
     /// `extra` is merged into the queen config; warm floors default to none.
     pub async fn start(extra: Value) -> Self {
-        Self::start_with(extra, borg::tailnet::StaticIdentities::default()).await
+        Self::start_with_store(extra, Store::open_in_memory().await.unwrap()).await
     }
 
     pub async fn start_follower(leader_url: &str) -> Self {
@@ -799,39 +825,22 @@ impl Harness {
     pub async fn start_follower_with(extra: Value, leader_url: &str) -> Self {
         Self::start_with_store_role(
             extra,
-            borg::tailnet::StaticIdentities::default(),
             Store::open_in_memory().await.unwrap(),
             Some(leader_url.to_owned()),
         )
         .await
     }
 
-    /// Like `start`, with a fake tailnet identity table (callers all connect
-    /// from 127.0.0.1) behind `tailnet_enroll` when the config enables it.
-    pub async fn start_with(extra: Value, identities: borg::tailnet::StaticIdentities) -> Self {
-        Self::start_with_store(extra, identities, Store::open_in_memory().await.unwrap()).await
-    }
-
     pub async fn start_file(extra: Value, path: &std::path::Path) -> Self {
-        Self::start_with_store(
-            extra,
-            borg::tailnet::StaticIdentities::default(),
-            Store::open(path).await.unwrap(),
-        )
-        .await
+        Self::start_with_store(extra, Store::open(path).await.unwrap()).await
     }
 
-    async fn start_with_store(
-        extra: Value,
-        identities: borg::tailnet::StaticIdentities,
-        store: Store,
-    ) -> Self {
-        Self::start_with_store_role(extra, identities, store, None).await
+    async fn start_with_store(extra: Value, store: Store) -> Self {
+        Self::start_with_store_role(extra, store, None).await
     }
 
     async fn start_with_store_role(
         extra: Value,
-        identities: borg::tailnet::StaticIdentities,
         store: Store,
         follower_leader_url: Option<String>,
     ) -> Self {
@@ -866,6 +875,10 @@ impl Harness {
             .route(
                 "/repos/{owner}/{repo}/git/ref/heads/{*branch}",
                 get(branch_ref),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs/{run}/rerun-failed-jobs",
+                post(rerun_failed_jobs),
             )
             .route("/repos/{owner}/{repo}/pulls", get(pulls_by_head))
             .route("/repos/{owner}/{repo}/pulls/{n}", get(pull))
@@ -1054,12 +1067,6 @@ impl Harness {
         )
         .unwrap();
         queen = queen.with_host_lost(host_lost);
-        if let Some(settings) = queen.config().tailnet_enroll.clone() {
-            queen = queen.with_tailnet_enroll(borg::tailnet::TailnetEnroll {
-                verifier: Arc::new(identities),
-                settings,
-            });
-        }
         if let Some(settings) = queen.config().mirror_auth.clone() {
             let client =
                 GithubClient::new(&gh_url, ORG, &settings.app_id, private_pem.as_bytes()).unwrap();
@@ -1096,13 +1103,7 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let router = api::router(Arc::clone(&queen));
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-        });
+        tokio::spawn(async move { axum::serve(listener, router).await });
         Self {
             mock,
             queen,
@@ -1151,7 +1152,7 @@ impl Harness {
             .unwrap()
     }
 
-    /// Heartbeat with extra request fields (e.g. `bids`) merged in. Like
+    /// Heartbeat with extra request fields (e.g. `caps`) merged in. Like
     /// every harness heartbeat it says the drone runs units unless `extra`
     /// says otherwise.
     pub async fn heartbeat_with(&self, token: &str, extra: Value) -> Value {
@@ -1240,6 +1241,15 @@ impl Harness {
     pub async fn janitor_pass(&self) -> borg::janitor::PassReport {
         let repos = self.queen.config().repos.clone();
         self.queen.janitor().unwrap().pass(&repos).await
+    }
+
+    pub async fn conflict_pass(&self) -> borg::janitor::ConflictReport {
+        let repos = self.queen.config().repos.clone();
+        let janitor = self.queen.janitor().unwrap();
+        janitor
+            .conflict_pass(self.queen.store(), &repos)
+            .await
+            .unwrap()
     }
 
     /// Record a preemption of `job` in `run` at unix time `at`.
