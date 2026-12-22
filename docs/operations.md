@@ -1441,6 +1441,13 @@ payloads, and publication waits on those exact runs. Each cancellation is logged
 the id of the run that was kept. With `dry_run` the log and `would_cancel` show
 what would have been cancelled.
 
+A land-green replay tests main plus one pull request from a `workflow_dispatch`
+run, which GitHub links to no pull request. land-green names it
+`replay for #<number> <head>`. The janitor cancels a run with that name once
+the pull request is closed or at another head, counted in `closed_pr`. When the
+pull request cannot be read, the run is kept. A re-run of such a run keeps its
+name, so the next pass cancels it again.
+
 `dead_merge_queue_runs = true` cancels `merge_group` runs whose merge-queue
 branch (`gh-readonly-queue/...`) no longer exists: the queue entry merged or
 left the queue, so the run's verdict is moot. The ref is read with

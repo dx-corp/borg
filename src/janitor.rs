@@ -43,6 +43,9 @@
 //!   cancelling, so a run whose status changed in between is left alone;
 //! * only `pull_request` runs that name exactly one pull request are touched;
 //!   runs from forks (no pull request attached) and merge groups never are;
+//! * a dispatched run named `replay for #<number> <head>` (land-green testing
+//!   main plus that pull request) is cancelled when the pulls API shows the
+//!   pull request closed or at another head; a failed read keeps it;
 //! * the pull request's current head comes from the run's `pull_requests`
 //!   entry, which GitHub fills at read time with the open pull requests whose
 //!   head matches, and from the pulls API only when that entry has no head;
@@ -685,12 +688,30 @@ impl Janitor {
         let mut branches = BranchPulls::default();
         for run in runs {
             let running = run.status == "in_progress";
-            if run.event != "pull_request"
+            let replay = replay_of(run);
+            if run.event != "pull_request" && replay.is_none()
                 || !(run.status == "queued" || running && st.cancel_running)
             {
                 continue;
             }
             let why = match run.pull_requests.as_slice() {
+                _ if replay.is_some() => {
+                    let Some((number, head)) = replay else {
+                        continue;
+                    };
+                    report.considered += 1;
+                    match self.pull_state(repo, number).await {
+                        Ok(pull) if pull.open_at(head) => continue,
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!("janitor: {repo} #{number}: {e}; run {} kept", run.id);
+                            report.errors += 1;
+                            continue;
+                        }
+                    }
+                    report.closed_pr += 1;
+                    format!("replay for #{number}: closed or no longer at {head}")
+                }
                 // No open pull request matches this same-repository run: its
                 // pull request was closed or merged, or moved to another head.
                 // A fork's run never names a pull request either; forks are
@@ -1176,6 +1197,19 @@ fn tally(
 
 /// Prefix of the branches GitHub's merge queue creates for each entry.
 const MERGE_QUEUE_PREFIX: &str = "gh-readonly-queue/";
+
+/// The pull request and head a land-green replay tests, from the run name its
+/// workflow gives it: `replay for #<number> <head>`. A replay is dispatched on
+/// `main`, so GitHub links it to no pull request.
+fn replay_of(run: &Run) -> Option<(u64, &str)> {
+    let (number, head) = run
+        .display_title
+        .strip_prefix("replay for #")
+        .filter(|_| run.event == "workflow_dispatch")?
+        .split_once(' ')?;
+    let sha = head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit());
+    Some((number.parse().ok()?, head)).filter(|_| sha)
+}
 
 /// `merge_group` runs on a merge-queue branch that may be cancelled once that
 /// branch is gone: queued ones, and running ones with `cancel_running`.

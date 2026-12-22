@@ -23,6 +23,8 @@
 //! are re-run and the row is dropped once GitHub accepts. Anything else,
 //! a refused re-run included, keeps the row for the next pass.
 
+use std::collections::btree_map::Entry;
+
 use super::*;
 use crate::store::{ParkedRun, Store, StoreError};
 
@@ -63,7 +65,7 @@ impl ConflictReport {
 
 /// `GET /pulls/{n}`.
 #[derive(Debug, Clone, Deserialize)]
-struct PullState {
+pub(super) struct PullState {
     state: String,
     head: HeadSha,
     #[serde(default)]
@@ -78,7 +80,7 @@ struct HeadSha {
 }
 
 impl PullState {
-    fn open_at(&self, head: &str) -> bool {
+    pub(super) fn open_at(&self, head: &str) -> bool {
         self.state == "open" && self.head.sha == head
     }
 
@@ -122,7 +124,7 @@ impl Janitor {
         Ok(report)
     }
 
-    async fn pull_state(&self, repo: &str, pr: u64) -> Result<PullState, GithubError> {
+    pub(super) async fn pull_state(&self, repo: &str, pr: u64) -> Result<PullState, GithubError> {
         self.get_contents(&format!("/repos/{repo}/pulls/{pr}"))
             .await
     }
@@ -165,7 +167,7 @@ impl Janitor {
             if *budget == 0 {
                 break;
             }
-            if let std::collections::btree_map::Entry::Vacant(slot) = pulls.entry(pr.number) {
+            if let Entry::Vacant(slot) = pulls.entry(pr.number) {
                 let read = match self.pull_state(repo, pr.number).await {
                     Ok(p) => Some(p),
                     Err(e) => {
