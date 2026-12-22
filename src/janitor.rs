@@ -206,7 +206,7 @@ pub struct JanitorView {
     /// once per pass, so these grow with time even when nothing changes.
     pub total: PassReport,
     /// What the last conflict pass did (`conflicting_pr_workflows`).
-    pub conflicts: ConflictReport,
+    conflicts: ConflictReport,
     /// Sums over every conflict pass since `since`.
     conflicts_total: ConflictReport,
 }

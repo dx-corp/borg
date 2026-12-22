@@ -9,13 +9,13 @@ use super::{Store, StoreError};
 /// One parked run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParkedRun {
-    pub repo: String,
+    pub(crate) repo: String,
     pub run_id: u64,
-    pub pr: u64,
-    pub head_sha: String,
+    pub(crate) pr: u64,
+    pub(crate) head_sha: String,
     /// The attempt that was cancelled; a later one means someone re-ran it.
-    pub run_attempt: u64,
-    pub parked_at: i64,
+    pub(crate) run_attempt: u64,
+    pub(crate) parked_at: i64,
 }
 
 fn signed(v: u64) -> i64 {

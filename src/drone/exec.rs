@@ -90,7 +90,19 @@ impl SystemExec {
             reason = "reclaim test: run the system sleep executable or its fixture copy with a fixed duration and fixture cwd"
         )]
         let mut command = Command::new(program);
-        command.arg("30").current_dir(cwd).spawn()
+        command.arg("30").current_dir(cwd);
+        // A concurrent fork can inherit the fixture copy's write descriptor
+        // until exec. Linux refuses to execute the copy during that window.
+        let mut retries = 0;
+        loop {
+            match command.spawn() {
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && retries < 10 => {
+                    retries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn output(&self, program: &str, args: &[&str], grouped: bool) -> io::Result<Output> {
