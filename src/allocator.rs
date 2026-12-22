@@ -754,7 +754,7 @@ pub struct Reservation {
 pub struct Allocation {
     pub grants: Vec<Grant>,
     pub unmet: Vec<Unmet>,
-    pub reserved_for: Vec<Reservation>,
+    pub(crate) reserved_for: Vec<Reservation>,
     /// Demand pressure per class this pass, to publish to drones.
     pub pressure: Vec<ClassPressure>,
     /// Slots each class could still be granted before this pass's grants.
