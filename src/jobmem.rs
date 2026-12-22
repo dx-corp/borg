@@ -68,6 +68,24 @@ use crate::classes::{Class, Classes, Scope};
 const ROUND_MIB: u64 = 64;
 /// The trailing window of finished leases the usage report covers.
 pub(crate) const USAGE_WINDOW_SECS: i64 = 86_400;
+/// When every drone had stopped reporting a job's peak as summed resident
+/// memory (#34481, rolled out 2026-12-20 22:43Z). A lease that started before
+/// may have counted a shared page once per process.
+const CGROUP_PEAKS_SINCE: i64 = 1_797_806_580;
+/// The jobs whose earlier readings no longer raise them above their class
+/// size: repository, workflow id, job name. On 2026-12-21 one such reading
+/// each made `(workspace-rest)` reserve 49,554 MiB (its later run peaked at
+/// 15,632) and `(rest)` 31,552 (later runs: 21,516 at most), and hetzner-ci-1
+/// was booked full while its host used 14 GiB. Other jobs keep every reading.
+/// Dead once the readings leave the 14-day window, on 2027-01-03.
+const RESUMMED_JOBS: [(&str, u64, &str); 2] = [
+    (
+        "dx-corp/mono",
+        357_447_168,
+        "full-rust-test-shard (workspace-rest)",
+    ),
+    ("dx-corp/mono", 348_974_717, "merge-gate-tests (rest)"),
+];
 /// Most learned jobs listed in `/status`, largest saving first.
 const JOBS_SHOWN: usize = 50;
 
@@ -210,6 +228,18 @@ impl JobSample {
     }
 }
 
+/// Whether `sample`, of the job `key`, is a reading that may not raise the job
+/// above its class size: see [`RESUMMED_JOBS`].
+fn summed_rss(key: &JobKey, sample: &JobSample) -> bool {
+    let started = sample
+        .finished_at
+        .saturating_sub_unsigned(sample.duration_secs);
+    started < CGROUP_PEAKS_SINCE
+        && RESUMMED_JOBS.iter().any(|&(repo, id, name)| {
+            (repo, id, name) == (&key.repo, key.workflow_id, &key.job_name)
+        })
+}
+
 /// What one job is known to need.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobMemory {
@@ -300,6 +330,10 @@ pub fn build_job_memory(
 ) -> JobMemoryProfiles {
     struct Acc {
         peaks: Vec<u64>,
+        /// Of `peaks`, those that may raise the job above its class size,
+        /// where some may not ([`summed_rss`]).
+        unsummed: Vec<u64>,
+        summed: bool,
         oom_kills: u32,
         /// The most an OOM-killed lease says the job needs.
         oom_need: u64,
@@ -353,8 +387,11 @@ pub fn build_job_memory(
             }
             continue;
         };
+        let summed = summed_rss(&key, sample);
         let acc = by.entry(key).or_insert(Acc {
             peaks: Vec::new(),
+            unsummed: Vec::new(),
+            summed: false,
             oom_kills: 0,
             oom_need: 0,
             workflow: None,
@@ -369,6 +406,11 @@ pub fn build_job_memory(
         }
         if let Some(peak) = sample.peak_rss_mib {
             acc.peaks.push(peak);
+            if summed {
+                acc.summed = true;
+            } else {
+                acc.unsummed.push(peak);
+            }
         }
         if sample.oom_killed {
             acc.oom_kills += 1;
@@ -381,8 +423,11 @@ pub fn build_job_memory(
     for (key, mut acc) in by {
         acc.peaks.sort_unstable();
         let peak_max = acc.peaks.last().copied().unwrap_or(0);
-        let learned = (acc.peaks.len() >= min)
-            .then(|| scaled(percentile(&acc.peaks, s.percentile), s.margin_pct).max(s.floor_mib));
+        let learn = |peaks: &[u64]| {
+            (peaks.len() >= min)
+                .then(|| scaled(percentile(peaks, s.percentile), s.margin_pct).max(s.floor_mib))
+        };
+        let learned = learn(&acc.peaks);
         // An OOM kill counts whatever the sample count: the job is known to
         // need at least its class. And whichever rule made the profile, it
         // is never under the largest peak seen (see the module docs): with
@@ -391,6 +436,16 @@ pub fn build_job_memory(
         let reserve = match (learned, acc.oom_kills > 0) {
             (None, false) => continue,
             (learned, _) => learned.unwrap_or(0).max(acc.oom_need).max(peak_max),
+        };
+        // Above its class size only on later readings or an OOM kill.
+        let reserve = if acc.summed {
+            acc.unsummed.sort_unstable();
+            let later = learn(&acc.unsummed)
+                .max(acc.unsummed.last().copied())
+                .unwrap_or(0);
+            reserve.min(later.max(acc.oom_need).max(classes.spec(key.class).mem_mib))
+        } else {
+            reserve
         };
         let class = key.class;
         jobs.insert(
@@ -813,6 +868,55 @@ mod tests {
             &JobMemorySettings::default(),
             1_000,
         )
+    }
+
+    #[test]
+    fn a_summed_rss_reading_raises_neither_named_job_above_its_class() {
+        let lane = "full-rust-test-shard (workspace-rest)";
+        let class = Class::Heavy;
+        let class_mem = Classes::default().spec(class).mem_mib;
+        let reading = |name: &str, peak, finished_at| JobSample {
+            repo: Some("dx-corp/mono".into()),
+            workflow_id: Some(357_447_168),
+            finished_at,
+            ..sample(name, class, peak)
+        };
+        // A lease is old by when it started: this one ended after the change.
+        let old = CGROUP_PEAKS_SINCE + 99;
+        let later = CGROUP_PEAKS_SINCE + 100;
+        let reserve = |name: &str, samples: &[JobSample]| {
+            learn(samples).reserve_for(JobRef {
+                repo: "dx-corp/mono",
+                workflow_id: Some(357_447_168),
+                job_name: name,
+                class,
+            })
+        };
+        let big = class_mem * 2;
+        let history = |name: &str, finished_at| {
+            let mut v = vec![reading(name, 8_000, old); 5];
+            v.push(reading(name, big, finished_at));
+            v
+        };
+        assert_eq!(reserve(lane, &history(lane, old)), Some(rounded(class_mem)));
+        // The same reading from a later lease still raises the job.
+        assert_eq!(reserve(lane, &history(lane, later)), Some(rounded(big)));
+        // So does an OOM kill, old or not.
+        let mut killed = history(lane, old);
+        killed.push(JobSample {
+            oom_killed: true,
+            ..reading(lane, class_mem, old)
+        });
+        assert_eq!(reserve(lane, &killed), Some(rounded(class_mem * 2)));
+        // Lane 2, of the same workflow, keeps every reading.
+        let lane2 = "full-rust-test-shard (workspace-rest lane 2)";
+        assert_eq!(
+            reserve(lane2, &history(lane2, old)),
+            Some(rounded(scaled(big, 125)))
+        );
+        // Under the class size an old reading still counts.
+        let small = vec![reading(lane, 8_000, old); 5];
+        assert_eq!(reserve(lane, &small), Some(rounded(10_000)));
     }
 
     #[test]

@@ -1120,6 +1120,11 @@ later runs reserve at least the class size, and twice the killed lease's peak,
 whatever the sample count. The queen keeps the first result of a lease it had
 already ended (a runner deregisters before its drone reports).
 
+Two jobs, `full-rust-test-shard (workspace-rest)` and `merge-gate-tests (rest)`,
+have readings from before 2026-12-20 22:43Z that counted shared pages once per
+process. Those readings no longer raise them above the class size; later
+readings and OOM kills do (`RESUMMED_JOBS`).
+
 An OOM kill always holds something back, from the next pass, even before the
 queen knows whose it was:
 
