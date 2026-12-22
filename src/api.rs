@@ -42,7 +42,7 @@ use crate::allocator::{
     ActiveLease, AdmissionState, DroneState, HostCaps, Reservation, Unmet, admissible_slots,
     free_room, max_slots,
 };
-use crate::bid::{ClassPressure, DroneBid};
+use crate::bid::ClassPressure;
 use crate::classes::{Class, Scope, Trust};
 use crate::enroll::hash_token;
 use crate::envcontract::{
@@ -100,10 +100,6 @@ pub struct HeartbeatRequest {
     /// The borg version the drone runs (reported for rollout tracking).
     #[serde(default)]
     pub version: Option<String>,
-    /// One bid per `(class, scope)` the drone is willing to serve; see
-    /// [`crate::bid`]. Empty for drones that do not bid.
-    #[serde(default)]
-    pub bids: Vec<DroneBid>,
     /// Build-box reclaim stats and new audit entries; see [`crate::reclaim`].
     #[serde(default)]
     pub reclaim: Option<ReclaimStats>,
@@ -216,9 +212,6 @@ pub struct HeartbeatResponse {
     /// instruction, keep the current version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_version: Option<String>,
-    /// Demand pressure per class, for the drone to set its bids against.
-    #[serde(default)]
-    pub pressure: Vec<ClassPressure>,
     /// Leases the queen preempted for higher-priority demand; stop their jobs
     /// (resent until the lease ends).
     #[serde(default)]
@@ -572,7 +565,6 @@ async fn heartbeat(
     store.set_extra_labels(&drone, &req.extra_labels).await?;
     store.set_trust(&drone, req.trust).await?;
     store.set_runs_units(&drone, req.runs_units).await?;
-    store.set_bids(&drone, &sanitize::bids(&req.bids)).await?;
     if let Some(facts) = &req.env_facts {
         let facts = sanitize::facts(facts, now);
         queen.note_cpu_pressure(&drone, facts.observed_at, facts.cpu_psi_some_avg10_pm);
@@ -736,7 +728,6 @@ async fn heartbeat(
         units,
         cancel_units,
         desired_version: queen.desired_version(&drone),
-        pressure: queen.snapshot().pressure,
         cancel_leases,
         standby,
         start_standby,
@@ -1080,8 +1071,7 @@ pub struct Status {
     /// What this queen runs: version (binary digest), build commit and start
     /// time. Absent for a queen built without [`crate::queen::QueenBuild`].
     queen: Option<crate::queen::QueenBuild>,
-    /// Cost-aware placement (owned hosts before burst): where grants went
-    /// and, in dry-run, where they would have gone.
+    /// Cost-aware placement (owned hosts before burst): where grants went.
     placement: crate::placement::PlacementView,
     pub rollout: RolloutStatus,
     pub warm_floors: Vec<crate::allocator::WarmFloor>,
@@ -2426,7 +2416,7 @@ pub fn render_metrics(status: &Status) -> String {
     );
     gauge(
         "borg_warm_floor",
-        "Idle runners the queen keeps warm per class and scope right now (base floors plus the schedule).",
+        "Idle runners the queen keeps warm per class and scope right now.",
         status
             .warm_floors
             .iter()
@@ -2440,7 +2430,7 @@ pub fn render_metrics(status: &Status) -> String {
     );
     gauge(
         "borg_demand_pressure",
-        "Demand pressure per class (0-1000) published to drones for their bids.",
+        "Demand pressure per class (0-1000).",
         status
             .pressure
             .iter()

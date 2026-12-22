@@ -1144,11 +1144,11 @@ async fn active_units_reduce_client_priority_even_across_toolchains() {
 }
 
 #[tokio::test]
-async fn unit_share_never_overrides_owner_caps_or_unavailable_bids() {
+async fn unit_share_never_overrides_owner_caps() {
     let r = Rig::new(json!({"starvation_after_secs": 1})).await;
     let d = r.h.enroll("d1").await;
-    r.h.heartbeat_with(&d, json!({"caps": {"max_vcpu": 4, "max_leases": 2},
-        "bids": [{"class":"light", "scope":"pr", "available_slots": 1, "expires_at": r.base.unix_timestamp() + 1000}]})).await;
+    r.h.heartbeat_with(&d, json!({"caps": {"max_vcpu": 4, "max_leases": 1}}))
+        .await;
     sustained_ci(&r);
     let (_, heavy) = r.submit(&r.unit(json!({"class": "heavy"}))).await;
     for n in 0..3 {
@@ -1169,14 +1169,15 @@ async fn unit_share_never_overrides_owner_caps_or_unavailable_bids() {
     assert_eq!(
         units.len(),
         1,
-        "a heartbeat bid slot is shared by both allocation passes"
+        "the one lease slot is shared by both allocation passes"
     );
     assert!(r.h.queen.store().active_leases().await.unwrap().is_empty());
     assert!(
         r.h.status().await["reserved_for"]
             .as_array()
             .unwrap()
-            .is_empty(),
+            .iter()
+            .all(|v| v["class"] != "heavy"),
         "an impossible heavy unit cannot reserve this capped host"
     );
 }
@@ -1282,35 +1283,6 @@ async fn aging_does_not_reserve_a_host_missing_the_units_toolchain() {
             .iter()
             .all(|row| row.decision.reservation.is_none())
     );
-}
-
-#[tokio::test]
-async fn per_unit_fairness_preserves_backlog_bid_pressure() {
-    let r = Rig::new(json!({})).await;
-    let d = r.h.enroll("d1").await;
-    r.h.heartbeat_with(
-        &d,
-        json!({"bids":[{"class":"light","scope":"pr",
-        "available_slots":8,"min_pressure":500,"expires_at":r.base.unix_timestamp()+1000}]}),
-    )
-    .await;
-    for n in 0..8 {
-        r.submit(&r.unit(json!({"argv":["job",n.to_string()]})))
-            .await;
-    }
-    sustained_ci(&r);
-    r.tick(5).await;
-    assert_eq!(
-        r.h.queen
-            .store()
-            .units_in(&[borg::units::UnitState::Leased])
-            .await
-            .unwrap()
-            .len(),
-        2,
-        "eight queued units create pressure500; selecting one fairly must retain the backlog pressure"
-    );
-    assert_eq!(r.h.queen.store().active_leases().await.unwrap().len(), 6);
 }
 
 #[tokio::test]
@@ -1465,15 +1437,10 @@ async fn unit_history_uses_effective_capability_requirements_and_freshness() {
 }
 
 #[tokio::test]
-async fn leased_units_leave_the_backlog_before_the_next_bid_threshold_check() {
+async fn unit_pressure_counts_the_backlog_without_units_already_leased() {
     let r = Rig::new(json!({})).await;
     let d = r.h.enroll("d1").await;
-    r.h.heartbeat_with(
-        &d,
-        json!({"bids":[{"class":"light","scope":"pr",
-        "available_slots":8,"min_pressure":250,"expires_at":r.base.unix_timestamp()+1000}]}),
-    )
-    .await;
+    r.h.heartbeat(&d, &[]).await;
     for n in 0..4 {
         r.submit(&r.unit(json!({"argv":["job",n.to_string()]})))
             .await;
@@ -1487,20 +1454,30 @@ async fn leased_units_leave_the_backlog_before_the_next_bid_threshold_check() {
             .await
             .unwrap()
             .len(),
-        1,
-        "initial pressure4*500/8=250 admits one; remaining3*500/7=214 is below the bid threshold"
+        2,
+        "a quarter of eight slots"
     );
-    assert_eq!(r.h.queen.store().active_leases().await.unwrap().len(), 7);
+    assert_eq!(r.h.queen.store().active_leases().await.unwrap().len(), 6);
     let queued =
         r.h.queen
             .store()
             .units_in(&[borg::units::UnitState::Queued])
             .await
             .unwrap();
-    assert_eq!(queued.len(), 3);
-    let report = explanation(&r, &queued[0].id).await;
-    assert!(report.history.iter().any(|row| row.decision.pressure == 214
-        && row.outcome == borg::explain::PlacementOutcome::Unplaced));
+    assert_eq!(queued.len(), 2);
+    let leased =
+        r.h.queen
+            .store()
+            .units_in(&[borg::units::UnitState::Leased])
+            .await
+            .unwrap();
+    let mut seen = Vec::new();
+    for unit in leased {
+        seen.push(explanation(&r, &unit.id).await.history[0].decision.pressure);
+    }
+    seen.sort_unstable();
+    // Four units for eight idle slots, then three for seven.
+    assert_eq!(seen, vec![3 * 500 / 7, 4 * 500 / 8]);
 }
 
 #[tokio::test]
@@ -1617,10 +1594,11 @@ async fn deploy_prepass_uses_full_uncovered_runner_pressure_before_unit_share() 
     use borg::explain::{PlacementKind, PlacementOutcome};
     let r = Rig::new(json!({})).await;
     let drone = r.h.enroll("deploy").await;
-    r.h.heartbeat_with(&drone, json!({"trust":"deploy","bids":[
-        {"class":"heavy","scope":"deploy","available_slots":1,"min_pressure":750,"expires_at":r.base.unix_timestamp()+1000},
-        {"class":"heavy","scope":"main","available_slots":1,"expires_at":r.base.unix_timestamp()+1000}
-    ]})).await;
+    r.h.heartbeat_with(
+        &drone,
+        json!({"trust":"deploy","caps":{"max_class_leases":{"heavy":1}}}),
+    )
+    .await;
     let client = scoped_client(&r, "gate", Scope::Main).await;
     let (_, unit) = r
         .submit_as(&client, &r.unit(json!({"scope":"main","class":"heavy"})))
@@ -1649,7 +1627,6 @@ async fn deploy_prepass_uses_full_uncovered_runner_pressure_before_unit_share() 
 
 #[tokio::test]
 async fn pending_pr_runner_covering_main_does_not_inflate_deploy_pressure() {
-    use borg::allocator::Rejection;
     use borg::classes::Scope;
     use borg::explain::{PlacementKind, PlacementOutcome};
     let r = Rig::new(json!({})).await;
@@ -1662,10 +1639,11 @@ async fn pending_pr_runner_covering_main_does_not_inflate_deploy_pressure() {
     assert_eq!(pending[0].state, borg::store::LeaseStatus::Pending);
 
     let drone = r.h.enroll("deploy").await;
-    r.h.heartbeat_with(&drone, json!({"trust":"deploy","bids":[
-        {"class":"heavy","scope":"deploy","available_slots":1,"min_pressure":750,"expires_at":r.base.unix_timestamp()+1000},
-        {"class":"heavy","scope":"main","available_slots":1,"expires_at":r.base.unix_timestamp()+1000}
-    ]})).await;
+    r.h.heartbeat_with(
+        &drone,
+        json!({"trust":"deploy","caps":{"max_class_leases":{"heavy":1}}}),
+    )
+    .await;
     let client = scoped_client(&r, "gate", Scope::Main).await;
     let (_, unit) = r
         .submit_as(&client, &r.unit(json!({"scope":"main","class":"heavy"})))
@@ -1677,13 +1655,13 @@ async fn pending_pr_runner_covering_main_does_not_inflate_deploy_pressure() {
     let leases = r.h.queen.store().active_leases().await.unwrap();
     assert_eq!(
         leases.len(),
-        1,
-        "the existing pending PR runner covers Main CI"
+        2,
+        "the pending PR runner covers Main CI, so only Deploy gets a new runner"
     );
-    assert_eq!(leases[0].id, pending[0].id);
+    assert!(leases.iter().any(|l| l.id == pending[0].id));
     assert_eq!(
         state_of(&r, unit["unit_id"].as_str().unwrap()).await,
-        "leased"
+        "queued"
     );
     let history =
         r.h.queen
@@ -1691,18 +1669,11 @@ async fn pending_pr_runner_covering_main_does_not_inflate_deploy_pressure() {
             .placement_history(PlacementKind::Runner, "borg-ci-heavy-deploy", None)
             .await
             .unwrap();
-    assert!(
-        history
-            .iter()
-            .all(|row| row.outcome == PlacementOutcome::Unplaced)
+    assert_eq!(history[0].outcome, PlacementOutcome::Granted);
+    assert_eq!(
+        history[0].decision.pressure, 500,
+        "one uncovered job, not two"
     );
-    assert!(history.iter().any(|row| row.decision.pressure == 500
-        && row.decision.candidates.iter().any(|candidate| {
-            candidate.drone_id == "deploy"
-                && candidate
-                    .rejection_reasons
-                    .contains(&Rejection::BidThreshold)
-        })));
 }
 
 #[tokio::test]

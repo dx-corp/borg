@@ -187,7 +187,7 @@ impl LeaseCgroups {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_proc_root(mut self, proc_root: &Path) -> Self {
         self.proc_root = proc_root.to_path_buf();
         self

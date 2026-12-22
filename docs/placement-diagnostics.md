@@ -23,7 +23,7 @@ it queued. Per-job timings use the Queen's telemetry retention period.
 
 `borg explain` reads decisions captured by the allocator at placement time.
 These records retain the considered hosts, remaining owner-capped resources,
-admission rejections, reservations, bid and profile scores, and selected host.
+admission rejections, reservations, placement scores, and selected host.
 A current `/status` snapshot cannot reconstruct that earlier capacity state.
 
 ```sh

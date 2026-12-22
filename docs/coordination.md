@@ -1,8 +1,7 @@
 # Coordination: least running time inside one fleet
 
-How borg and a merge queue should divide work so the fleet spends the least
-total machine time per landed change, and so the deploy path never waits
-behind pull-request work. This document is the design; the per-feature
+How borg spends the least total machine time per landed change, and keeps the
+deploy path from waiting behind pull-request work. This document is the design; the per-feature
 mechanics are in the [operations guide](operations.md).
 
 ## The problem it solves
@@ -13,15 +12,13 @@ run at once. Three things then go wrong at the same time:
 1. **Priority inversion.** Jobs that gate a deployment (signing a verdict for
    a landed commit, publishing an image, promoting it) queue behind
    pull-request jobs that will be superseded by the next push.
-2. **Waste.** The same tree is tested several times: on the PR head, on the
-   merge-queue batch, and again on the landed commit. Runs for stale heads
+2. **Waste.** The same tree is tested several times: on the PR head and
+   again on the landed commit. Runs for stale heads
    keep running. Duplicate runs for one commit start from different events.
 3. **False capacity.** Slots count memory and vCPUs, so several drones on one
    saturated host all report room while the host's CPU pressure is near 100%.
 
-Mergify's merge queue attacks the second problem on the Git side (batches,
-two-step CI, speculative checks, bisection). Borg attacks all three on the
-runner side. The two meet at the runner label.
+Borg attacks all three on the runner side.
 
 ## Principles
 
@@ -36,9 +33,9 @@ runner side. The two meet at the runner label.
 * **Work that cannot matter is cancelled.** A run for a head that is no
   longer the PR's head, or a second run of the same workflow for the same
   commit, is stopped before it takes a runner.
-* **The queue carries the verdict once.** Heavy suites run once per tested
-  tree (the batch), and a landed commit whose tree equals a passing batch
-  tree reuses that verdict instead of running again.
+* **Each tree is tested once.** Heavy suites run once per tree, and a landed
+  commit whose tree already passed reuses that verdict instead of running
+  again.
 
 ## Borg mechanisms
 
@@ -175,42 +172,10 @@ the owner-only Unix socket `<db_path>.admin.sock`; run the command on the
 active Queen's host as the Queen's user. A follower answers that it is not the
 active leader and changes nothing.
 
-## Merge-queue side
-
-Borg does not decide what to run; the repository's CI and merge queue do.
-The shape that minimizes running time inside the coordination:
-
-1. **Two-step CI.** A pull request runs only a light lane on its head; the
-   heavy graph runs on the merge-queue batch (main plus the batch). The
-   batch requests main-scope runners, so borg already ranks it above PR work.
-2. **Verdict reuse by tree.** A push to the default branch whose git tree
-   equals a passing batch run's tree runs nothing and signs the batch's
-   verdict for its commit. The squash of the last PR in a batch has that
-   tree; the earlier squashes do not. With one pending run per concurrency
-   group, those intermediate pushes replace each other and only the newest
-   and the one already running cost anything.
-3. **Per-job attestation.** Each heavy job signs its own unit on success, so
-   a run that is replaced still banks what it finished and the next run tests
-   only what is left. Without this, a starved default-branch run grows every
-   time it is replaced.
-4. **Parallelism sized to the fleet.** `max_parallel_checks` and per-scope
-   capacity must not exceed the heavy slots the fleet can give main-scope
-   work; speculative batches above that only time-share the same CPUs and
-   finish later, while bisection multiplies the waste on failure.
-5. **Priority rules.** Red-main fixes and deploy-path fixes enter at the front
-   of their scope and never interrupt a running check
-   (`allow_checks_interruption: false`), because an interrupted heavy batch is
-   pure loss.
-6. **Admin merges disable the queue's economics.** A PR merged outside the
-   queue while a batch contains it re-cuts the batch, cancels its run and
-   leaves the landed commit with no batch verdict to reuse. Either changes
-   land through the queue, or the default-branch run is accepted as the one
-   heavy run per landed tree and is kept small by 3.
-
 ## Measuring
 
 Before and after each change, from the Actions API over a fixed window:
-job-minutes by event (`pull_request`, batch PR, `push`, `workflow_dispatch`),
+job-minutes by event (`pull_request`, `push`, `workflow_dispatch`),
 job-minutes cancelled after start, duplicate same-commit runs and their
 minutes, queue wait p50/p90 for deploy-path labels, job-minutes per landed
 commit. From the queen: `/status` `queue` ages per scope,

@@ -1,5 +1,5 @@
 //! Placement history captured by the allocator, rather than reconstructed from
-//! today's fleet. Capacity, bids and reservations change after each grant, so
+//! today's fleet. Capacity and reservations change after each grant, so
 //! `/status` cannot explain an earlier choice. The existing queen SQLite store
 //! owns this bounded diagnostic history; it contains no argv, env or tokens.
 
@@ -143,7 +143,7 @@ pub fn render_text(report: &Explanation) -> String {
         for host in &d.candidates {
             let _ = writeln!(
                 out,
-                "  {}: {} / {} MiB, {} / {} vCPU free; lease slots {:?}; score {:?} (bid {}, profile {}, host {}, cost {}); {:?}; reservation {:?}",
+                "  {}: {} / {} MiB, {} / {} vCPU free; lease slots {:?}; score {:?} (profile {}, host {}, cost {}); {:?}; reservation {:?}",
                 host.drone_id,
                 host.room.mem_mib,
                 host.budget.mem_mib,
@@ -151,7 +151,6 @@ pub fn render_text(report: &Explanation) -> String {
                 host.budget.vcpu,
                 host.room.leases_left,
                 host.score,
-                host.bid_score,
                 host.profile_score,
                 host.host_score,
                 host.cost_score,

@@ -650,37 +650,6 @@ async fn an_auth_failure_on_one_runs_jobs_still_aborts_the_tick() {
     assert!(h.state().mints.is_empty());
 }
 
-#[tokio::test]
-async fn warm_schedule_raises_the_floor_only_inside_its_window() {
-    use time::macros::datetime;
-
-    // The ticks use a fake clock days from the real heartbeat time.
-    let h = Harness::start(
-        json!({"drone_stale_secs": 100_000_000, "warm_schedule": {"windows": [
-            {"class": "light", "scope": "pr", "count": 2, "start": "08:00", "end": "20:00"}
-        ]}}),
-    )
-    .await;
-    let token = h.enroll("d1").await;
-    h.heartbeat(&token, &[]).await;
-
-    h.queen.tick(datetime!(2026-10-12 07:59 UTC)).await.unwrap();
-    assert!(h.state().mints.is_empty());
-    assert_eq!(h.status().await["warm_floors"], json!([]));
-
-    h.queen.tick(datetime!(2026-10-12 08:00 UTC)).await.unwrap();
-    assert_eq!(h.state().mints.len(), 2);
-    let metrics = h.metrics().await;
-    assert!(
-        metrics.contains("borg_warm_floor{class=\"light\",scope=\"pr\"} 2"),
-        "{metrics}"
-    );
-
-    // The window closing does not revoke leases already minted.
-    h.queen.tick(datetime!(2026-10-12 20:00 UTC)).await.unwrap();
-    assert_eq!(h.state().mints.len(), 2);
-}
-
 async fn lease_for(h: &Harness, token: &str, label: &str, id: u64) -> String {
     h.queue_job(id, label, 5);
     h.tick().await;
@@ -808,41 +777,29 @@ async fn old_telemetry_is_pruned_by_the_tick() {
     );
 }
 
+/// Drones from before bids were removed still send `bids`, and read
+/// `pressure` from the reply only when it is there.
 #[tokio::test]
-async fn bids_gate_leases_on_published_pressure_and_expired_bids_are_ignored() {
+async fn an_older_drone_that_sends_bids_is_served_like_any_other() {
     let h = Harness::start(json!({})).await;
     let token = h.enroll("d1").await;
-    let shy = |expires_at: i64| {
-        json!({"bids": [{"class": "light", "scope": "pr", "available_slots": 4,
-                         "min_pressure": 1000, "expires_at": expires_at}]})
-    };
-    let far = OffsetDateTime::now_utc().unix_timestamp() + 3600;
-
-    h.heartbeat_with(&token, shy(far)).await;
+    for bids in [
+        json!([]),
+        json!([{"class": "heavy", "scope": "pr", "available_slots": 0,
+                "min_pressure": 1000, "expires_at": i64::MAX}]),
+    ] {
+        h.heartbeat_with(&token, json!({"bids": bids})).await;
+    }
     h.queue_job(1, "borg-ci-light-pr", 5);
     h.tick().await;
-    // One queued job against a mostly idle host is low pressure: the shy bid
-    // stays out, and the queen publishes the pressure it computed.
-    let resp = h.heartbeat_with(&token, shy(far)).await;
-    assert!(resp["leases"].as_array().unwrap().is_empty(), "{resp}");
-    let light = resp["pressure"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["class"] == "light")
-        .unwrap();
-    assert!(light["pressure"].as_u64().unwrap() < 1000, "{resp}");
+    let resp = h.heartbeat_with(&token, json!({"bids": []})).await;
+    assert_eq!(resp["leases"].as_array().unwrap().len(), 1, "{resp}");
+    assert!(resp.get("pressure").is_none(), "{resp}");
     assert!(
         h.metrics()
             .await
             .contains("borg_demand_pressure{class=\"light\"}")
     );
-
-    // The same bid, expired, is ignored and the drone is a legacy drone.
-    h.heartbeat_with(&token, shy(1)).await;
-    h.tick().await;
-    let resp = h.heartbeat_with(&token, shy(1)).await;
-    assert_eq!(resp["leases"].as_array().unwrap().len(), 1, "{resp}");
 }
 
 #[tokio::test]

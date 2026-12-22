@@ -32,9 +32,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bid::{
-    ClassPressure, DroneBid, ProfileScore, ScoreWeights, demand_pressure, profile_term, score,
-};
+use crate::bid::{ClassPressure, ProfileScore, ScoreWeights, demand_pressure, profile_term};
 use crate::classes::{Class, ClassSpec, Classes, Scope, Trust};
 use crate::probe::Capacity;
 
@@ -81,10 +79,6 @@ pub struct DroneState {
     /// Most concurrent leases per class; see [`HostCaps::max_class_leases`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub class_caps: BTreeMap<Class, u32>,
-    /// Live (unexpired) bids. Empty means a legacy drone: always eligible,
-    /// neutral score. See [`crate::bid`].
-    #[serde(default)]
-    pub bids: Vec<DroneBid>,
     /// Learned per-class profiles; add to the score, see [`crate::profile`].
     #[serde(default)]
     pub profiles: Vec<ProfileScore>,
@@ -188,8 +182,7 @@ fn owned_cost() -> u32 {
 
 /// The placement term for what the host costs: `-cost * (cost_permille -
 /// 1000)`, so an owned host adds nothing and a paid one subtracts in
-/// proportion to its price. A drone's self-reported `estimated_cost` (in its
-/// bid) is a separate term; this one is the queen's.
+/// proportion to its price.
 fn cost_term(drone: &DroneState, w: &ScoreWeights) -> i64 {
     let excess = i64::from(drone.cost_permille.min(100_000)) - i64::from(OWNED_COST_PERMILLE);
     -w.cost.saturating_mul(excess)
@@ -425,7 +418,6 @@ impl DroneState {
             accepting: true,
             max_leases: caps.max_leases,
             class_caps: caps.max_class_leases.clone(),
-            bids: Vec::new(),
             profiles: Vec::new(),
             blocked_classes: Vec::new(),
             cpu_psi_pm: None,
@@ -810,9 +802,6 @@ pub enum Rejection {
     /// Held for larger waiting work: this lease would take room that becomes
     /// a larger slot once the drone's smaller leases end. See [`LargerHold`].
     HeldForLarger,
-    NoBid,
-    BidExhausted,
-    BidThreshold,
 }
 
 /// Facts at one placement attempt, before its winner consumes capacity. The
@@ -835,8 +824,9 @@ pub struct Candidate {
     pub environment_checks: BTreeMap<crate::envcontract::CheckKind, crate::envcontract::CheckState>,
     #[serde(default)]
     pub capability_checks: BTreeMap<crate::envcontract::Capability, crate::envcontract::CheckState>,
-    pub bid: Option<DroneBid>,
-    pub bid_score: i64,
+    /// Always 0: a `borg explain` from before bids were removed needs it.
+    #[serde(default)]
+    bid_score: i64,
     pub profile_score: i64,
     /// Current load: minus the drone's CPU pressure, plus its idle share for
     /// medium and heavy work; on a paid drone, its busy share instead. See
@@ -909,7 +899,7 @@ pub struct PlacementDecision {
 
 /// The score term that separated the winner from the runner-up, the best
 /// other eligible drone. Each is the largest of the winner's leads in the
-/// cost, profile, host and bid terms; equal scores fall to the tie-breaks.
+/// cost, profile and host terms; equal scores fall to the tie-breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PlacementReason {
@@ -921,8 +911,6 @@ pub(crate) enum PlacementReason {
     Profile,
     /// Less loaded or more idle right now.
     Host,
-    /// A better bid (warmer caches, sooner start, lower pressure).
-    Bid,
     /// Kept off a drone that larger waiting work can use; see [`LargerHold`].
     SparesLarger,
     /// Equal score; less memory left over.
@@ -948,7 +936,6 @@ impl PlacementReason {
             (winner.cost_score - other.cost_score, Self::Cost),
             (winner.profile_score - other.profile_score, Self::Profile),
             (winner.host_score - other.host_score, Self::Host),
-            (winner.bid_score - other.bid_score, Self::Bid),
         ]
         .into_iter()
         .rev()
@@ -1208,102 +1195,37 @@ struct Free<'a> {
     /// Work-filesystem space left for new leases.
     disk: DiskLedger,
     admission: AdmissionState,
-    /// Grants made to this drone this pass, per key (bounds `available_slots`).
+    /// Grants made to this drone this pass, per key.
     granted: BTreeMap<(Class, Scope), u32>,
 }
 
-/// One evaluation shared by placement diagnostics and reservation admission.
-struct BidEvaluation {
-    bid: Option<DroneBid>,
-    bid_score: i64,
+/// What a drone's score is made of.
+struct Terms {
     profile_score: i64,
     host_score: i64,
     cost_score: i64,
-    rejection_reasons: Vec<Rejection>,
-    score: Option<i64>,
+}
+
+impl Terms {
+    fn total(&self) -> i64 {
+        self.profile_score
+            .saturating_add(self.host_score)
+            .saturating_add(self.cost_score)
+    }
 }
 
 impl Free<'_> {
-    /// Grants of `(class, scope)` the drone's bids still allow this pass:
-    /// `None` without bids (no bid limit), 0 without a bid for the key. The
-    /// one bid rule: placement rejects at 0 (`BidExhausted`) and the heavy
-    /// hold counts light room by it.
-    fn bid_left(&self, class: Class, scope: Scope) -> Option<u32> {
-        if self.drone.bids.is_empty() {
-            return None;
-        }
-        let used = self.granted.get(&(class, scope)).copied().unwrap_or(0);
-        Some(
-            self.drone
-                .bids
+    fn terms(&self, class: Class, weights: &ScoreWeights) -> Terms {
+        Terms {
+            profile_score: self
+                .drone
+                .profiles
                 .iter()
-                .find(|b| b.class == class && b.scope == scope)
-                .map_or(0, |b| b.available_slots.saturating_sub(used)),
-        )
-    }
-
-    fn evaluate_bid(
-        &self,
-        class: Class,
-        scope: Scope,
-        pressure: u16,
-        weights: &ScoreWeights,
-    ) -> BidEvaluation {
-        let profile_score = self
-            .drone
-            .profiles
-            .iter()
-            .find(|p| p.class == class)
-            .map_or(0, |p| profile_term(p, weights));
-        let host_score = host_term(self.drone, self.vcpu, class, weights);
-        let cost_score = cost_term(self.drone, weights);
-        let bid = self
-            .drone
-            .bids
-            .iter()
-            .find(|b| b.class == class && b.scope == scope)
-            .copied();
-        let mut rejection_reasons = Vec::new();
-        if !self.drone.bids.is_empty() {
-            match bid {
-                None => rejection_reasons.push(Rejection::NoBid),
-                Some(b) => {
-                    if self.bid_left(class, scope) == Some(0) {
-                        rejection_reasons.push(Rejection::BidExhausted);
-                    }
-                    if pressure < b.min_pressure.min(1000) {
-                        rejection_reasons.push(Rejection::BidThreshold);
-                    }
-                }
-            }
+                .find(|p| p.class == class)
+                .map_or(0, |p| profile_term(p, weights)),
+            host_score: host_term(self.drone, self.vcpu, class, weights),
+            cost_score: cost_term(self.drone, weights),
         }
-        let bid_score = bid.as_ref().map_or(0, |b| score(b, weights));
-        BidEvaluation {
-            bid,
-            bid_score,
-            profile_score,
-            host_score,
-            cost_score,
-            score: rejection_reasons.is_empty().then_some(
-                bid_score
-                    .saturating_add(profile_score)
-                    .saturating_add(host_score)
-                    .saturating_add(cost_score),
-            ),
-            rejection_reasons,
-        }
-    }
-
-    /// The score this drone offers for `(class, scope)` at `pressure`, or
-    /// `None` if it declines.
-    fn offer(
-        &self,
-        class: Class,
-        scope: Scope,
-        pressure: u16,
-        weights: &ScoreWeights,
-    ) -> Option<i64> {
-        self.evaluate_bid(class, scope, pressure, weights).score
     }
 
     /// Backfill may share a reserved host only when it can never delay the
@@ -1382,11 +1304,10 @@ impl Free<'_> {
         input: &AllocatorInput,
         class: Class,
         scope: Scope,
-        pressure: u16,
         reserved_for: Option<(Class, Scope)>,
     ) -> Candidate {
         let spec = input.mint_spec(class, scope);
-        self.candidate_sized(input, (class, scope, &spec), pressure, reserved_for)
+        self.candidate_sized(input, (class, scope, &spec), reserved_for)
     }
 
     /// [`Free::candidate`] for a lease sized `spec`.
@@ -1394,7 +1315,6 @@ impl Free<'_> {
         &self,
         input: &AllocatorInput,
         (class, scope, spec): (Class, Scope, &ClassSpec),
-        pressure: u16,
         reserved_for: Option<(Class, Scope)>,
     ) -> Candidate {
         // A lease granted now is sized by what the queued jobs of its class
@@ -1457,8 +1377,7 @@ impl Free<'_> {
         }) {
             reasons.push(Rejection::Reserved);
         }
-        let evaluated = self.evaluate_bid(class, scope, pressure, &input.weights);
-        reasons.extend(evaluated.rejection_reasons);
+        let terms = self.terms(class, &input.weights);
         Candidate {
             drone_id: self.drone.id.clone(),
             budget: Room {
@@ -1482,19 +1401,14 @@ impl Free<'_> {
             trust: self.drone.trust,
             admission: self.admission,
             reserved_for,
-            score: if reasons.is_empty() {
-                evaluated.score
-            } else {
-                None
-            },
+            score: reasons.is_empty().then(|| terms.total()),
             rejection_reasons: reasons,
             environment_checks: BTreeMap::new(),
             capability_checks: BTreeMap::new(),
-            bid: evaluated.bid,
-            bid_score: evaluated.bid_score,
-            profile_score: evaluated.profile_score,
-            host_score: evaluated.host_score,
-            cost_score: evaluated.cost_score,
+            bid_score: 0,
+            profile_score: terms.profile_score,
+            host_score: terms.host_score,
+            cost_score: terms.cost_score,
             larger_capable: false,
         }
     }
@@ -1539,26 +1453,12 @@ impl Free<'_> {
     }
 
     /// Whether `(class, scope)` work may ever run here: trust, size,
-    /// admission, the environment and the drone's bid all allow it.
-    fn could_host(
-        &self,
-        class: Class,
-        scope: Scope,
-        input: &AllocatorInput,
-        pressure: &BTreeMap<Class, u16>,
-    ) -> bool {
+    /// admission and the environment all allow it.
+    fn could_host(&self, class: Class, scope: Scope, input: &AllocatorInput) -> bool {
         self.drone.trust.admits(scope)
             && self.could_ever_fit(class, input.classes.spec(class))
             && self.admission.admits(class, scope)
             && !self.drone.blocked_classes.contains(&class)
-            && self
-                .offer(
-                    class,
-                    scope,
-                    pressure.get(&class).copied().unwrap_or(0),
-                    &input.weights,
-                )
-                .is_some()
     }
 
     /// Whether light work that waited past the hold may run here although the
@@ -1971,7 +1871,6 @@ fn deploy_rank(input: &AllocatorInput, class: Class) -> u64 {
 fn larger_holds<'a>(
     input: &AllocatorInput,
     free: &BTreeMap<&'a str, Free<'_>>,
-    pressure: &BTreeMap<Class, u16>,
     reserved: &BTreeMap<String, (Class, Scope)>,
     larger: &[(Class, Scope, u32)],
     single_slot_only: bool,
@@ -1988,7 +1887,7 @@ fn larger_holds<'a>(
             if held.get(id) == Some(&class)
                 && free
                     .get(id)
-                    .is_some_and(|f| f.could_host(class, scope, input, pressure))
+                    .is_some_and(|f| f.could_host(class, scope, input))
             {
                 let take = (*slots).min(left);
                 *slots -= take;
@@ -2000,7 +1899,7 @@ fn larger_holds<'a>(
             .filter(|(id, f)| {
                 !held.contains_key(**id)
                     && reserved.get(**id).is_none_or(|r| r.0 >= class)
-                    && f.could_host(class, scope, input, pressure)
+                    && f.could_host(class, scope, input)
                     && (!single_slot_only || f.single_slot(input, class))
             })
             .map(|(id, f)| (*id, f.in_flight, f.drained_slots(input, class)))
@@ -2060,13 +1959,11 @@ impl Attempt {
 fn attempt(
     input: &AllocatorInput,
     free: &BTreeMap<&str, Free<'_>>,
-    pressure: &BTreeMap<Class, u16>,
     reserved: &BTreeMap<String, (Class, Scope)>,
     (larger, held): HeldForLarger<'_, '_>,
     (scope, class): (Scope, Class),
     (spec, kept_off, outwaited): (&ClassSpec, Option<&str>, bool),
 ) -> Attempt {
-    let level = pressure.get(&class).copied().unwrap_or(0);
     let mut candidates = Vec::new();
     let mut winning_candidate = None;
     let mut runner_up: Option<Candidate> = None;
@@ -2081,13 +1978,10 @@ fn attempt(
         let mut candidate = f.candidate_sized(
             input,
             (class, scope, spec),
-            level,
             reserved_for.filter(|&(big, _)| !(beside_drain && big > class)),
         );
         candidate.reserved_for = reserved_for;
-        candidate.larger_capable = larger
-            .iter()
-            .any(|&(c, s, _)| f.could_host(c, s, input, pressure));
+        candidate.larger_capable = larger.iter().any(|&(c, s, _)| f.could_host(c, s, input));
         // A drone already reserved for larger work keeps the reservation's
         // own rule, which admits only a backfill it can prove safe.
         if let Some(&big) = held.get(*id)
@@ -2152,7 +2046,6 @@ fn attempt(
 fn fit_hold_target(
     input: &AllocatorInput,
     free: &BTreeMap<&str, Free<'_>>,
-    pressure: &BTreeMap<Class, u16>,
     reserved: &BTreeMap<String, (Class, Scope)>,
     (scope, class): (Scope, Class),
 ) -> Option<String> {
@@ -2160,7 +2053,7 @@ fn fit_hold_target(
         .filter(|(id, f)| {
             !reserved.contains_key(**id)
                 && f.in_flight > 0
-                && f.could_host(class, scope, input, pressure)
+                && f.could_host(class, scope, input)
                 && f.class_left(class) != Some(0)
         })
         .max_by_key(|(id, f)| (f.mem_room(), std::cmp::Reverse(**id)))
@@ -2206,7 +2099,7 @@ fn place(
         let held = if larger.is_empty() {
             BTreeMap::new()
         } else {
-            larger_holds(input, free, pressure, reserved, &larger, outwaited)
+            larger_holds(input, free, reserved, &larger, outwaited)
         };
         let mut skipped: Vec<FitSkip> = Vec::new();
         let mut chosen = None;
@@ -2222,7 +2115,6 @@ fn place(
             let a = attempt(
                 input,
                 free,
-                pressure,
                 reserved,
                 (&larger, &held),
                 (scope, class),
@@ -2249,7 +2141,7 @@ fn place(
             let mut held_for = fit.held((class, scope)).map(|(id, _)| id.to_owned());
             if held_for.is_none()
                 && step.age_secs >= SKIP_BOUND_SECS
-                && let Some(id) = fit_hold_target(input, free, pressure, reserved, (scope, class))
+                && let Some(id) = fit_hold_target(input, free, reserved, (scope, class))
             {
                 reserved.insert(id.clone(), (class, scope));
                 out.reserved_for.push(Reservation {
@@ -2322,7 +2214,7 @@ pub fn allocate(input: &AllocatorInput) -> Allocation {
     allocate_reserved(input, &[])
 }
 
-/// Allocate only one scope while retaining the full queue's bid pressure.
+/// Allocate only one scope while reporting the full queue's demand pressure.
 /// Coverage by pending/shared runners and standby deploy runners is calculated
 /// before restricting placement, just as in a complete allocation pass.
 pub fn allocate_scope(input: &AllocatorInput, scope: Scope) -> Allocation {
@@ -2336,8 +2228,8 @@ pub fn allocate_reserved(input: &AllocatorInput, inherited: &[Reservation]) -> A
     allocate_inner(input, inherited, None, None)
 }
 
-/// Select only `input.demand`, but evaluate bid thresholds against the actual
-/// uncovered queue. Per-client fairness selects one unit at a time; that must
+/// Select only `input.demand`, but judge pressure and the larger hold by the
+/// actual uncovered queue. Per-client fairness selects one unit at a time; that must
 /// not make a saturated queue look like one isolated request. Callers pass only
 /// demand not already covered by a pending runner or leased work unit.
 pub fn allocate_reserved_with_backlog(
@@ -2702,7 +2594,7 @@ fn allocate_inner(
                             || f.pool
                                 .as_ref()
                                 .is_some_and(|p| draining.contains(&Rc::as_ptr(p))))
-                        && f.could_host(class, scope, input, &pressure)
+                        && f.could_host(class, scope, input)
                         // A drone at its cap for this class gets a slot back
                         // only when one of those leases ends, and that lease
                         // hands back its own room; holding the rest of the
@@ -2719,15 +2611,7 @@ fn allocate_inner(
                             .into_iter()
                             .filter(|&s| {
                                 get(&queued, light, s) > 0
-                                    && f.candidate(
-                                        input,
-                                        light,
-                                        s,
-                                        pressure.get(&light).copied().unwrap_or(0),
-                                        None,
-                                    )
-                                    .score
-                                    .is_some()
+                                    && f.candidate(input, light, s, None).score.is_some()
                             })
                             .collect()
                     } else {
@@ -2736,17 +2620,6 @@ fn allocate_inner(
                     let light_room = if light_scopes.is_empty() {
                         0
                     } else {
-                        // A bidding host starts only what its bids still
-                        // allow for the light scopes waiting, and no more of
-                        // a scope than is queued, whatever room it has.
-                        let by_bid = light_scopes
-                            .iter()
-                            .map(|&s| {
-                                f.bid_left(light, s).map_or(u64::MAX, |n| {
-                                    u64::from(n).min(u64::from(get(&queued, light, s)))
-                                })
-                            })
-                            .fold(0u64, u64::saturating_add);
                         slots_in(
                             u128::from(f.mem_room()),
                             u128::from(f.vcpu),
@@ -2755,7 +2628,6 @@ fn allocate_inner(
                         )
                         .min(u64::from(f.class_left(light).unwrap_or(u32::MAX)))
                         .min(u64::from(f.disk_slots(light)))
-                        .min(by_bid)
                     };
                     (f.in_flight, light_room, **id)
                 })

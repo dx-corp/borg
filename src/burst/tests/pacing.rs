@@ -21,15 +21,17 @@ fn paced() -> BurstSettings {
     .unwrap()
 }
 
-/// The plan `at` seconds into a day on which one shared drone ran `hours`
-/// before it was deleted and `running` more are up since a minute ago.
+/// The plan `at` seconds into a day on which shared drones ran `hours` in all
+/// and are gone, and `running` more are up since a minute ago.
 fn plan_at(c: &BurstSettings, at: i64, hours: i64, running: usize) -> Plan {
     let now = T0 - T0.rem_euclid(DAY) + at;
     let mut vms = Vec::new();
-    if hours > 0 {
-        let mut past = vm("gcp-burst-past", "us-central1-a", now - at);
-        past.enrolled_at = Some(past.created_at);
-        past.ended_at = Some(past.created_at + hours * 3600);
+    // In stretches of eight hours: spend stops counting at the maximum run time.
+    for (i, from) in (0..hours).step_by(8).enumerate() {
+        let start = now - at + from * 3600;
+        let mut past = vm(&format!("gcp-burst-past{i}"), "us-central1-a", start);
+        past.enrolled_at = Some(start);
+        past.ended_at = Some(start + (hours - from).min(8) * 3600);
         vms.push(past);
     }
     let mut drones = Vec::new();

@@ -526,7 +526,6 @@ fn the_queued_family_picks_the_owned_host_that_runs_it_fastest() {
         accepting: true,
         max_leases: None,
         class_caps: BTreeMap::new(),
-        bids: vec![],
         profiles: vec![],
         blocked_classes: vec![],
         trust: crate::classes::Trust::Shared,
@@ -538,7 +537,7 @@ fn the_queued_family_picks_the_owned_host_that_runs_it_fastest() {
         disk_floor_mib: std::collections::BTreeMap::new(),
         disk_reserve_mib: std::collections::BTreeMap::new(),
     };
-    let winner = |queued: &[(&str, u32)], family_aware: bool| {
+    let winner = |queued: &[(&str, u32)]| {
         let mut by_key = BTreeMap::new();
         by_key.insert(
             (Class::Medium, Scope::Pr),
@@ -551,7 +550,7 @@ fn the_queued_family_picks_the_owned_host_that_runs_it_fastest() {
         let drones = ["build-medium-1", "wsl-desktop"]
             .into_iter()
             .map(|id| DroneState {
-                profiles: placement_profiles(&profiles, id, &families, family_aware),
+                profiles: placement_profiles(&profiles, id, &families),
                 ..host(id)
             })
             .collect();
@@ -577,14 +576,13 @@ fn the_queued_family_picks_the_owned_host_that_runs_it_fastest() {
         });
         a.grants[0].drone_id.clone()
     };
-    // The class profile alone always prefers wsl-desktop (748 > 633).
-    assert_eq!(winner(&[("live-gate", 2)], false), "wsl-desktop");
     // live-gate runs faster on build-medium-1 (1092) than on wsl (804).
-    assert_eq!(winner(&[("live-gate", 2)], true), "build-medium-1");
+    assert_eq!(winner(&[("live-gate", 2)]), "build-medium-1");
     // platform-ui-quality runs faster on wsl (1148 against 724).
-    assert_eq!(winner(&[("platform-ui-quality", 2)], true), "wsl-desktop");
-    // An unseen family falls back to the class profiles.
-    assert_eq!(winner(&[("brand-new", 2)], true), "wsl-desktop");
+    assert_eq!(winner(&[("platform-ui-quality", 2)]), "wsl-desktop");
+    // An unseen family falls back to the class profiles, where wsl-desktop is
+    // faster (748 > 633).
+    assert_eq!(winner(&[("brand-new", 2)]), "wsl-desktop");
 }
 
 fn queued_unit(class: Class, scope: Scope, state: UnitState, awaiting_bundle: bool) -> Unit {

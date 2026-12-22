@@ -544,7 +544,6 @@ impl Drone {
             extra_labels: self.cfg.extra_labels.clone(),
             trust: self.cfg.trust,
             held_standby: self.standbys.ids(),
-            bids: Vec::new(),
             reclaim: self.reclaimer.as_ref().and_then(|r| r.heartbeat_stats()),
             update_report: self
                 .selfupdate

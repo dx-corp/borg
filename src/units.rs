@@ -11,7 +11,7 @@
 //!   successes are reused, and only for the exact tree SHA, so a stale pass can
 //!   never stand in for a different tree. `force` skips reuse.
 //! * **Placement.** Queued units are placed by the same allocator that places
-//!   runner leases (class capacity, owner caps, bids, learned profiles,
+//!   runner leases (class capacity, owner caps, learned profiles,
 //!   quarantine and probation), on drones of the unit's platform. A configurable
 //!   capacity share serves queued units before non-deploy CI demand; either
 //!   queue may borrow unused capacity.

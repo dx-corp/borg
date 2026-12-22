@@ -160,7 +160,6 @@ pub(super) fn place<Q, F>(
             // this tick's class pass and, from its labels, after.
             .map(|g| ActiveLease::of_grant(g, LeaseState::Held))
             .collect();
-        super::spend_bids(&mut input.drones, &held);
         input.leases.extend(held);
         grants.extend(placed.grants);
         decisions.extend(placed.decisions);

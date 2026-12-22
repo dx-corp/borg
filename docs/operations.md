@@ -11,7 +11,7 @@ Configuration, scheduling, drone administration, and protocol details for
 - [Queen](#queen)
   - [Job telemetry](#job-telemetry)
   - [Per-job host diagnostics](#per-job-host-diagnostics)
-  - [Drone bids and demand pressure](#drone-bids-and-demand-pressure)
+  - [Demand pressure and placement scores](#demand-pressure-and-placement-scores)
   - [Build environment contract](#build-environment-contract)
   - [borg run](#borg-run)
   - [Work units (gate and hook runs)](#work-units-gate-and-hook-runs)
@@ -137,12 +137,8 @@ version. The queen sends that target as `desired_version`; drones update
 between jobs. Configure `rollout.previous_version` to gate the rollout
 through canaries and waves (see [Quorum rollout](#quorum-rollout)).
 
-`warm_floors` keep idle runners alive per class and scope; the optional
-`warm_schedule` raises them in time-of-day windows (`{"class": "light", "scope":
-"pr", "count": 4, "start": "08:00", "end": "20:00", "days": ["mon", "tue"]}`)
-at a fixed `utc_offset_minutes`. A window never lowers a floor. Floors and
-windows may name `"scope": "deploy"`; the allocator keeps those runners on
-deploy drones.
+`warm_floors` keep idle runners alive per class and scope. A floor may name
+`"scope": "deploy"`; the allocator keeps those runners on deploy drones.
 
 Pending runners absorb queued demand of the same label: a pending
 pull-request runner (it carries the bare label) may absorb main demand, but
@@ -338,36 +334,16 @@ lookup found it afterwards (see [GitHub job feedback](#github-job-feedback)).
 A job that starts and finishes between polls has a row without `job_id`, and
 `/jobs/{job_id}` returns 404 for it.
 
-### Drone bids and demand pressure
+### Demand pressure and placement scores
 
-A drone may add `bids` to its heartbeat: at most one per `(class, scope)` it is
-willing to serve. The queen answers every heartbeat with `pressure`, the
-demand pressure (0 to 1000) per class, so the drone can set its bids against it.
+`/status` and `borg_demand_pressure{class}` show a demand pressure (0 to 1000)
+per class: 0 when every queued job has a runner coming, 1000 when unplaced jobs
+outnumber idle slots two to one or a job is starving.
 
-```json
-{ "class": "medium", "scope": "pr", "available_slots": 2,
-  "estimated_start_ms": 1500, "cache_affinity": 800, "resource_pressure": 150,
-  "estimated_cost": 1000, "confidence": 900, "min_pressure": 0, "expires_at": 1760000000 }
-```
-
-`cache_affinity`, `resource_pressure`, `confidence` and `min_pressure` are
-permille (0 to 1000; larger values are clamped); `estimated_cost` is relative
-(1000 is fleet typical); `expires_at` is Unix seconds, after which the queen
-ignores the bid. `min_pressure` is the drone's response threshold: it does not
-want this work while the class's pressure is below it, so a warm idle host
-reports 0, a cold host something higher, and a workstation whose owner is
-active something high. Starving demand overrides every threshold.
-
-The allocator drops a bid with no `available_slots` or above the current
-pressure, and scores the rest with integers:
-`3*cache_affinity - 3*resource_pressure - 2*start - 1*(cost-1000)`, where
-`start` is `estimated_start_ms` as permille of 60 s, all scaled by
-`confidence/1000`. A drone's total score is that bid score plus its learned
-profile term (see [Learned profiles](#learned-profiles)) plus a host term. The
-highest score wins; ties go to the tightest memory fit, then the drone name. A drone that sends no bids, or only expired ones, is
-treated as before (always eligible, neutral score); a drone that bids but not
-for a key declines that key. GitHub still chooses which queued job a runner
-takes: bids steer only which host receives a freshly minted runner.
+Among drones that may take a lease, the highest score wins: the learned profile
+term (see [Learned profiles](#learned-profiles)) plus the host and cost terms.
+Ties go to the tightest memory fit, then the drone name. GitHub still chooses
+which queued job a runner takes, so scores decide only which host gets it.
 
 ### Build environment contract
 
@@ -585,7 +561,7 @@ that also serves people (`{"wsl-desktop": ["light", "medium"]}` keeps heavy unit
 off the desktop that hosts desk-build). A drone it does not name runs any class;
 runner leases are unaffected.
 
-Units are placed by the runner allocator (class capacity, owner caps, bids,
+Units are placed by the runner allocator (class capacity, owner caps,
 profiles, quarantine and probation) on drones whose `<os>-<arch>` matches, using
 capacity left after CI runner demand. Among queued units the order is the one
 runner leases use: `deploy` before `main` before `pr`, older first within a
@@ -1101,7 +1077,7 @@ version before the gate's first pass.
 
 The queen builds per-drone, per-class profiles from telemetry: speed against the
 fleet median for the same job family (the job name without matrix suffixes) and
-reliability from host-caused failures only. They add to the bid score in
+reliability from host-caused failures only. They add to the placement score in
 proportion to the evidence, so proven faster and more reliable hosts are
 preferred when placing a runner. See `profiles` in the queen config and
 `profiles[]` in `/status`.
@@ -1116,7 +1092,7 @@ drones that are fast and idle first. A host that is historically slow (speed
 550 permille costs 450 points) or loaded (PSI 450 permille costs 450 points)
 gets work only when nothing better has room, and above the admission
 thresholds it gets none. Light work keeps packing onto the tightest fit.
-`/explain` shows each candidate's `host` term next to `bid` and `profile`.
+`/explain` shows each candidate's `host` term next to `profile`.
 
 ### Learned job memory
 
@@ -1263,13 +1239,13 @@ guard still apply.
 ### Owned hosts before burst
 
 Paid burst drones (names matching `drone_expiry.burst_prefixes`) carry a cost
-term: `-(burst_cost_permille - 1000)`, 0 for owned hosts. Drones send no bids
-today, so without it a burst VM's larger, faster profile wins every grant, the
+term: `-(burst_cost_permille - 1000)`, 0 for owned hosts.
+Without it a burst VM's larger, faster profile wins every grant, the
 VM is never idle long enough to drain, and owned hosts sit empty. The default
 `burst_cost_permille` of 5000 (a 4000-point penalty) outweighs the speed and
 idle terms, so a burst drone only gets work no owned host has room or admission
 for. The cost reorders eligible drones only: trust, admission, environment,
-owner caps and bid thresholds still decide who may take a lease.
+and owner caps still decide who may take a lease.
 
 Among burst drones, medium, heavy and light work goes to the one with the
 largest share of its vCPUs in use that still has room, so one paid machine fills
@@ -1278,16 +1254,12 @@ opposite rule for medium and heavy work: the idle one first. CPU and memory
 admission still close a burst drone that is saturated.
 
 ```json
-"placement": {"dry_run": true, "burst_cost_permille": 5000}
+"placement": {"burst_cost_permille": 5000}
 ```
 
-`dry_run` is the default. Placement is unchanged, and each pass the queen also
-runs the allocator with the cost applied and reports in `/status` `placement`:
-`grants` and `burst_grants` (what it did), `would_grants` and
-`would_burst_grants` (what the costed pass would have done), `moved` (actual
-grants the costed pass would have placed on another drone or not at all) and
-the newest `recent` moves. Set `dry_run: false` once the comparison looks
-right; `/explain` then shows each candidate's `cost_score`.
+`/status` `placement` counts `grants` and `burst_grants` since the queen
+started, and `/explain` shows each candidate's `cost_score`. `dry_run: false`
+from an older config is accepted and ignored; `dry_run: true` is rejected.
 
 The same switch makes the profile term follow the queue. GitHub, not borg,
 picks which queued job a fresh runner takes, so a runner is minted for the
@@ -1299,8 +1271,8 @@ drone that runs it fastest, and new or rare families fall back to the class
 profile. `/status` `queue[].families` lists the most-queued families per label.
 
 Every allocator decision records a `reason`: the term that separated the
-winner from the best other eligible drone (`cost`, `profile`, `host` or
-`bid`), `spares_larger` when it was kept off a drone that larger waiting
+winner from the best other eligible drone (`cost`, `profile` or
+`host`), `spares_larger` when it was kept off a drone that larger waiting
 work can use, or `only_eligible`, `tightest_fit` or `name` when nothing else
 did.
 `/explain` shows it with each candidate's terms, and `/status`

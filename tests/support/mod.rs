@@ -1152,7 +1152,7 @@ impl Harness {
             .unwrap()
     }
 
-    /// Heartbeat with extra request fields (e.g. `bids`) merged in. Like
+    /// Heartbeat with extra request fields (e.g. `caps`) merged in. Like
     /// every harness heartbeat it says the drone runs units unless `extra`
     /// says otherwise.
     pub async fn heartbeat_with(&self, token: &str, extra: Value) -> Value {

@@ -351,7 +351,6 @@ mod tests {
             accepting: true,
             max_leases: None,
             class_caps: BTreeMap::new(),
-            bids: vec![],
             profiles: vec![],
             blocked_classes: vec![],
             trust: Trust::DeployOnly,

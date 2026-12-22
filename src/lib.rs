@@ -50,7 +50,6 @@ pub mod reclaim;
 pub mod requeue;
 pub mod rollout;
 pub mod run;
-pub mod schedule;
 pub mod secret;
 pub mod store;
 pub mod telemetry;

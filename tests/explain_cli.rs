@@ -123,7 +123,7 @@ async fn local_config_resolves_aliases_and_renders_real_typed_history() {
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("selected host-a"), "{text}");
-    assert!(text.contains("bid 0, profile 0"), "{text}");
+    assert!(text.contains("(profile 0,"), "{text}");
     let unknown = run(
         &["explain", "unknown-unit", "--config", cfg.to_str().unwrap()],
         dir.path(),

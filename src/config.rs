@@ -15,7 +15,6 @@ use crate::health::HealthSettings;
 use crate::preempt::PreemptSettings;
 use crate::profile::ProfileSettings;
 use crate::rollout::RolloutSettings;
-use crate::schedule::WarmSchedule;
 use crate::units::UnitSettings;
 
 #[derive(Debug, thiserror::Error)]
@@ -290,14 +289,12 @@ fn default_janitor_max() -> u32 {
 /// allocator fills idle owned hosts first and a burst drone only gets work
 /// owned hosts have no room or admission for. A burst drone that stops getting
 /// leases then drains on the burst rule's idle timer.
-///
-/// With `dry_run` (the default) placement is unchanged: each pass the queen
-/// also runs the allocator with the cost applied and reports in `/status`
-/// `placement` where those grants would have gone against where they went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PlacementSettings {
-    pub(crate) dry_run: bool,
+    /// Accepted and ignored when `false`, so a config written for the removed
+    /// comparison mode still loads; `true` is rejected.
+    dry_run: bool,
     /// Relative slot-hour cost of a burst drone (1000 = owned). The default,
     /// 5000, outweighs the largest speed and idle terms, so a faster idle
     /// burst drone still loses to an owned host with room.
@@ -307,7 +304,7 @@ pub struct PlacementSettings {
 impl Default for PlacementSettings {
     fn default() -> Self {
         Self {
-            dry_run: true,
+            dry_run: false,
             burst_cost_permille: 5000,
         }
     }
@@ -683,9 +680,6 @@ pub struct QueenConfig {
     pub classes: Classes,
     #[serde(default = "default_warm_floors")]
     pub warm_floors: Vec<WarmFloor>,
-    /// Time-of-day raises to the warm floors; see [`crate::schedule`].
-    #[serde(default)]
-    pub warm_schedule: WarmSchedule,
     /// The build environment contract checked before work is placed on a drone;
     /// off by default. See [`crate::envcontract`].
     #[serde(default)]
@@ -1034,9 +1028,6 @@ impl QueenConfig {
         if let Some(st) = &self.standby {
             st.validate().map_err(ConfigError::Invalid)?;
         }
-        self.warm_schedule
-            .validate()
-            .map_err(ConfigError::Invalid)?;
         if let Some(j) = &self.supersede_janitor
             && (j.interval_secs == 0 || j.max_cancels_per_pass == 0)
         {
@@ -1059,6 +1050,9 @@ impl QueenConfig {
         }
         if let Some(p) = &self.preemption {
             p.validate().map_err(ConfigError::Invalid)?;
+        }
+        if self.placement.dry_run {
+            return bad("placement.dry_run was removed: the burst cost always applies");
         }
         if !(crate::allocator::OWNED_COST_PERMILLE..=100_000)
             .contains(&self.placement.burst_cost_permille)

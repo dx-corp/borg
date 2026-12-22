@@ -1,7 +1,6 @@
 //! Bounds on what a drone reports in its heartbeat, applied before the queen
 //! stores it.
 
-use crate::bid::DroneBid;
 use crate::envcontract::EnvFacts;
 
 /// Bound the free text a drone reports; the observation time cannot be in the
@@ -58,17 +57,6 @@ pub(super) fn facts(f: &EnvFacts, now: i64) -> EnvFacts {
             })
             .collect()
     });
-    out
-}
-
-/// At most one bid per key (the first), clamped, at most one per key overall.
-pub(super) fn bids(bids: &[DroneBid]) -> Vec<DroneBid> {
-    let mut out: Vec<DroneBid> = Vec::new();
-    for b in bids {
-        if !out.iter().any(|o| o.class == b.class && o.scope == b.scope) {
-            out.push(b.clamped());
-        }
-    }
     out
 }
 

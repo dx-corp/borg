@@ -165,7 +165,7 @@ impl Janitor {
             if *budget == 0 {
                 break;
             }
-            if !pulls.contains_key(&pr.number) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = pulls.entry(pr.number) {
                 let read = match self.pull_state(repo, pr.number).await {
                     Ok(p) => Some(p),
                     Err(e) => {
@@ -174,7 +174,7 @@ impl Janitor {
                         None
                     }
                 };
-                pulls.insert(pr.number, read);
+                slot.insert(read);
             }
             let conflicting = pulls[&pr.number]
                 .as_ref()

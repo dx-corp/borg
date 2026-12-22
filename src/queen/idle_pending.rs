@@ -35,12 +35,7 @@ impl Queen {
         epoch: u64,
     ) -> Result<(), QueenError> {
         let now_ts = now.unix_timestamp();
-        let schedule = self
-            .cfg
-            .warm_schedule
-            .effective_floors(&self.cfg.warm_floors, now);
-        let last = self.snapshot().warm_floors;
-        let floors = max_floors(&[schedule.as_slice(), last.as_slice()]);
+        let floors = max_floors(&[&self.cfg.warm_floors]);
         let release = surplus_idle_pending(
             active,
             |l| {
