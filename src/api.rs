@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,6 @@ use crate::reclaim::ReclaimStats;
 use crate::rollout::Phase as RolloutPhase;
 use crate::secret::Secret;
 use crate::store::{Finish, LeaseResult, LeaseStatus, StoreError};
-use crate::tailnet::drone_name_for;
 use crate::telemetry::{MAX_REPORT_ROWS, Report, build_report};
 use crate::units::UnitGrant;
 
@@ -523,61 +522,6 @@ pub struct EnrollResponse {
     pub name: String,
     /// The drone token. Shown once; the queen stores only its hash.
     pub token: Secret,
-}
-
-/// `POST /v1/enroll`: zero-touch enrollment of an allowlisted tailnet node.
-/// 404 when not configured, 403 when the caller is not an allowed tailnet
-/// identity, 409 when the node's drone name is already enrolled.
-async fn tailnet_enroll(
-    State(queen): State<Arc<Queen>>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
-) -> Result<Json<EnrollResponse>, ApiError> {
-    authority::require_authority_ready(&queen)?;
-    let Some(enroll) = queen.tailnet_enroll() else {
-        return Err(ApiError::NotFound);
-    };
-    let identity = match enroll.verifier.whois(peer).await {
-        Ok(Some(id)) if enroll.settings.allows(&id) => id,
-        Ok(found) => {
-            tracing::warn!(
-                "tailnet enroll refused for {peer}: {}",
-                found.map_or_else(
-                    || "not a tailnet node".to_owned(),
-                    |id| format!("{} (tags {:?}) is not allowlisted", id.node_name, id.tags)
-                )
-            );
-            return Err(ApiError::Forbidden);
-        }
-        Err(e) => {
-            tracing::warn!("tailnet enroll: whois for {peer} failed: {e}");
-            return Err(ApiError::Internal(format!("whois: {e}")));
-        }
-    };
-    let Some(name) = drone_name_for(&identity.node_name) else {
-        return Err(ApiError::Unprocessable);
-    };
-    let token = crate::enroll::new_token();
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-    match queen
-        .store()
-        .enroll(&name, &crate::enroll::hash_token(&token), now)
-        .await
-    {
-        Ok(()) => {
-            tracing::info!(
-                "tailnet enroll: enrolled drone {name} for {} (tags {:?}, user {:?}) from {peer}",
-                identity.node_name,
-                identity.tags,
-                identity.user
-            );
-            Ok(Json(EnrollResponse {
-                name,
-                token: Secret::new(token),
-            }))
-        }
-        Err(StoreError::AlreadyEnrolled(_)) => Err(ApiError::Conflict),
-        Err(e) => Err(e.into()),
-    }
 }
 
 async fn heartbeat(
@@ -1117,7 +1061,7 @@ pub struct Status {
     pub unmet_placeable: Vec<Unmet>,
     /// Drones held back for starving demand.
     pub reserved_for: Vec<Reservation>,
-    /// Main and deploy jobs queued past `capacity_alarm.job_wait_secs`,
+    /// Main and deploy jobs queued past their `capacity_alarm` wait bound,
     /// longest first, pinned or not (`job_stuck`).
     pub stuck_jobs: Vec<crate::queen::StuckJob>,
     /// Static (non-borg) runners GitHub reports offline: they stopped
@@ -1886,7 +1830,7 @@ pub fn render_metrics(status: &Status) -> String {
     );
     gauge(
         "borg_stuck_jobs",
-        "Main and deploy jobs queued past capacity_alarm.job_wait_secs (job_stuck), pinned or not.",
+        "Main and deploy jobs queued past their capacity_alarm wait bound (job_stuck), pinned or not.",
         [Scope::Main, Scope::Deploy]
             .into_iter()
             .map(|sc| {

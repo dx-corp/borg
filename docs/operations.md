@@ -22,7 +22,6 @@ Configuration, scheduling, drone administration, and protocol details for
   - [Learned job memory](#learned-job-memory)
   - [Owned hosts before burst](#owned-hosts-before-burst)
   - [Host health](#host-health)
-  - [Tailnet enrollment](#tailnet-enrollment)
   - [Cloud burst drones](#cloud-burst-drones)
   - [Deploy-trust drone](#deploy-trust-drone)
   - [Starvation guard](#starvation-guard)
@@ -1373,8 +1372,9 @@ alarm is on by default for heavy and medium, with `max_slots` 2 and
 
 `capacity_starved` judges class demand, and a job pinned to labelled drones
 (`cgroup-host-ns`, `borg-mem-<N>g`, ...) is split out of class demand, so it
-never sees one. The per-job alarm does: a main or deploy job queued for
-`capacity_alarm.job_wait_secs` (default 3600; 0 turns it off) logs a
+never sees one. The per-job alarm does: a main job queued for
+`capacity_alarm.job_wait_secs` (default 3600) or a deploy job queued for
+`capacity_alarm.deploy_job_wait_secs` (default 720), 0 turning either off, logs a
 `job_stuck` event (drone `fleet`) naming the repository, run, job, labels and
 wait, once per job, and `job_unstuck` when it leaves the queue. `/status`
 `stuck_jobs` lists them longest first, and `borg_stuck_jobs{scope}` counts
@@ -1439,17 +1439,7 @@ Production Prometheus scrapes `/metrics` through the tailnet (job
 | `borg_drone_host_invariant_failing{drone,check}` | 1 per host invariant the drone reports broken (`ip_forward`, `docker_daemon`, `container_network`, `disk`, `slots`; `drone::invariants`). The drone takes no leases while any but `disk` fails (disk has its own admission). `slots` means every slot directory holds files the drone could not remove, as root through Docker either, so it can start nothing (see [slots](#slots-path-remapping-and-compile-cache-keys)). The container network check runs a `busybox` container on the default bridge that must resolve and connect to `host_invariants.probe_host:probe_port` (github.com:443) at startup and every `interval_secs` (600). A failed probe is run again after 60 seconds, so a probe that did not finish keeps the drone out for about a minute; it still takes no leases until a probe passes. A probe that did not finish reports why in `host_invariant_failures[].detail` (at most 300 characters): timed out after 120 s, or the exit code (125 means docker could not run the container, an image pull or daemon error), then the first three stderr lines. The image comes from `host_invariants.probe_image` (`busybox:1.37`, which is Docker Hub unless the daemon has a registry mirror), pulled when missing; point it at a mirror a host without Docker Hub access can reach. |
 | `borg_drone_active_leases{drone}` / `borg_drone_accepting{drone}` | Leases the drone runs, and whether it takes new ones: a drone with free capacity 0 and no leases while its class has queued jobs is stuck. |
 
-### Tailnet enrollment
-
-Optional and off by default. With a `tailnet_enroll` block
-(`allowed_tags`, `allowed_users`, optional `socket_path` for the local
-tailscaled), `POST /v1/enroll` identifies the caller through the local
-tailscaled (`whois` by remote address) and, if the node carries an allowed tag
-(or, for an untagged node, belongs to an allowed user), enrolls a drone named
-after the node and returns `{"name", "token"}` once. The queen must see the
-caller's tailnet address directly (bind it to the tailnet address, no proxy in
-front), and its service user needs access to the tailscaled socket
-(`tailscale set --operator=<user>`). A node that is already enrolled gets 409.
+### Supersede janitor
 
 The optional supersede janitor cancels queued pull-request workflow runs whose
 head commit is no longer the pull request's head. Add a `supersede_janitor`
@@ -1740,8 +1730,6 @@ untrusted:
 - Join with an ephemeral, pre-approved, tagged auth key (for example
   `tag:borg-drone`). In the tailnet policy, allow that tag to reach only the
   queen's port. Nothing else on the tailnet should be reachable from it.
-- Enroll through [tailnet enrollment](#tailnet-enrollment) with that tag in
-  `allowed_tags`, so no token is copied onto the VM by hand.
 - Create the VM without cloud credentials: no service account and no API
   scopes, so a job cannot read the metadata server for a cloud token.
 - Put the VM on a dedicated network with no inbound firewall rules. Manage it

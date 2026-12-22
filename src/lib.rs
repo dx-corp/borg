@@ -53,7 +53,6 @@ pub mod run;
 pub mod schedule;
 pub mod secret;
 pub mod store;
-pub mod tailnet;
 pub mod telemetry;
 pub mod tskey;
 pub mod unit_status;

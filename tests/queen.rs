@@ -2254,3 +2254,63 @@ async fn a_run_seen_with_a_queued_job_stays_polled_when_the_run_listings_drop_it
             .contains("borg_stuck_jobs{scope=\"main\"} 0")
     );
 }
+
+#[tokio::test]
+async fn a_pinned_deploy_job_takes_its_only_carrier_before_unpinned_deploy_work() {
+    // 2026-12-21: the Dex live gate asks for `cgroup-host-ns`, which only the
+    // on-prem deploy drone carries. The deploy pass gave that drone's free
+    // slot to an unpinned deploy check every time one freed, while the GCE
+    // deploy drones had room, so the gate queued 15 to 17 minutes at a time.
+    let h = Harness::start(json!({"units": {"enabled": true}})).await;
+    let pve = h.enroll("pve").await;
+    let gce = h.enroll("gce").await;
+    let pve_beat = json!({
+        "trust": "deploy",
+        "extra_labels": ["cgroup-host-ns"],
+        "caps": {"max_leases": 1, "max_mem_mib": 14336},
+    });
+    let gce_beat = json!({"trust": "deploy-only"});
+    h.heartbeat_with(&pve, pve_beat.clone()).await;
+    h.heartbeat_with(&gce, gce_beat.clone()).await;
+    h.queue_job(1, "borg-ci-light-deploy", 60);
+    {
+        let created = (OffsetDateTime::now_utc() - time::Duration::seconds(60))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        h.state().jobs.push(json!({
+            "id": 2, "status": "queued",
+            "labels": ["borg-ci-medium-deploy", "cgroup-host-ns"],
+            "created_at": created,
+        }));
+    }
+    h.tick().await;
+    let labels = |beat: Value| -> Vec<Vec<String>> {
+        beat["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                l["labels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    let on_pve = labels(h.heartbeat_with(&pve, pve_beat).await);
+    let on_gce = labels(h.heartbeat_with(&gce, gce_beat).await);
+    assert_eq!(on_pve.len(), 1, "pve: {on_pve:?}");
+    assert!(
+        on_pve[0].contains(&"cgroup-host-ns".to_owned())
+            && on_pve[0].contains(&"borg-ci-medium-deploy".to_owned()),
+        "the pinned job's runner lands on its only carrier: {on_pve:?}"
+    );
+    assert!(
+        on_gce
+            .iter()
+            .any(|l| l.contains(&"borg-ci-light-deploy".to_owned())),
+        "the unpinned deploy job goes to the other deploy drone: {on_gce:?}"
+    );
+}

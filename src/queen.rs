@@ -52,7 +52,6 @@ use crate::rollout::{
     Check as RolloutCheck, Observed as RolloutObserved, RolloutState, desired_for,
 };
 use crate::store::{DroneRow, LeaseRow, LeaseStatus, PreemptionRow, Store, StoreError};
-use crate::tailnet::TailnetEnroll;
 use crate::telemetry::{Conclusion, FailureClass, MAX_REPORT_ROWS, TelemetryRow};
 use crate::units::{Unit, UnitState};
 
@@ -112,7 +111,7 @@ pub struct Snapshot {
     pub(crate) deploy_coverage: DeployCoverage,
     /// The burst rule after the last pass; `None` when burst is off.
     pub(super) burst: Option<BurstView>,
-    /// Main and deploy jobs queued past `capacity_alarm.job_wait_secs`.
+    /// Main and deploy jobs queued past their `capacity_alarm` wait bound.
     pub(crate) stuck_jobs: Vec<StuckJob>,
     /// Cost-aware placement: running totals of where grants went and, in
     /// dry-run, where they would have gone.
@@ -272,7 +271,6 @@ pub struct Queen {
     janitor: Option<Janitor>,
     requeuer: Option<Requeuer>,
     host_lost: Option<HostLostRerunner>,
-    tailnet: Option<TailnetEnroll>,
     mirror_auth: Option<MirrorAuth>,
     profile_cache: std::sync::Mutex<Option<(i64, Vec<ClassProfile>)>>,
     /// Learned per-job memory, between refreshes; see [`crate::jobmem`].
@@ -412,7 +410,6 @@ impl Queen {
             janitor: None,
             requeuer: None,
             host_lost: None,
-            tailnet: None,
             mirror_auth: None,
             profile_cache: std::sync::Mutex::new(None),
             job_memory_cache: std::sync::Mutex::new(None),
@@ -510,13 +507,6 @@ impl Queen {
         self
     }
 
-    /// Enable `POST /v1/enroll` with `verifier` deciding who the caller is.
-    #[must_use]
-    pub fn with_tailnet_enroll(mut self, enroll: TailnetEnroll) -> Self {
-        self.tailnet = Some(enroll);
-        self
-    }
-
     /// Hand drones short-lived read-only tokens for their git mirrors.
     #[must_use]
     pub fn with_mirror_auth(mut self, mirror_auth: MirrorAuth) -> Self {
@@ -553,10 +543,6 @@ impl Queen {
             self.unit_joins.load(Ordering::Relaxed),
             self.unit_receipts.load(Ordering::Relaxed),
         )
-    }
-
-    pub fn tailnet_enroll(&self) -> Option<&TailnetEnroll> {
-        self.tailnet.as_ref()
     }
 
     pub fn janitor(&self) -> Option<&Janitor> {
@@ -851,24 +837,50 @@ impl Queen {
             mint_mem_mib: job_memory.applied_mint(),
             mint_fit: job_memory.applied_fit(),
         };
+        // Pinned deploy jobs claim their few carriers before any other work,
+        // deploy included; see [`pinned::split_scope`].
+        let (deploy_pinned, pinned_groups) = pinned::split_scope(
+            &pinned_groups,
+            &self.cfg.classes,
+            &pool_labels,
+            Scope::Deploy,
+        );
+        let (mut deploy_grants, mut deploy_decisions, mut pinned_unmet, mut pinned_promote) =
+            pinned::place(&deploy_pinned, &mut runner_input, &[], |j| {
+                self.summarize(j, now)
+            });
+        // Held, as `pinned::place` holds them: room taken, never cover for
+        // class demand.
+        let pinned_deploy_held: Vec<ActiveLease> = deploy_grants
+            .iter()
+            .map(|g| ActiveLease::of_grant(g, LeaseState::Held))
+            .collect();
+        let mut pinned_holds = pinned::hold(
+            &deploy_pinned,
+            &mut runner_input,
+            now,
+            (Scope::Deploy, pinned::DEPLOY_HOLD_AFTER_SECS),
+        );
         let mut unit_reserved = Vec::new();
-        let mut deploy_grants = Vec::new();
-        let mut deploy_decisions = Vec::new();
-        let mut spent_bids = Vec::new();
+        let mut spent_bids: Vec<ActiveLease> = Vec::new();
         if self.cfg.units.enabled && self.cfg.units.capacity_share_percent > 0 {
             // Deploy CI retains first claim. Hold these grants while admitting
             // the unit share, then let the ordinary allocator fill the rest.
             // Pressure still comes from the full runner queue after the usual
             // pending/standby coverage, including shared PR runners for Main.
-            let deploy = allocate_scope(&runner_input, Scope::Deploy);
-            deploy_grants = deploy.grants;
-            deploy_decisions = deploy.decisions;
+            let mut deploy = allocate_scope(&runner_input, Scope::Deploy);
             let mut held = placement_leases.clone();
             spent_bids.extend(
-                deploy_grants
+                deploy
+                    .grants
                     .iter()
                     .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
             );
+            held.extend(pinned_deploy_held.iter().cloned());
+            deploy.reserved_for.extend(pinned_holds.iter().cloned());
+            let scoped_deploy = deploy.grants.clone();
+            deploy_grants.append(&mut deploy.grants);
+            deploy_decisions.append(&mut deploy.decisions);
             held.extend(spent_bids.iter().cloned());
             let units = self
                 .place_units(
@@ -896,19 +908,29 @@ impl Queen {
             );
             runner_input.leases = placement_leases.clone();
             runner_input.leases.extend(
-                deploy_grants
+                scoped_deploy
                     .iter()
                     .map(|g| ActiveLease::of_grant(g, LeaseState::Pending)),
             );
+            runner_input
+                .leases
+                .extend(pinned_deploy_held.iter().cloned());
             // A starving unit needs contiguous room as existing work drains.
             // Do not refill its eligible reserved host with new CI this tick.
             spend_bids(&mut runner_input.drones, &spent_bids);
         }
-        let (mut pinned_grants, mut pinned_decisions, pinned_unmet, pinned_promote) =
+        let (mut pinned_grants, mut pinned_decisions, more_unmet, more_promote) =
             pinned::place(&pinned_groups, &mut runner_input, &unit_reserved, |j| {
                 self.summarize(j, now)
             });
-        let pinned_holds = pinned::hold(&pinned_groups, &mut runner_input, now);
+        pinned_unmet.extend(more_unmet);
+        pinned_promote.extend(more_promote);
+        pinned_holds.extend(pinned::hold(
+            &pinned_groups,
+            &mut runner_input,
+            now,
+            (Scope::Main, pinned::HOLD_AFTER_SECS),
+        ));
         let mut allocation = allocate_reserved(&runner_input, &unit_reserved);
         // Dry-run: the same pure pass with paid drones costed, for comparison
         // only. Its grants are never minted.

@@ -815,7 +815,7 @@ pub fn capacity() -> Capacity {
 impl Harness {
     /// `extra` is merged into the queen config; warm floors default to none.
     pub async fn start(extra: Value) -> Self {
-        Self::start_with(extra, borg::tailnet::StaticIdentities::default()).await
+        Self::start_with_store(extra, Store::open_in_memory().await.unwrap()).await
     }
 
     pub async fn start_follower(leader_url: &str) -> Self {
@@ -825,39 +825,22 @@ impl Harness {
     pub async fn start_follower_with(extra: Value, leader_url: &str) -> Self {
         Self::start_with_store_role(
             extra,
-            borg::tailnet::StaticIdentities::default(),
             Store::open_in_memory().await.unwrap(),
             Some(leader_url.to_owned()),
         )
         .await
     }
 
-    /// Like `start`, with a fake tailnet identity table (callers all connect
-    /// from 127.0.0.1) behind `tailnet_enroll` when the config enables it.
-    pub async fn start_with(extra: Value, identities: borg::tailnet::StaticIdentities) -> Self {
-        Self::start_with_store(extra, identities, Store::open_in_memory().await.unwrap()).await
-    }
-
     pub async fn start_file(extra: Value, path: &std::path::Path) -> Self {
-        Self::start_with_store(
-            extra,
-            borg::tailnet::StaticIdentities::default(),
-            Store::open(path).await.unwrap(),
-        )
-        .await
+        Self::start_with_store(extra, Store::open(path).await.unwrap()).await
     }
 
-    async fn start_with_store(
-        extra: Value,
-        identities: borg::tailnet::StaticIdentities,
-        store: Store,
-    ) -> Self {
-        Self::start_with_store_role(extra, identities, store, None).await
+    async fn start_with_store(extra: Value, store: Store) -> Self {
+        Self::start_with_store_role(extra, store, None).await
     }
 
     async fn start_with_store_role(
         extra: Value,
-        identities: borg::tailnet::StaticIdentities,
         store: Store,
         follower_leader_url: Option<String>,
     ) -> Self {
@@ -1084,12 +1067,6 @@ impl Harness {
         )
         .unwrap();
         queen = queen.with_host_lost(host_lost);
-        if let Some(settings) = queen.config().tailnet_enroll.clone() {
-            queen = queen.with_tailnet_enroll(borg::tailnet::TailnetEnroll {
-                verifier: Arc::new(identities),
-                settings,
-            });
-        }
         if let Some(settings) = queen.config().mirror_auth.clone() {
             let client =
                 GithubClient::new(&gh_url, ORG, &settings.app_id, private_pem.as_bytes()).unwrap();
@@ -1126,13 +1103,7 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let router = api::router(Arc::clone(&queen));
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-        });
+        tokio::spawn(async move { axum::serve(listener, router).await });
         Self {
             mock,
             queen,

@@ -34,6 +34,5 @@ mod queen;
 mod requeue;
 mod rollout;
 mod run;
-mod tailnet;
 mod units;
 mod update;

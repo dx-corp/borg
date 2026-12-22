@@ -10,7 +10,7 @@ use axum::routing::{get, post};
 use super::{
     Queen, bootstrap_borg, bootstrap_toolchain, control_audit, control_burst_read,
     control_burst_write, control_reset_breaker, explain, heartbeat, job_host, lease_result,
-    metrics, report, run_hosts, status, tailnet_enroll,
+    metrics, report, run_hosts, status,
 };
 
 pub fn router(queen: Arc<Queen>) -> Router {
@@ -23,7 +23,6 @@ pub fn router(queen: Arc<Queen>) -> Router {
         .route("/explain", get(explain))
         .route("/jobs/{job_id}", get(job_host))
         .route("/runs/{run_id}", get(run_hosts))
-        .route("/v1/enroll", post(tailnet_enroll))
         .route("/v1/heartbeat", post(heartbeat))
         .route("/v1/leases/{id}/result", post(lease_result))
         .route(

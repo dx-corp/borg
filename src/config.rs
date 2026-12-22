@@ -9,14 +9,13 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::allocator::{AdmissionThresholds, WarmFloor, default_warm_floors};
-use crate::classes::{Class, Classes, ClassesError};
+use crate::classes::{Class, Classes, ClassesError, Scope};
 use crate::envcontract::ContractSettings;
 use crate::health::HealthSettings;
 use crate::preempt::PreemptSettings;
 use crate::profile::ProfileSettings;
 use crate::rollout::RolloutSettings;
 use crate::schedule::WarmSchedule;
-use crate::tailnet::TailnetEnrollSettings;
 use crate::units::UnitSettings;
 
 #[derive(Debug, thiserror::Error)]
@@ -379,9 +378,25 @@ pub struct CapacityAlarmSettings {
     pub(crate) classes: Vec<Class>,
     pub(crate) max_slots: u32,
     pub(crate) after_secs: i64,
-    /// A main or deploy job queued this long raises `job_stuck`, naming the
-    /// job, whatever class demand says; 0 turns it off.
+    /// A main job queued this long raises `job_stuck`, naming the job,
+    /// whatever class demand says; 0 turns it off.
     pub(crate) job_wait_secs: i64,
+    /// The same for a deploy job. Shorter: a deploy job normally starts
+    /// within minutes, and production waits on it.
+    pub(crate) deploy_job_wait_secs: i64,
+}
+
+impl CapacityAlarmSettings {
+    /// How long a job of `scope` may queue before it is stuck. `None`: never,
+    /// as for pull-request jobs, which yield to main by design.
+    pub(crate) fn job_wait_for(&self, scope: Scope) -> Option<i64> {
+        let secs = match scope {
+            Scope::Deploy => self.deploy_job_wait_secs,
+            Scope::Main => self.job_wait_secs,
+            Scope::Pr => 0,
+        };
+        (self.enabled && secs > 0).then_some(secs)
+    }
 }
 
 impl Default for CapacityAlarmSettings {
@@ -392,6 +407,7 @@ impl Default for CapacityAlarmSettings {
             max_slots: 2,
             after_secs: 600,
             job_wait_secs: 3600,
+            deploy_job_wait_secs: 720,
         }
     }
 }
@@ -670,9 +686,6 @@ pub struct QueenConfig {
     /// Time-of-day raises to the warm floors; see [`crate::schedule`].
     #[serde(default)]
     pub warm_schedule: WarmSchedule,
-    /// Absent (the default) disables `POST /v1/enroll`; see [`crate::tailnet`].
-    #[serde(default)]
-    pub tailnet_enroll: Option<TailnetEnrollSettings>,
     /// The build environment contract checked before work is placed on a drone;
     /// off by default. See [`crate::envcontract`].
     #[serde(default)]
@@ -1020,9 +1033,6 @@ impl QueenConfig {
         }
         if let Some(st) = &self.standby {
             st.validate().map_err(ConfigError::Invalid)?;
-        }
-        if let Some(t) = &self.tailnet_enroll {
-            t.validate().map_err(ConfigError::Invalid)?;
         }
         self.warm_schedule
             .validate()
@@ -1399,28 +1409,6 @@ mod tests {
     fn zero_telemetry_retention_is_rejected() {
         let json = MIN.replace("\"repos\"", "\"telemetry_retention_days\":0,\"repos\"");
         assert!(QueenConfig::from_json(&json).is_err());
-    }
-
-    #[test]
-    fn tailnet_enroll_is_off_by_default_and_needs_an_allowlist() {
-        assert!(
-            QueenConfig::from_json(MIN)
-                .unwrap()
-                .tailnet_enroll
-                .is_none()
-        );
-        let with = |t: &str| {
-            QueenConfig::from_json(
-                &MIN.replace("\"repos\"", &format!("\"tailnet_enroll\":{t},\"repos\"")),
-            )
-        };
-        assert!(with("{}").is_err());
-        assert!(with(r#"{"allowed_tags":["ci"]}"#).is_err());
-        let ok = with(r#"{"allowed_tags":["tag:ci"]}"#).unwrap();
-        assert_eq!(
-            ok.tailnet_enroll.unwrap().socket_path.to_str(),
-            Some("/var/run/tailscale/tailscaled.sock")
-        );
     }
 
     #[test]

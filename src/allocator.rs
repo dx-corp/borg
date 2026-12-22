@@ -680,6 +680,9 @@ pub const LARGER_HOLD_SECS: u64 = 600;
 /// larger lease: that drone frees its slot only by emptying, so it stays
 /// held and the aged small work goes to every other drone. Only the drones
 /// that cover the waiting count are held.
+///
+/// Aged light work may still use a held or reserved shared drone while a
+/// medium or heavy lease runs there (`Free::light_fits_the_drain`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LargerHold {
     /// Smaller work that has waited this long may use held room; `None` turns
@@ -1558,6 +1561,26 @@ impl Free<'_> {
                 .is_some()
     }
 
+    /// Whether light work that waited past the hold may run here although the
+    /// drone is held or reserved for larger work: a medium or heavy lease is
+    /// still running, so the drone cannot empty yet. Once the last of those
+    /// ends no more light work starts, so the larger job waits at most for
+    /// the light leases already running (218 s at the 90th percentile, against
+    /// 974 s for medium).
+    ///
+    /// Every aged class and scope reserves a drone of its own, so with heavy,
+    /// medium and light work of both scopes aged, no shared drone was left for
+    /// light pull-request jobs: from 19:00Z on 2026-12-21 they got 8 to 12
+    /// runners an hour, against 66 the hour before, while 187 queued and
+    /// build-heavy-1 kept 10.7 GiB and 6 vCPU empty beside one medium lease.
+    fn light_fits_the_drain(&self) -> bool {
+        self.drone.trust == Trust::Shared
+            && self
+                .in_flight_by
+                .iter()
+                .any(|(&class, &n)| class > Class::Light && n > 0)
+    }
+
     /// Leases of `larger` the drone would hold once every lease of a smaller
     /// class on it ends: those in flight and those granted this pass. Memory
     /// is what a new lease may take now ([`Free::mem_room`], so the node pool
@@ -2032,7 +2055,8 @@ impl Attempt {
 
 /// Evaluate every drone for one lease of `(class, scope)` sized `spec`,
 /// keeping off `kept_off` (a drone held for a larger job of the same key)
-/// and room `held` for `larger` waiting work.
+/// and room `held` for `larger` waiting work. `outwaited`: the key's oldest
+/// job has waited past the hold.
 fn attempt(
     input: &AllocatorInput,
     free: &BTreeMap<&str, Free<'_>>,
@@ -2040,7 +2064,7 @@ fn attempt(
     reserved: &BTreeMap<String, (Class, Scope)>,
     (larger, held): HeldForLarger<'_, '_>,
     (scope, class): (Scope, Class),
-    (spec, kept_off): (&ClassSpec, Option<&str>),
+    (spec, kept_off, outwaited): (&ClassSpec, Option<&str>, bool),
 ) -> Attempt {
     let level = pressure.get(&class).copied().unwrap_or(0);
     let mut candidates = Vec::new();
@@ -2052,18 +2076,22 @@ fn attempt(
     // have been preferred over.
     let mut best_capable: Option<i64> = None;
     for (id, f) in free {
+        let reserved_for = reserved.get(*id).copied();
+        let beside_drain = outwaited && class == Class::Light && f.light_fits_the_drain();
         let mut candidate = f.candidate_sized(
             input,
             (class, scope, spec),
             level,
-            reserved.get(*id).copied(),
+            reserved_for.filter(|&(big, _)| !(beside_drain && big > class)),
         );
+        candidate.reserved_for = reserved_for;
         candidate.larger_capable = larger
             .iter()
             .any(|&(c, s, _)| f.could_host(c, s, input, pressure));
         // A drone already reserved for larger work keeps the reservation's
         // own rule, which admits only a backfill it can prove safe.
         if let Some(&big) = held.get(*id)
+            && !beside_drain
             && reserved.get(*id).is_none_or(|r| r.0 < big)
             && !f.spares(input, big, spec)
         {
@@ -2198,7 +2226,7 @@ fn place(
                 reserved,
                 (&larger, &held),
                 (scope, class),
-                (&spec, kept_off.as_deref()),
+                (&spec, kept_off.as_deref(), outwaited),
             );
             let short = a.short_of_memory().map(|(room, id)| (room, id.to_owned()));
             let placed_here = a.winner.is_some();

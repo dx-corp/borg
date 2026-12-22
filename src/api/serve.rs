@@ -120,11 +120,7 @@ pub async fn serve_with_grace(
             }
         })
     });
-    let served = axum::serve(
-        listener,
-        router(queen).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let served = axum::serve(listener, router(queen)).with_graceful_shutdown(async move {
         shutdown.await;
         let _ = stop_tx.send(true);
     });
