@@ -1638,3 +1638,50 @@ fn the_deployed_queen_config_places_promotion_gates_on_the_deploy_lane() {
     assert!(!Trust::PrOnly.admits(Scope::Deploy));
     assert!(Trust::Deploy.admits(Scope::Main));
 }
+
+#[tokio::test]
+async fn a_replay_goes_only_when_its_pull_request_closed_or_moved_on() {
+    let h = Harness::start(with(
+        json!({"cancel_running": true, "closed_pr_workflows": ["pr-gates"]}),
+    ))
+    .await;
+    let (head, newer) = ("a".repeat(40), "b".repeat(40));
+    let replay = |id: u64, status: &str, event: &str, title: String| {
+        json!({"id": id, "status": status, "event": event, "head_sha": "main",
+            "head_branch": "main", "display_title": title, "pull_requests": []})
+    };
+    let of = |pr: u64| format!("replay for #{pr} {head}");
+    {
+        let mut st = h.state();
+        for (pr, at, state) in [
+            (10, &head, "open"),
+            (11, &newer, "open"),
+            (12, &head, "closed"),
+        ] {
+            st.pulls.insert(pr, at.clone());
+            st.pull_fields.insert(pr, json!({"state": state}));
+        }
+        st.pr_runs.extend([
+            // Still needed: the pull request is open at this head.
+            replay(1, "in_progress", "workflow_dispatch", of(10)),
+            replay(2, "queued", "workflow_dispatch", of(11)),
+            replay(3, "in_progress", "workflow_dispatch", of(12)),
+            // The pull request cannot be read.
+            replay(4, "queued", "workflow_dispatch", of(13)),
+            // Not replays: a person's dispatch, a short head, main's own run.
+            replay(5, "queued", "workflow_dispatch", "pr-gates".into()),
+            replay(
+                6,
+                "queued",
+                "workflow_dispatch",
+                "replay for #12 abc".into(),
+            ),
+            replay(7, "queued", "push", of(12)),
+        ]);
+    }
+    let r = h.janitor_pass().await;
+    assert_eq!((r.considered, r.closed_pr, r.errors), (4, 2, 1), "{r:?}");
+    let mut cancelled = h.state().cancelled.clone();
+    cancelled.sort_unstable();
+    assert_eq!(cancelled, [2, 3]);
+}
