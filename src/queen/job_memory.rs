@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::Queen;
-use crate::allocator::{ClassIdle, DroneState, MintFits, MintMem};
+use crate::allocator::{ClassIdle, DroneState, MintFits, MintMem, ScopeIdle};
 use crate::classes::{Class, is_resource_label, mem_labels_mib};
 use crate::github::{QueuedJob, WorkflowJob};
 use crate::jobmem::{
@@ -102,6 +102,36 @@ pub(super) fn burst_idle(
                 .find(|c| c.class == i.class && waits(i.class))
                 .map_or(*i, |c| ClassIdle {
                     class: i.class,
+                    idle_slots: i.idle_slots.min(c.idle_slots),
+                })
+        })
+        .collect()
+}
+
+/// Scope-specific idle room follows the same class-sizing rule as
+/// [`burst_idle`], so unit capacity and runner capacity stay comparable.
+pub(super) fn burst_scope_idle(
+    idle: &[ScopeIdle],
+    class_sized: impl FnOnce() -> Vec<ScopeIdle>,
+    queued_units: &[Unit],
+) -> Vec<ScopeIdle> {
+    let waits = |class: Class| {
+        queued_units
+            .iter()
+            .any(|u| u.class == class && u.state == UnitState::Queued && !u.awaiting_bundle)
+    };
+    if !Class::ALL.into_iter().any(waits) {
+        return idle.to_vec();
+    }
+    let class_sized = class_sized();
+    idle.iter()
+        .map(|i| {
+            class_sized
+                .iter()
+                .find(|c| c.class == i.class && c.scope == i.scope && waits(i.class))
+                .map_or(*i, |c| ScopeIdle {
+                    class: i.class,
+                    scope: i.scope,
                     idle_slots: i.idle_slots.min(c.idle_slots),
                 })
         })

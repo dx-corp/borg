@@ -1668,10 +1668,26 @@ fn class_idle_by_drone<'a>(
     class_mem_mib: u64,
     every_scope: bool,
 ) -> Vec<(&'a str, u32)> {
+    class_idle_by_drone_with_filter(free, class, spec, class_mem_mib, every_scope, |_| true)
+}
+
+/// [`class_idle_by_drone`] while letting the caller keep ineligible drones
+/// from consuming shared node-pool capacity before their slots are discarded.
+fn class_idle_by_drone_with_filter<'a>(
+    free: &BTreeMap<&'a str, Free<'_>>,
+    class: Class,
+    spec: &ClassSpec,
+    class_mem_mib: u64,
+    every_scope: bool,
+    drone_allowed: impl Fn(&str) -> bool,
+) -> Vec<(&'a str, u32)> {
     // A node pool is drawn down as its drones are counted, so its memory is
-    // not offered once per drone.
+    // not offered once per drone. Filter before drawing it down: excluded
+    // drones still contribute their held leases in `free_by_drone`, but may
+    // not claim idle room for the caller's class.
     let mut pools: BTreeMap<*const Cell<u64>, u64> = BTreeMap::new();
     free.iter()
+        .filter(|(id, _)| drone_allowed(id))
         .map(|(id, f)| {
             let admits = f.fits(class, spec)
                 && f.drone.mem_mib >= class_mem_mib
@@ -1725,17 +1741,32 @@ pub(crate) fn idle_after(
     (classes, mint): (&Classes, &MintMem),
     admission: Option<AdmissionThresholds>,
 ) -> Vec<ClassIdle> {
+    idle_after_with_filter(drones, leases, (classes, mint), admission, |_, _| true)
+}
+
+/// Idle room per class, counting only drones the caller says can serve it.
+pub(crate) fn idle_after_with_filter(
+    drones: &[DroneState],
+    leases: &[ActiveLease],
+    (classes, mint): (&Classes, &MintMem),
+    admission: Option<AdmissionThresholds>,
+    class_allowed: impl Fn(&str, Class) -> bool,
+) -> Vec<ClassIdle> {
     let free = free_by_drone(drones, leases, classes, admission);
     Class::ALL
         .into_iter()
         .map(|class| ClassIdle {
             class,
-            idle_slots: class_idle(
+            idle_slots: class_idle_by_drone_with_filter(
                 &free,
                 class,
                 &class_mint_spec(classes, mint, class),
                 classes.spec(class).mem_mib,
-            ),
+                true,
+                |id| class_allowed(id, class),
+            )
+            .into_iter()
+            .fold(0u32, |sum, (_, n)| sum.saturating_add(n)),
         })
         .collect()
 }
@@ -1752,15 +1783,28 @@ pub(crate) fn idle_by_scope(
     (classes, mint): (&Classes, &MintMem),
     admission: Option<AdmissionThresholds>,
 ) -> Vec<ScopeIdle> {
+    idle_by_scope_with_filter(drones, leases, (classes, mint), admission, |_, _| true)
+}
+
+/// Idle room per class and scope, counting only drones the caller says can
+/// serve that class.
+pub(crate) fn idle_by_scope_with_filter(
+    drones: &[DroneState],
+    leases: &[ActiveLease],
+    (classes, mint): (&Classes, &MintMem),
+    admission: Option<AdmissionThresholds>,
+    class_allowed: impl Fn(&str, Class) -> bool,
+) -> Vec<ScopeIdle> {
     let free = free_by_drone(drones, leases, classes, admission);
     let mut out = Vec::new();
     for class in Class::ALL {
-        let per_drone = class_idle_by_drone(
+        let per_drone = class_idle_by_drone_with_filter(
             &free,
             class,
             &class_mint_spec(classes, mint, class),
             classes.spec(class).mem_mib,
             false,
+            |id| class_allowed(id, class),
         );
         for scope in Scope::ALL {
             let idle_slots = per_drone

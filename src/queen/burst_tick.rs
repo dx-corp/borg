@@ -4,7 +4,7 @@ use super::Queen;
 use crate::allocator::{ActiveLease, ClassIdle, LeaseState, Unmet};
 use crate::burst::{
     Action as BurstAction, BurstSettings, BurstState, BurstView, BurstVm,
-    Decision as BurstDecision, ObservedDrone, ZONE_COOLDOWN_SECS,
+    Decision as BurstDecision, ObservedDrone, UnitBurstDemand, ZONE_COOLDOWN_SECS,
 };
 use crate::gce::{GceClient, GceError, SECRET_METADATA_KEYS, VmSpec};
 use crate::store::DroneRow;
@@ -14,6 +14,15 @@ use time::OffsetDateTime;
 pub(super) struct BurstTick {
     pub(super) epoch: u64,
     pub(super) now: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BurstPassInputs<'a> {
+    pub(super) unmet: &'a [Unmet],
+    pub(super) units: UnitBurstDemand<'a>,
+    pub(super) pinned: &'a [crate::burst::PinnedUnmet],
+    pub(super) idle: &'a [ClassIdle],
+    pub(super) scope_idle: &'a [crate::allocator::ScopeIdle],
 }
 
 #[derive(Debug, Default)]
@@ -37,10 +46,15 @@ impl Queen {
         tick: BurstTick,
         rows: &[DroneRow],
         leases: &[ActiveLease],
-        unmet: &[Unmet],
-        pinned: &[crate::burst::PinnedUnmet],
-        (idle, scope_idle): (&[ClassIdle], &[crate::allocator::ScopeIdle]),
+        inputs: BurstPassInputs<'_>,
     ) -> Option<BurstView> {
+        let BurstPassInputs {
+            unmet,
+            units,
+            pinned,
+            idle,
+            scope_idle,
+        } = inputs;
         if !self.is_leader_epoch(tick.epoch) {
             return None;
         }
@@ -162,6 +176,7 @@ impl Queen {
                 &crate::burst::Observed {
                     now: tick.now,
                     unmet,
+                    units,
                     pinned,
                     idle,
                     scope_idle,

@@ -4,6 +4,7 @@ mod pacing;
 #[cfg(borg_mono)]
 mod replay;
 mod reserve;
+mod unit_demand;
 
 const BLOCK: &str = r#"{
   "enabled": true, "max_drones": 3,
@@ -69,6 +70,7 @@ fn run(
         &Observed {
             now,
             unmet,
+            units: UnitBurstDemand::empty(),
             pinned: &[],
             idle: &[],
             scope_idle: &[],
@@ -566,6 +568,7 @@ fn free_slots_absorb_queued_jobs_before_they_count() {
             &Observed {
                 now: T0,
                 unmet,
+                units: UnitBurstDemand::empty(),
                 pinned: &[],
                 idle: &idle,
                 scope_idle: &[],
@@ -605,6 +608,7 @@ fn a_full_medium_lane_with_two_free_slots_still_bursts() {
         &Observed {
             now: T0,
             unmet: &queued,
+            units: UnitBurstDemand::empty(),
             pinned: &[],
             idle: &idle,
             scope_idle: &[],
@@ -649,6 +653,7 @@ fn idle_slots_only_absorb_jobs_of_scopes_their_drones_admit() {
             &Observed {
                 now: T0,
                 unmet: &queued,
+                units: UnitBurstDemand::empty(),
                 pinned: &[],
                 idle: &idle,
                 scope_idle,
@@ -1311,6 +1316,7 @@ fn run_pinned(
         &Observed {
             now,
             unmet,
+            units: UnitBurstDemand::empty(),
             pinned,
             idle: &[],
             scope_idle: &[],
@@ -1642,6 +1648,7 @@ fn ordered_zones_take_the_first_zone_until_it_fails() {
     let obs = |now| Observed {
         now,
         unmet: &heavy,
+        units: UnitBurstDemand::empty(),
         pinned: &[],
         idle: &[],
         scope_idle: &[],
@@ -2276,6 +2283,7 @@ fn plan_breaker(tripped: bool, probe: bool, vms: &[BurstVm]) -> Plan {
     let obs = |now| Observed {
         now,
         unmet: &need,
+        units: UnitBurstDemand::empty(),
         pinned: &[],
         idle: &[],
         scope_idle: &[],
@@ -2326,6 +2334,7 @@ fn a_light_failure_leaves_shared_and_deploy_capacity_available() {
     let obs = |now| Observed {
         now,
         unmet: &need,
+        units: UnitBurstDemand::empty(),
         pinned: &[],
         idle: &[],
         scope_idle: &[],
@@ -2373,6 +2382,7 @@ fn shared_enrollment_cannot_close_the_light_breaker_or_block_its_probe() {
     let obs = |now| Observed {
         now,
         unmet: &need,
+        units: UnitBurstDemand::empty(),
         pinned: &[],
         idle: &[],
         scope_idle: &[],
