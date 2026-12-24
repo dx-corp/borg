@@ -619,12 +619,7 @@ fn queued_unit(class: Class, scope: Scope, state: UnitState, awaiting_bundle: bo
 }
 
 #[test]
-fn queued_units_are_burst_demand() {
-    let unmet = vec![Unmet {
-        class: Class::Heavy,
-        scope: Scope::Main,
-        count: 2,
-    }];
+fn queued_units_are_grouped_as_burst_demand() {
     let units = vec![
         queued_unit(Class::Heavy, Scope::Main, UnitState::Queued, false),
         queued_unit(Class::Heavy, Scope::Pr, UnitState::Queued, false),
@@ -634,12 +629,12 @@ fn queued_units_are_burst_demand() {
         queued_unit(Class::Medium, Scope::Pr, UnitState::Leased, false),
     ];
     assert_eq!(
-        with_unit_demand(&unmet, &units),
+        queued_unit_demand(&units),
         vec![
             Unmet {
                 class: Class::Heavy,
                 scope: Scope::Main,
-                count: 3
+                count: 1
             },
             Unmet {
                 class: Class::Heavy,
@@ -651,23 +646,8 @@ fn queued_units_are_burst_demand() {
 }
 
 #[test]
-fn no_units_leave_runner_demand_unchanged() {
-    let unmet = vec![
-        Unmet {
-            class: Class::Medium,
-            scope: Scope::Pr,
-            count: 4,
-        },
-        Unmet {
-            class: Class::Heavy,
-            scope: Scope::Main,
-            count: 1,
-        },
-    ];
-    let mut expected = unmet.clone();
-    expected.sort_by_key(|u| (u.class, u.scope));
-    assert_eq!(with_unit_demand(&unmet, &[]), expected);
-    assert!(with_unit_demand(&[], &[]).is_empty());
+fn no_queued_units_produce_no_unit_burst_demand() {
+    assert!(queued_unit_demand(&[]).is_empty());
 }
 
 /// Two medium work units wait. Runners are minted at a learned 2 GiB, so the
@@ -703,5 +683,54 @@ fn burst_counts_class_sized_room_for_a_class_with_queued_units() {
     assert_eq!(
         job_memory::burst_idle(&learned, || unreachable!("no unit waits"), &[]),
         learned
+    );
+}
+
+#[test]
+fn burst_scope_idle_uses_class_sized_room_for_queued_unit_classes() {
+    let current = [
+        crate::allocator::ScopeIdle {
+            class: Class::Medium,
+            scope: Scope::Pr,
+            idle_slots: 2,
+        },
+        crate::allocator::ScopeIdle {
+            class: Class::Light,
+            scope: Scope::Pr,
+            idle_slots: 6,
+        },
+    ];
+    let class_sized = [
+        crate::allocator::ScopeIdle {
+            class: Class::Medium,
+            scope: Scope::Pr,
+            idle_slots: 1,
+        },
+        crate::allocator::ScopeIdle {
+            class: Class::Light,
+            scope: Scope::Pr,
+            idle_slots: 3,
+        },
+    ];
+    let units = [queued_unit(
+        Class::Medium,
+        Scope::Pr,
+        UnitState::Queued,
+        false,
+    )];
+    assert_eq!(
+        job_memory::burst_scope_idle(&current, || class_sized.to_vec(), &units),
+        [
+            crate::allocator::ScopeIdle {
+                class: Class::Medium,
+                scope: Scope::Pr,
+                idle_slots: 1,
+            },
+            crate::allocator::ScopeIdle {
+                class: Class::Light,
+                scope: Scope::Pr,
+                idle_slots: 6,
+            },
+        ]
     );
 }

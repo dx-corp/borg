@@ -1411,9 +1411,29 @@ impl ObservedDrone {
     }
 }
 
+/// Queued work units and the class/scope-eligible room that can run them.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UnitBurstDemand<'a> {
+    pub(super) unmet: &'a [Unmet],
+    pub(super) idle: &'a [ClassIdle],
+    pub(super) scope_idle: &'a [ScopeIdle],
+}
+
+impl<'a> UnitBurstDemand<'a> {
+    #[cfg(test)]
+    pub(super) const fn empty() -> Self {
+        Self {
+            unmet: &[],
+            idle: &[],
+            scope_idle: &[],
+        }
+    }
+}
+
 pub(super) struct Observed<'a> {
     pub(super) now: i64,
     pub(super) unmet: &'a [Unmet],
+    pub(super) units: UnitBurstDemand<'a>,
     /// Unmet jobs pinned to runner labels (see [`PinnedUnmet`]).
     pub(super) pinned: &'a [PinnedUnmet],
     pub(super) idle: &'a [ClassIdle],
@@ -1631,6 +1651,7 @@ fn weighted_unmet(
     pool: &Pool,
     unmet: &[Unmet],
     (idle, scope_idle): (&[ClassIdle], &[ScopeIdle]),
+    units: UnitBurstDemand<'_>,
     pinned: &[PinnedUnmet],
 ) -> u32 {
     let cfg = &pool.scale_up;
@@ -1652,29 +1673,80 @@ fn weighted_unmet(
             // class with more free slots counts only the jobs those slots
             // cannot take. Before 11/01 such a class counted nothing, so two
             // free medium slots hid 32 queued medium jobs from scale-up.
-            let mut absorb = if free <= cfg.max_free_slots { 0 } else { free };
-            // A slot only some scopes may use absorbs only their jobs: a
-            // deploy-only drone's room takes no pull-request job.
-            let mut scope_free: BTreeMap<Scope, u32> = scope_idle
+            let absorb = if free <= cfg.max_free_slots { 0 } else { free };
+            let unit_free = units
+                .idle
+                .iter()
+                .find(|i| i.class == *c)
+                .map_or(0, |i| i.idle_slots)
+                .min(absorb);
+            let mut unit_absorb = unit_free;
+            let mut runner_absorb = absorb.saturating_sub(unit_free);
+            // Runner jobs can use either kind of room; queued units can use
+            // only room on drones allowed to run their class.
+            let total_scope: BTreeMap<Scope, u32> = scope_idle
                 .iter()
                 .filter(|i| i.class == *c)
                 .map(|i| (i.scope, i.idle_slots))
                 .collect();
-            let mut jobs: Vec<(u32, Scope, u32)> = unmet
+            let unit_scope: BTreeMap<Scope, u32> = units
+                .scope_idle
+                .iter()
+                .filter(|i| i.class == *c)
+                .map(|i| (i.scope, i.idle_slots))
+                .collect();
+            let mut runner_scope_free = BTreeMap::new();
+            let mut unit_scope_free = BTreeMap::new();
+            for scope in Scope::ALL {
+                let total = total_scope.get(&scope).copied().unwrap_or(free);
+                let eligible = unit_scope
+                    .get(&scope)
+                    .copied()
+                    .unwrap_or(unit_free)
+                    .min(total);
+                unit_scope_free.insert(scope, eligible);
+                runner_scope_free.insert(scope, total.saturating_sub(eligible));
+            }
+            let mut jobs: Vec<(u32, Scope, bool, u32)> = unmet
                 .iter()
                 .filter(|u| u.class == *c)
-                .map(|u| (cfg.weights.of(u.scope), u.scope, u.count))
+                .map(|u| (cfg.weights.of(u.scope), u.scope, false, u.count))
+                .chain(
+                    units
+                        .unmet
+                        .iter()
+                        .filter(|u| u.class == *c)
+                        .map(|u| (cfg.weights.of(u.scope), u.scope, true, u.count)),
+                )
                 .collect();
             jobs.sort_unstable();
             jobs.into_iter()
-                .map(|(weight, scope, count)| {
-                    let usable = scope_free.get(&scope).copied().unwrap_or(u32::MAX);
-                    let taken = count.min(absorb).min(usable);
-                    absorb -= taken;
-                    if let Some(left) = scope_free.get_mut(&scope) {
-                        *left -= taken;
-                    }
-                    (count - taken).saturating_mul(weight)
+                .map(|(weight, scope, is_unit, count)| {
+                    let taken = if is_unit {
+                        let usable = unit_scope_free.get(&scope).copied().unwrap_or(0);
+                        let taken = count.min(unit_absorb).min(usable);
+                        unit_absorb -= taken;
+                        if let Some(left) = unit_scope_free.get_mut(&scope) {
+                            *left -= taken;
+                        }
+                        taken
+                    } else {
+                        let runner_usable = runner_scope_free.get(&scope).copied().unwrap_or(0);
+                        let runner_taken = count.min(runner_absorb).min(runner_usable);
+                        runner_absorb -= runner_taken;
+                        if let Some(left) = runner_scope_free.get_mut(&scope) {
+                            *left -= runner_taken;
+                        }
+                        let remaining = count - runner_taken;
+                        let unit_usable = unit_scope_free.get(&scope).copied().unwrap_or(0);
+                        let unit_taken = remaining.min(unit_absorb).min(unit_usable);
+                        unit_absorb -= unit_taken;
+                        if let Some(left) = unit_scope_free.get_mut(&scope) {
+                            *left -= unit_taken;
+                        }
+                        runner_taken.saturating_add(unit_taken)
+                    };
+                    count.saturating_sub(taken).saturating_mul(weight)
                 })
                 .fold(0u32, u32::saturating_add)
         })
@@ -1761,7 +1833,13 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
     let demand: Vec<DemandView> = pools
         .iter()
         .map(|p| {
-            let weighted = weighted_unmet(p, obs.unmet, (obs.idle, obs.scope_idle), obs.pinned);
+            let weighted = weighted_unmet(
+                p,
+                obs.unmet,
+                (obs.idle, obs.scope_idle),
+                obs.units,
+                obs.pinned,
+            );
             let holds = weighted >= p.scale_up.min_weighted_unmet;
             if holds {
                 st.demand_since.entry(p.name.clone()).or_insert(now);

@@ -175,15 +175,10 @@ fn placeable_unmet(
         .collect()
 }
 
-/// Runner demand plus the queued units no placement round could take, per
-/// `(class, scope)`. Units awaiting their bundle are not placeable yet and do
-/// not count.
-fn with_unit_demand(unmet: &[Unmet], queued: &[Unit]) -> Vec<Unmet> {
+/// Queued unit demand per `(class, scope)`. Units awaiting their bundle are
+/// not placeable yet and do not count.
+fn queued_unit_demand(queued: &[Unit]) -> Vec<Unmet> {
     let mut by: BTreeMap<(Class, Scope), u32> = BTreeMap::new();
-    for u in unmet {
-        let n = by.entry((u.class, u.scope)).or_default();
-        *n = n.saturating_add(u.count);
-    }
     for u in queued
         .iter()
         .filter(|u| u.state == UnitState::Queued && !u.awaiting_bundle)
@@ -949,7 +944,7 @@ impl Queen {
                 Vec::new()
             }
         };
-        let burst_unmet = with_unit_demand(&unmet_placeable, &queued_units);
+        let unit_unmet = queued_unit_demand(&queued_units);
         // `allocation.idle` is the room before this pass's grants. The jobs
         // still unmet compete only for what those grants left, so the capacity
         // alarm and burst judge room after placement; otherwise a pass that
@@ -1085,6 +1080,81 @@ impl Queen {
             })
             .await;
         }
+        let burst_idle = job_memory::burst_idle(
+            &idle_after,
+            || {
+                crate::allocator::idle_after(
+                    &runner_input.drones,
+                    &held_after,
+                    (&runner_input.classes, &Default::default()),
+                    runner_input.admission,
+                )
+            },
+            &queued_units,
+        );
+        let burst_scope_idle = job_memory::burst_scope_idle(
+            &crate::allocator::idle_by_scope(
+                &runner_input.drones,
+                &held_after,
+                (&runner_input.classes, &runner_input.mint_mem_mib),
+                runner_input.admission,
+            ),
+            || {
+                crate::allocator::idle_by_scope(
+                    &runner_input.drones,
+                    &held_after,
+                    (&runner_input.classes, &Default::default()),
+                    runner_input.admission,
+                )
+            },
+            &queued_units,
+        );
+        let unit_settings = &self.cfg.units;
+        let unit_class_allowed =
+            |drone: &str, class: Class| unit_settings.allows_class(drone, class);
+        let unit_burst_idle = job_memory::burst_idle(
+            &crate::allocator::idle_after_with_filter(
+                &runner_input.drones,
+                &held_after,
+                (&runner_input.classes, &runner_input.mint_mem_mib),
+                runner_input.admission,
+                unit_class_allowed,
+            ),
+            || {
+                crate::allocator::idle_after_with_filter(
+                    &runner_input.drones,
+                    &held_after,
+                    (&runner_input.classes, &Default::default()),
+                    runner_input.admission,
+                    unit_class_allowed,
+                )
+            },
+            &queued_units,
+        );
+        let unit_burst_scope_idle = job_memory::burst_scope_idle(
+            &crate::allocator::idle_by_scope_with_filter(
+                &runner_input.drones,
+                &held_after,
+                (&runner_input.classes, &runner_input.mint_mem_mib),
+                runner_input.admission,
+                unit_class_allowed,
+            ),
+            || {
+                crate::allocator::idle_by_scope_with_filter(
+                    &runner_input.drones,
+                    &held_after,
+                    (&runner_input.classes, &Default::default()),
+                    runner_input.admission,
+                    unit_class_allowed,
+                )
+            },
+            &queued_units,
+        );
+        let unit_demand = crate::burst::UnitBurstDemand {
+            unmet: &unit_unmet,
+            idle: &unit_burst_idle,
+            scope_idle: &unit_burst_scope_idle,
+        };
         // Burst runs after this tick's grants are written. Its creates wait on
         // Compute Engine operations one VM at a time (up to 150 s each), and a
         // lease expires `lease_ttl_secs` after `now_ts`: run first, a batch of
@@ -1094,28 +1164,13 @@ impl Queen {
                 BurstTick { epoch, now: now_ts },
                 &drone_rows,
                 &held_after,
-                &burst_unmet,
-                &pinned_unmet,
-                (
-                    &job_memory::burst_idle(
-                        &idle_after,
-                        || {
-                            crate::allocator::idle_after(
-                                &runner_input.drones,
-                                &held_after,
-                                (&runner_input.classes, &Default::default()),
-                                runner_input.admission,
-                            )
-                        },
-                        &queued_units,
-                    ),
-                    &crate::allocator::idle_by_scope(
-                        &runner_input.drones,
-                        &held_after,
-                        (&runner_input.classes, &runner_input.mint_mem_mib),
-                        runner_input.admission,
-                    ),
-                ),
+                BurstPassInputs {
+                    unmet: &unmet_placeable,
+                    units: unit_demand,
+                    pinned: &pinned_unmet,
+                    idle: &burst_idle,
+                    scope_idle: &burst_scope_idle,
+                },
             )
             .await;
         if let Some(e) = lease_error {
@@ -2436,7 +2491,7 @@ mod tick_clock;
 #[cfg(test)]
 use admission::pressure_window_mean;
 pub use build::QueenBuild;
-use burst_tick::{BurstSim, BurstTick};
+use burst_tick::{BurstPassInputs, BurstSim, BurstTick};
 pub use capacity_alarm::DeployCoverage;
 pub(crate) use coverage::as_active;
 use coverage::{less_freed, placed, promotions, served_ages, standby_hosts, standbys_to_yield};

@@ -128,12 +128,19 @@ impl UnitSettings {
     /// The unit classes `drone` may not run under `drone_classes`.
     pub fn disallowed_classes(&self, drone: &str) -> Vec<Class> {
         match self.drone_classes.get(drone) {
-            Some(allowed) => Class::ALL
+            Some(_) => Class::ALL
                 .into_iter()
-                .filter(|c| !allowed.contains(c))
+                .filter(|c| !self.allows_class(drone, *c))
                 .collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Whether `drone` may run a work unit of `class`.
+    pub fn allows_class(&self, drone: &str, class: Class) -> bool {
+        self.drone_classes
+            .get(drone)
+            .is_none_or(|allowed| allowed.contains(&class))
     }
 }
 
@@ -1138,7 +1145,11 @@ mod tests {
         .unwrap();
         assert!(s.validate().is_ok());
         assert_eq!(s.disallowed_classes("wsl-desktop"), [Class::Heavy]);
+        assert!(s.allows_class("wsl-desktop", Class::Light));
+        assert!(s.allows_class("wsl-desktop", Class::Medium));
+        assert!(!s.allows_class("wsl-desktop", Class::Heavy));
         assert!(s.disallowed_classes("build-heavy-1").is_empty());
+        assert!(s.allows_class("build-heavy-1", Class::Heavy));
         let empty: UnitSettings =
             serde_json::from_value(serde_json::json!({"drone_classes": {"x": []}})).unwrap();
         assert!(empty.validate().unwrap_err().contains("drone_classes"));
