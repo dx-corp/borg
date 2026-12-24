@@ -660,7 +660,7 @@ impl Queen {
                 })
             })
             .collect();
-        // Jobs a runner took: a stuck job whose newer twins ran was skipped.
+        // Jobs a runner took: evidence that newer same-label work was picked up.
         let picked_jobs: Vec<stuck_jobs::PickedJob> = observed
             .iter()
             .filter(|(_, j)| j.runner_id.is_some() && j.status != "queued")
@@ -979,7 +979,7 @@ impl Queen {
                 &fresh_names,
                 (&idle_after, &preempt_ages, &unmet_placeable),
                 deploy_live,
-                (&jobs, &idle_runners, &picked_jobs),
+                (&jobs, &idle_runners, &picked_jobs, &runners),
             )
             .await;
         let mut mint_error = None;
@@ -2311,10 +2311,11 @@ impl Queen {
         fresh: &BTreeSet<String>,
         (idle, queue_ages, unmet): (&[ClassIdle], &[QueueAge], &[Unmet]),
         deploy_live: Vec<String>,
-        (jobs, idle_runners, picked_jobs): (
+        (jobs, idle_runners, picked_jobs, runners): (
             &[QueuedJob],
             &[stuck_jobs::IdleRunner],
             &[stuck_jobs::PickedJob],
+            &[Runner],
         ),
     ) -> (
         BTreeMap<Class, i64>,
@@ -2373,7 +2374,7 @@ impl Queen {
                 alarm,
                 &self.cfg.classes,
                 now,
-                (jobs, idle_runners, picked_jobs),
+                (jobs, idle_runners, picked_jobs, runners),
                 &mut events,
             );
             (

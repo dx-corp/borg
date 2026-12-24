@@ -1834,7 +1834,7 @@ pub fn render_metrics(status: &Status) -> String {
     );
     gauge(
         "borg_stuck_job_waited_seconds",
-        "Seconds each stuck main or deploy job has waited, naming it and the queen's reason it is still queued.",
+        "Seconds each stuck main or deploy job has waited, labeled by its current runner diagnosis.",
         stuck_metric::rows(&status.stuck_jobs),
     );
     gauge(
