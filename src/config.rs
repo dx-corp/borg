@@ -1630,6 +1630,39 @@ dedupe_same_sha = true
         }
     }
 
+    /// The compile check of main (pr-gates.yml `main-break-check`) reports a
+    /// main that does not compile. On the plain heavy label it waited 70
+    /// minutes behind main's own CI on 2026-12-23, so its label is an alias
+    /// for a heavy runner at deploy scope, which the queen places first. The
+    /// label comes from the workflow, so a renamed or re-routed job fails
+    /// here rather than queueing behind main CI again.
+    #[cfg(borg_mono)]
+    #[test]
+    fn the_committed_main_break_check_lane_is_deploy_scoped() {
+        let text = include_str!("../../../../config/borg/queen.json");
+        let cfg = QueenConfig::from_json(text).expect("config/borg/queen.json validates");
+        let workflow = include_str!("../../../../.github/workflows/pr-gates.yml");
+        let label = workflow
+            .lines()
+            .skip_while(|line| *line != "  main-break-check:")
+            .find_map(|line| line.trim().strip_prefix("runs-on:"))
+            .map(str::trim)
+            .expect("pr-gates.yml has a main-break-check job with a runner");
+        assert_eq!(
+            cfg.classes.parse_label(label),
+            Some((Class::Heavy, crate::classes::Scope::Deploy)),
+            "{label}"
+        );
+        let deploy_labels = cfg
+            .classes
+            .runner_labels(Class::Heavy, crate::classes::Scope::Deploy);
+        let main_labels = cfg
+            .classes
+            .runner_labels(Class::Heavy, crate::classes::Scope::Main);
+        assert!(deploy_labels.iter().any(|l| l == label), "{label}");
+        assert!(!main_labels.iter().any(|l| l == label), "{label}");
+    }
+
     #[test]
     fn load_picks_the_format_and_validates() {
         let dir = tempfile::tempdir().unwrap();
