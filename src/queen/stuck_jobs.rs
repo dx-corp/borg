@@ -14,8 +14,9 @@
 //! 2026-12-15 `record-promotion-evidence` (dx-corp/k8s run 49481470419) waited
 //! 21.7h while the queen kept an online, idle runner carrying its label for
 //! it: GitHub never assigned the job, and the alert said only "1 deploy
-//! job(s) queued over an hour". The reason tells that case (GitHub is not
-//! assigning) from a missing label carrier and from no runner at all.
+//! job(s) queued over an hour". The reason now distinguishes later matching
+//! jobs picked first, current capacity waits, and runner states Borg cannot
+//! classify.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +24,7 @@ use serde::Serialize;
 
 use crate::classes::{Class, Classes, Scope};
 use crate::config::CapacityAlarmSettings;
-use crate::github::QueuedJob;
+use crate::github::{QueuedJob, Runner};
 
 use super::capacity_alarm::FleetEvent;
 
@@ -49,6 +50,14 @@ pub(super) struct PickedJob {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunnerAvailability {
+    Idle(String),
+    Busy,
+    Offline,
+    Unknown,
+}
+
 /// An idle runner that carries every label a job asks for and has been up
 /// this long without GitHub assigning the job is GitHub's failure to route
 /// it, not a capacity shortfall. A fresh JIT runner takes a queued job within
@@ -59,28 +68,29 @@ const GITHUB_ASSIGN_GRACE_SECS: i64 = 300;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StuckReason {
-    /// Jobs queued after it, asking for the same labels, were picked up by
-    /// runners while it waited: GitHub routed them and skipped this one.
-    GithubSkipping,
+    /// A newer job with the same labels was picked up first while a matching
+    /// runner is currently idle. This does not claim GitHub marked the job skipped.
+    NewerJobPickedFirst,
+    /// Matching runners are busy or offline, so this job is waiting for capacity.
+    WaitingForCapacity,
+    /// The runner inventory cannot establish whether a matching runner is available.
+    RunnerStateUnknown,
     /// An idle runner matched every label for the full assignment grace
     /// period, but GitHub has yet to assign the job.
     GithubNotAssigning,
     /// Idle runners of the job's class and scope exist, but none carries
     /// every label the job asks for.
     NoLabelCarrier,
-    /// No idle runner of the job's class and scope is online: the queen has
-    /// not placed one (`/explain?key=<runner label>` gives each drone's
-    /// rejection) or it is still starting.
-    NoIdleRunner,
 }
 
 impl StuckReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GithubNotAssigning => "github_not_assigning",
-            Self::GithubSkipping => "github_skipping",
+            Self::NewerJobPickedFirst => "newer_job_picked_first",
+            Self::WaitingForCapacity => "waiting_for_capacity",
+            Self::RunnerStateUnknown => "runner_state_unknown",
             Self::NoLabelCarrier => "no_label_carrier",
-            Self::NoIdleRunner => "no_idle_runner",
         }
     }
 }
@@ -107,7 +117,7 @@ pub struct StuckJob {
 impl StuckJob {
     fn describe(&self) -> String {
         format!(
-            "{} run {} job {} \"{}\" [{}] ({} {}) queued {}s: {}",
+            "{} run {} job {} \"{}\" [{}] ({} {}) waited {}s; state={}: {}",
             self.repo,
             self.run_id,
             self.job_id,
@@ -116,17 +126,48 @@ impl StuckJob {
             self.class,
             self.scope.as_str(),
             self.waited_secs,
+            self.reason.as_str(),
             self.reason_detail,
         )
     }
 }
 
-/// Why `job` of `class` and `scope` is still queued, given the idle runners.
+fn runner_availability(job: &QueuedJob, runners: &[Runner]) -> RunnerAvailability {
+    let matching: Vec<&Runner> = runners
+        .iter()
+        .filter(|runner| {
+            job.labels.iter().all(|label| {
+                runner
+                    .labels
+                    .iter()
+                    .any(|known| known.name.as_str() == label.as_str())
+            })
+        })
+        .collect();
+    if let Some(runner) = matching
+        .iter()
+        .find(|runner| runner.status == "online" && !runner.busy)
+    {
+        return RunnerAvailability::Idle(runner.name.clone());
+    }
+    if matching
+        .iter()
+        .any(|runner| runner.status == "online" && runner.busy)
+    {
+        return RunnerAvailability::Busy;
+    }
+    if !matching.is_empty() && matching.iter().all(|runner| runner.status == "offline") {
+        return RunnerAvailability::Offline;
+    }
+    RunnerAvailability::Unknown
+}
+
+/// Why `job` of `class` and `scope` is still queued, given the current runners.
 fn reason(
     job: &QueuedJob,
     class: Class,
     scope: Scope,
-    (idle, picked): (&[IdleRunner], &[PickedJob]),
+    (idle, picked, runners): (&[IdleRunner], &[PickedJob], &[Runner]),
     now: i64,
 ) -> (StuckReason, String) {
     let same: Vec<&IdleRunner> = idle
@@ -138,6 +179,38 @@ fn reason(
         .copied()
         .filter(|r| job.labels.iter().all(|l| r.labels.contains(l)))
         .collect();
+    let queued_at = job.created_at.unix_timestamp();
+    let newer: Vec<&PickedJob> = picked
+        .iter()
+        .filter(|p| p.created_at > queued_at && job.labels.iter().all(|l| p.labels.contains(l)))
+        .collect();
+    let latest_newer = newer.iter().max_by_key(|p| p.created_at);
+    let availability = runner_availability(job, runners);
+    if let Some(latest) = latest_newer {
+        let picked_first = format!(
+            "{} newer job(s) with the same labels were picked up first (latest \"{}\")",
+            newer.len(),
+            latest.name,
+        );
+        return match availability {
+            RunnerAvailability::Idle(name) => (
+                StuckReason::NewerJobPickedFirst,
+                format!("{picked_first}; matching runner {name} is currently idle"),
+            ),
+            RunnerAvailability::Busy => (
+                StuckReason::WaitingForCapacity,
+                format!("{picked_first}; matching runners are currently busy"),
+            ),
+            RunnerAvailability::Offline => (
+                StuckReason::WaitingForCapacity,
+                format!("{picked_first}; matching runners are currently offline"),
+            ),
+            RunnerAvailability::Unknown => (
+                StuckReason::RunnerStateUnknown,
+                format!("{picked_first}; current matching runner availability is unknown"),
+            ),
+        };
+    }
     if let Some(r) = carriers
         .iter()
         .filter(|r| now.saturating_sub(r.minted_at) >= GITHUB_ASSIGN_GRACE_SECS)
@@ -146,52 +219,57 @@ fn reason(
         return (
             StuckReason::GithubNotAssigning,
             format!(
-                "GitHub has not assigned it to idle runner {} (online, carries every label it asks for, minted {}s ago); force-cancel the run and re-run it",
+                "GitHub has not assigned it to idle runner {} (online, carries every label it asks for, minted {}s ago)",
                 r.name,
                 now.saturating_sub(r.minted_at),
             ),
         );
     }
-    // 2026-12-16: admit-canonical-observation (light deploy) waited 22.6h
-    // while newer light deploy jobs took every runner the queen minted.
-    let queued_at = job.created_at.unix_timestamp();
-    let newer: Vec<&PickedJob> = picked
-        .iter()
-        .filter(|p| p.created_at > queued_at && job.labels.iter().all(|l| p.labels.contains(l)))
-        .collect();
-    if let Some(latest) = newer.iter().max_by_key(|p| p.created_at) {
-        return (
-            StuckReason::GithubSkipping,
+    match availability {
+        RunnerAvailability::Busy => (
+            StuckReason::WaitingForCapacity,
             format!(
-                "{} job(s) queued after it with its labels were picked up (latest \"{}\"); GitHub is not routing it; force-cancel the run and re-run it",
-                newer.len(),
-                latest.name,
+                "matching {class} {} runners are busy; waiting for capacity",
+                scope.as_str()
             ),
-        );
-    }
-    if let Some(r) = same.first().filter(|_| carriers.is_empty()) {
-        let missing: Vec<&str> = job
-            .labels
-            .iter()
-            .filter(|l| !r.labels.contains(l))
-            .map(String::as_str)
-            .collect();
-        return (
-            StuckReason::NoLabelCarrier,
-            format!(
-                "idle {class} {} runners lack label(s) {}",
-                scope.as_str(),
-                missing.join(","),
-            ),
-        );
-    }
-    (
-        StuckReason::NoIdleRunner,
-        format!(
-            "no idle {class} {} runner is online for it; /explain gives each drone's rejection",
-            scope.as_str(),
         ),
-    )
+        RunnerAvailability::Offline => (
+            StuckReason::WaitingForCapacity,
+            format!(
+                "matching {class} {} runners are offline; waiting for capacity",
+                scope.as_str()
+            ),
+        ),
+        RunnerAvailability::Idle(name) => (
+            StuckReason::RunnerStateUnknown,
+            format!(
+                "matching runner {name} is online and idle, but Borg has no assignment-age evidence"
+            ),
+        ),
+        RunnerAvailability::Unknown => {
+            if let Some(r) = same.first().filter(|_| carriers.is_empty()) {
+                let missing: Vec<&str> = job
+                    .labels
+                    .iter()
+                    .filter(|l| !r.labels.contains(l))
+                    .map(String::as_str)
+                    .collect();
+                (
+                    StuckReason::NoLabelCarrier,
+                    format!(
+                        "idle {class} {} runners lack label(s) {}",
+                        scope.as_str(),
+                        missing.join(","),
+                    ),
+                )
+            } else {
+                (
+                    StuckReason::RunnerStateUnknown,
+                    "no current matching runner state is available".to_owned(),
+                )
+            }
+        }
+    }
 }
 
 /// One pass: the main and deploy jobs of `jobs` that have waited at least
@@ -204,7 +282,7 @@ pub(super) fn stuck_pass(
     alarm: &CapacityAlarmSettings,
     classes: &Classes,
     now: i64,
-    (jobs, idle, picked): (&[QueuedJob], &[IdleRunner], &[PickedJob]),
+    (jobs, idle, picked, runners): (&[QueuedJob], &[IdleRunner], &[PickedJob], &[Runner]),
     events: &mut Vec<FleetEvent>,
 ) -> Vec<StuckJob> {
     let mut stuck: Vec<StuckJob> = jobs
@@ -214,7 +292,7 @@ pub(super) fn stuck_pass(
             let queued_at = j.created_at.unix_timestamp();
             let waited_secs = now.saturating_sub(queued_at);
             (waited_secs >= alarm.job_wait_for(scope)?).then(|| {
-                let (reason, reason_detail) = reason(j, class, scope, (idle, picked), now);
+                let (reason, reason_detail) = reason(j, class, scope, (idle, picked, runners), now);
                 StuckJob {
                     repo: j.repo.clone(),
                     run_id: j.run_id,
@@ -306,7 +384,7 @@ mod tests {
             &alarm,
             &classes,
             NOW,
-            (&jobs, &[], &[]),
+            (&jobs, &[], &[], &[]),
             &mut events,
         );
         assert_eq!(
@@ -326,7 +404,7 @@ mod tests {
             &alarm,
             &classes,
             NOW + 60,
-            (&jobs, &[], &[]),
+            (&jobs, &[], &[], &[]),
             &mut events,
         );
         assert_eq!(stuck.len(), 1);
@@ -339,7 +417,7 @@ mod tests {
             &alarm,
             &classes,
             NOW + 120,
-            (&jobs[1..], &[], &[]),
+            (&jobs[1..], &[], &[], &[]),
             &mut events,
         );
         assert!(stuck.is_empty());
@@ -359,7 +437,7 @@ mod tests {
             &alarm,
             &classes,
             NOW,
-            (std::slice::from_ref(&deploy), &[], &[]),
+            (std::slice::from_ref(&deploy), &[], &[], &[]),
             &mut events,
         );
         assert_eq!(stuck.len(), 1);
@@ -372,7 +450,7 @@ mod tests {
             &alarm,
             &classes,
             NOW,
-            (std::slice::from_ref(&deploy), &[], &[]),
+            (std::slice::from_ref(&deploy), &[], &[], &[]),
             &mut events,
         );
         assert!(stuck.is_empty());
@@ -394,7 +472,7 @@ mod tests {
                 &alarm,
                 &Classes::default(),
                 NOW,
-                (&jobs, &[], &[]),
+                (&jobs, &[], &[], &[]),
                 &mut Vec::new(),
             )
             .iter()
@@ -414,6 +492,21 @@ mod tests {
             class,
             scope,
             minted_at: NOW - age,
+        }
+    }
+
+    fn github_runner(name: &str, labels: &[&str], status: &str, busy: bool) -> Runner {
+        Runner {
+            id: 1,
+            name: name.to_owned(),
+            status: status.to_owned(),
+            busy,
+            labels: labels
+                .iter()
+                .map(|label| crate::github::RunnerLabel {
+                    name: (*label).to_owned(),
+                })
+                .collect(),
         }
     }
 
@@ -442,6 +535,7 @@ mod tests {
                 std::slice::from_ref(&stuck_job),
                 std::slice::from_ref(&carrier),
                 &[],
+                &[],
             ),
             &mut events,
         );
@@ -452,7 +546,7 @@ mod tests {
             stuck[0].reason_detail
         );
         assert!(
-            events[0].2.contains("GitHub has not assigned it"),
+            events[0].2.contains("state=github_not_assigning"),
             "{}",
             events[0].2
         );
@@ -469,64 +563,119 @@ mod tests {
             &stuck_job,
             Class::Medium,
             Scope::Deploy,
-            (&[fresh], &[]),
+            (&[fresh], &[], &[]),
             NOW,
         );
-        assert_eq!(why, StuckReason::NoIdleRunner);
+        assert_eq!(why, StuckReason::RunnerStateUnknown);
     }
 
     #[test]
     fn a_missing_label_and_no_runner_at_all_are_told_apart() {
         let pinned = job(7, &["borg-ci-heavy", "cgroup-host-ns"], 7200);
         let plain = runner("c", &["borg-ci-heavy"], Class::Heavy, Scope::Main, 3600);
-        let (why, detail) = reason(&pinned, Class::Heavy, Scope::Main, (&[plain], &[]), NOW);
+        let (why, detail) = reason(
+            &pinned,
+            Class::Heavy,
+            Scope::Main,
+            (&[plain], &[], &[]),
+            NOW,
+        );
         assert_eq!(why, StuckReason::NoLabelCarrier);
         assert!(detail.contains("cgroup-host-ns"), "{detail}");
 
-        let (why, _) = reason(&pinned, Class::Heavy, Scope::Main, (&[], &[]), NOW);
-        assert_eq!(why, StuckReason::NoIdleRunner);
+        let (why, _) = reason(&pinned, Class::Heavy, Scope::Main, (&[], &[], &[]), NOW);
+        assert_eq!(why, StuckReason::RunnerStateUnknown);
     }
 
     #[test]
-    fn newer_jobs_with_its_labels_picked_up_mean_github_is_skipping_it() {
-        // 2026-12-16: a light deploy job waited 22.6h while newer ones ran.
+    fn a_newer_matching_job_is_reported_as_overtaken_when_a_matching_runner_is_idle() {
         let stuck_job = job(152_349_875_447, &["borg-ci-light-deploy"], 81_000);
-        let older = PickedJob {
-            name: "older".to_owned(),
-            labels: vec!["borg-ci-light-deploy".to_owned()],
-            created_at: NOW - 90_000,
-        };
         let newer = PickedJob {
             name: "promotion-apply-precheck".to_owned(),
             labels: vec!["self-hosted".to_owned(), "borg-ci-light-deploy".to_owned()],
             created_at: NOW - 600,
         };
-        let other_label = PickedJob {
-            name: "x".to_owned(),
-            labels: vec!["borg-ci-heavy".to_owned()],
-            created_at: NOW - 60,
-        };
-        let (why, detail) = reason(
-            &stuck_job,
-            Class::Light,
-            Scope::Deploy,
-            (&[], &[older.clone(), newer, other_label.clone()]),
-            NOW,
+        let idle = github_runner(
+            "borg-gcp-deploy-a",
+            &["self-hosted", "borg-ci-light-deploy"],
+            "online",
+            false,
         );
-        assert_eq!(why, StuckReason::GithubSkipping);
+        let mut events = Vec::new();
+        let stuck = stuck_pass(
+            &mut BTreeMap::new(),
+            &CapacityAlarmSettings::default(),
+            &Classes::default(),
+            NOW,
+            (std::slice::from_ref(&stuck_job), &[], &[newer], &[idle]),
+            &mut events,
+        );
+        assert_eq!(stuck[0].reason, StuckReason::NewerJobPickedFirst);
         assert!(
-            detail.contains("1 job(s)") && detail.contains("promotion-apply-precheck"),
-            "{detail}"
+            stuck[0].reason_detail.contains("1 newer job(s)")
+                && stuck[0].reason_detail.contains("promotion-apply-precheck"),
+            "{}",
+            stuck[0].reason_detail
         );
+        assert!(events[0].2.contains("run 47961089612 job 152349875447"));
+        assert!(events[0].2.contains("waited 81000s"));
+        assert!(events[0].2.contains("state=newer_job_picked_first"));
+    }
 
-        // Only an older job, or one with other labels, ran: no skip shown.
-        let (why, _) = reason(
-            &stuck_job,
-            Class::Light,
-            Scope::Deploy,
-            (&[], &[older, other_label]),
-            NOW,
+    #[test]
+    fn a_job_with_only_busy_matching_runners_is_waiting_for_capacity() {
+        let stuck_job = job(152_349_875_447, &["borg-ci-light-deploy"], 81_000);
+        let newer = PickedJob {
+            name: "promotion-apply-precheck".to_owned(),
+            labels: vec!["self-hosted".to_owned(), "borg-ci-light-deploy".to_owned()],
+            created_at: NOW - 600,
+        };
+        let busy = github_runner(
+            "borg-gcp-deploy-a",
+            &["self-hosted", "borg-ci-light-deploy"],
+            "online",
+            true,
         );
-        assert_eq!(why, StuckReason::NoIdleRunner);
+        let mut events = Vec::new();
+        let stuck = stuck_pass(
+            &mut BTreeMap::new(),
+            &CapacityAlarmSettings::default(),
+            &Classes::default(),
+            NOW,
+            (std::slice::from_ref(&stuck_job), &[], &[newer], &[busy]),
+            &mut events,
+        );
+        assert_eq!(stuck[0].reason, StuckReason::WaitingForCapacity);
+        assert!(
+            stuck[0]
+                .reason_detail
+                .contains("matching runners are currently busy"),
+            "{}",
+            stuck[0].reason_detail
+        );
+        assert!(stuck[0].reason_detail.contains("promotion-apply-precheck"));
+        assert!(events[0].2.contains("waited 81000s"));
+        assert!(events[0].2.contains("state=waiting_for_capacity"));
+    }
+
+    #[test]
+    fn a_job_without_matching_runner_state_is_reported_as_unknown() {
+        let stuck_job = job(152_349_875_447, &["borg-ci-light-deploy"], 81_000);
+        let mut events = Vec::new();
+        let stuck = stuck_pass(
+            &mut BTreeMap::new(),
+            &CapacityAlarmSettings::default(),
+            &Classes::default(),
+            NOW,
+            (std::slice::from_ref(&stuck_job), &[], &[], &[]),
+            &mut events,
+        );
+        assert_eq!(stuck[0].reason, StuckReason::RunnerStateUnknown);
+        assert!(
+            stuck[0].reason_detail.contains("runner state is available"),
+            "{}",
+            stuck[0].reason_detail
+        );
+        assert!(events[0].2.contains("state=runner_state_unknown"));
     }
 }

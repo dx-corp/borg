@@ -45,7 +45,7 @@ mod tests {
             scope: Scope::Deploy,
             queued_at: 0,
             waited_secs: 78_011,
-            reason: StuckReason::GithubNotAssigning,
+            reason: StuckReason::NewerJobPickedFirst,
             reason_detail: String::new(),
         };
         let rows = rows(std::slice::from_ref(&job));
@@ -56,7 +56,7 @@ mod tests {
             "{labels}"
         );
         assert!(
-            labels.contains(r#"reason="github_not_assigning""#),
+            labels.contains(r#"reason="newer_job_picked_first""#),
             "{labels}"
         );
         assert!(!labels.contains(",job=\""), "{labels}");

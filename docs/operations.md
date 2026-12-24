@@ -1357,6 +1357,17 @@ wait, once per job, and `job_unstuck` when it leaves the queue. `/status`
 `stuck_jobs` lists them longest first, and `borg_stuck_jobs{scope}` counts
 them. Pull-request jobs are left out: they yield to main by design.
 
+Each `job_stuck` event gives the job, its wait and a `state`. The
+`newer_job_picked_first` state means a newer job with the same labels has a
+runner assigned and the current runner listing shows an online idle runner
+with those labels; it reports observed ordering, not a GitHub `skipped`
+conclusion. `waiting_for_capacity` means matching runners are currently busy
+or offline. `runner_state_unknown` means the current listing has no matching
+runner state or lacks enough assignment-age evidence, so Borg cannot distinguish
+those cases. Other states identify an idle runner GitHub has not assigned after
+the grace period, or idle runners that lack a requested label. The `reason` label on
+`borg_stuck_job_waited_seconds` uses the same state names.
+
 The queen reads queued jobs from GitHub's status-filtered run listings plus
 the newest page of the unfiltered listing. Those listings sometimes leave out
 an active run, and the unfiltered page covers only the newest hundred runs.
