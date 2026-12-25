@@ -137,7 +137,7 @@ impl UnitSettings {
     }
 
     /// Whether `drone` may run a work unit of `class`.
-    pub fn allows_class(&self, drone: &str, class: Class) -> bool {
+    pub(crate) fn allows_class(&self, drone: &str, class: Class) -> bool {
         self.drone_classes
             .get(drone)
             .is_none_or(|allowed| allowed.contains(&class))
