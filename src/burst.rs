@@ -1421,7 +1421,7 @@ pub(super) struct UnitBurstDemand<'a> {
 
 impl<'a> UnitBurstDemand<'a> {
     #[cfg(test)]
-    pub(super) const fn empty() -> Self {
+    const fn empty() -> Self {
         Self {
             unmet: &[],
             idle: &[],
