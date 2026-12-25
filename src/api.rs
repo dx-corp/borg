@@ -923,6 +923,9 @@ pub struct DroneStatus {
     pub free_slots: BTreeMap<Class, u32>,
     pub theoretical_slots: BTreeMap<Class, u32>,
     pub active_leases: u32,
+    /// Work units placed on the drone (leased or running). They hold capacity
+    /// like leases but are not counted in `active_leases`.
+    pub active_units: u32,
     pub caches: Vec<CacheStat>,
     pub quarantined: bool,
     pub quarantine_reason: Option<String>,
@@ -1291,6 +1294,13 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
             budget = Some((state.mem_mib, state.vcpu, room));
             states.push(state);
         }
+        let active_leases = active.iter().filter(|l| l.drone == d.name).count();
+        // `held` is the leases above plus the placed work units.
+        let active_units = held
+            .iter()
+            .filter(|l| l.drone_id == d.name)
+            .count()
+            .saturating_sub(active_leases);
         drones.push(DroneStatus {
             name: d.name.clone(),
             heartbeat_age_secs: age,
@@ -1323,8 +1333,8 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
             free_vcpu: budget.as_ref().map(|b| b.2.vcpu),
             free_slots: free_slots_here,
             theoretical_slots: theoretical_here,
-            active_leases: u32::try_from(active.iter().filter(|l| l.drone == d.name).count())
-                .unwrap_or(u32::MAX),
+            active_leases: u32::try_from(active_leases).unwrap_or(u32::MAX),
+            active_units: u32::try_from(active_units).unwrap_or(u32::MAX),
             caches: d.cache_stats.clone(),
             quarantined: d.quarantined,
             quarantine_reason: d.quarantine_reason.clone(),
@@ -2311,14 +2321,14 @@ pub fn render_metrics(status: &Status) -> String {
     );
     gauge(
         "borg_drone_active_leases",
-        "Leases each drone reports running.",
+        "Leases and work units each drone holds.",
         status
             .drones
             .iter()
             .map(|d| {
                 (
                     format!("drone=\"{}\"", label_value(&d.name)),
-                    f64::from(d.active_leases),
+                    f64::from(d.active_leases.saturating_add(d.active_units)),
                 )
             })
             .collect(),

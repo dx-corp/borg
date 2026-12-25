@@ -333,6 +333,42 @@ async fn a_unit_is_placed_run_logged_finished_and_then_served_as_a_receipt() {
     assert_eq!(r.h.status().await["units"]["receipt_hits"], 2);
 }
 
+// The idle-drone alert reads borg_drone_active_leases == 0 with no free slot.
+// A drone busy with work units holds no runner lease, so units must count.
+#[tokio::test]
+async fn a_drone_holding_only_a_work_unit_is_not_reported_idle() {
+    let r = Rig::new(json!({})).await;
+    let d1 = r.drone("d1").await;
+    let held = |n: u32| format!("borg_drone_active_leases{{drone=\"d1\"}} {n}\n");
+    let metrics = r.h.metrics().await;
+    assert!(metrics.contains(&held(0)), "{metrics}");
+
+    let (_, sub) = r.submit(&r.unit(json!({}))).await;
+    let id = sub["unit_id"].as_str().unwrap().to_owned();
+    r.tick(5).await;
+    // Placed but not yet acknowledged: it already holds its room.
+    let metrics = r.h.metrics().await;
+    assert!(metrics.contains(&held(1)), "{metrics}");
+
+    r.beat(&d1, &[]).await;
+    r.beat(&d1, &[&id]).await;
+    let metrics = r.h.metrics().await;
+    assert!(metrics.contains(&held(1)), "{metrics}");
+    let status = r.h.status().await;
+    let d = status["drones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "d1")
+        .unwrap();
+    assert_eq!(d["active_leases"], 0);
+    assert_eq!(d["active_units"], 1);
+
+    assert_eq!(r.post_result(&d1, &id, 0).await, 204);
+    let metrics = r.h.metrics().await;
+    assert!(metrics.contains(&held(0)), "{metrics}");
+}
+
 #[tokio::test]
 async fn identical_submissions_join_the_running_unit() {
     let r = Rig::new(json!({})).await;
