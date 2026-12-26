@@ -1999,10 +1999,11 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 .is_some_and(|since| now - since >= INVARIANT_REPLACE_SECS);
         let age = now - vm.created_at;
         let retiring = age >= max_run - down.retire_margin_secs;
+        let replacing = retiring || broken || (failing && vm.draining_at.is_some());
         if let Some(i) = pool {
             pool_live[i] += 1;
         }
-        if retiring {
+        if replacing {
             retiring_vms += 1;
             if let Some(i) = pool {
                 pool_retiring[i] += 1;
@@ -2109,8 +2110,9 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
         })
         .collect();
     let unmanaged: usize = pool_unmanaged.iter().sum();
-    // A retiring drone takes no new lease and is never undrained, so it holds
-    // no place under the cap: its replacement must not wait for its delete.
+    // A retiring or invariant-broken drone takes no new lease and is never
+    // undrained, so it holds no place under the cap: its replacement must not
+    // wait for its delete (or for its remaining leases to finish).
     let counted = live_vms.len().saturating_sub(retiring_vms) + unmanaged;
     let mut global_room = usize::try_from(cfg.max_drones)
         .unwrap_or(usize::MAX)

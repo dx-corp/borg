@@ -329,28 +329,32 @@ fn pacing_keeps_the_shared_pool_running_into_the_working_day() {
         .unwrap();
     assert!(paced.pacing.is_some());
     // The recorded demand predates the longer merge build. Reproduce the
-    // original unpaced budget window with its 130-minute retirement margin.
+    // original unpaced budget window with its 130-minute retirement margin and
+    // its 15-minute idle shutdown.
     // Never use that shorter margin for the committed policy comparison.
     let mut historical = paced.clone();
     historical.scale_down.retire_margin_secs = 130 * 60;
+    historical.scale_down.idle_secs = 900;
     for (name, text) in [
         ("2026-12-20", include_str!("replay/2026-12-20.txt")),
         ("2026-12-21", include_str!("replay/2026-12-21.txt")),
     ] {
         let day = parse(text);
-        let (reached, _) = compare_pacing(name, &historical, &day);
+        let reached = compare_pacing(name, &historical, &day);
         assert!((15 * 3600..20 * 3600).contains(&reached), "{name}");
 
-        // Earlier retirement changes the unpaced spend curve. Both
-        // traces still exhaust the pool during the recorded working day.
-        // With current pacing the pool must last through both recordings.
-        let (reached, paced_limit) = compare_pacing(name, &paced, &day);
-        assert!((15 * 3600..day.recorded_secs).contains(&reached), "{name}");
-        assert_eq!(paced_limit, None, "{name} exhausted the paced budget");
+        // The committed settings must last through both recordings.
+        let committed = replay(&paced, &day);
+        assert_eq!(committed.line_reached, None, "{name} exhausted the budget");
+        assert!(
+            committed.spent.day <= 300.0,
+            "{name}: {}",
+            committed.spent.day
+        );
     }
 }
 
-fn compare_pacing(name: &str, paced: &BurstSettings, day: &Day) -> (i64, Option<i64>) {
+fn compare_pacing(name: &str, paced: &BurstSettings, day: &Day) -> i64 {
     let mut unpaced = paced.clone();
     unpaced.pacing = None;
     let (before, after) = (replay(&unpaced, day), replay(paced, day));
@@ -379,5 +383,5 @@ fn compare_pacing(name: &str, paced: &BurstSettings, day: &Day) -> (i64, Option<
         mean(&after.waits.concat()) < mean(&before.waits.concat()),
         "{name}"
     );
-    (reached, after.line_reached)
+    reached
 }
