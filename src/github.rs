@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::future::try_join_all;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
@@ -179,6 +180,10 @@ impl WorkflowJob {
 
 /// Upper bound on pages fetched per list call (100 items per page).
 const MAX_PAGES: u32 = 20;
+const JOB_SCAN_PAGE_SIZE: usize = 100;
+const JOB_SCAN_REQUEST_CONCURRENCY: usize = 8;
+const RUN_LISTS_PER_REPO: u64 = 3;
+const NEW_RUN_HEADROOM_PER_REPO: u64 = JOB_SCAN_PAGE_SIZE as u64 * RUN_LISTS_PER_REPO;
 /// Refresh the installation token this long before it expires.
 const TOKEN_SLACK_SECS: i64 = 60;
 
@@ -279,6 +284,7 @@ pub struct GithubClient {
     /// The last body and ETag of every GET path, so a repeat read sends
     /// `If-None-Match`; GitHub does not charge a 304 against the quota.
     etags: std::sync::Mutex<HashMap<String, CachedGet>>,
+    job_scan_request_limit: tokio::sync::Semaphore,
     /// Each repository's last complete jobs view, reused while quota is low.
     last_jobs: std::sync::Mutex<HashMap<String, (i64, Vec<WorkflowJob>)>>,
     /// Per repository, the runs whose jobs were not all completed at the last
@@ -381,6 +387,7 @@ impl GithubClient {
             key,
             auth: tokio::sync::Mutex::new(AuthState::default()),
             etags: std::sync::Mutex::new(HashMap::new()),
+            job_scan_request_limit: tokio::sync::Semaphore::new(JOB_SCAN_REQUEST_CONCURRENCY),
             last_jobs: std::sync::Mutex::new(HashMap::new()),
             open_runs: std::sync::Mutex::new(HashMap::new()),
         })
@@ -569,6 +576,15 @@ impl GithubClient {
         parsed
     }
 
+    async fn get_job_scan<T: DeserializeOwned>(&self, path: &str) -> Result<T, GithubError> {
+        let _permit = self
+            .job_scan_request_limit
+            .acquire()
+            .await
+            .expect("job-scan request semaphore is never closed");
+        self.get(path).await
+    }
+
     /// Jobs in queued and in-progress workflows, including their completed jobs.
     ///
     /// Every listing is a conditional GET, so runs whose jobs did not change
@@ -593,6 +609,72 @@ impl GithubClient {
         Ok(jobs)
     }
 
+    /// Estimate a complete scan from the last view plus room for new run pages.
+    fn estimated_job_scan_requests(&self, repos: &[String]) -> Option<u64> {
+        let last_jobs = self.last_jobs.lock().ok()?;
+        let open_runs = self.open_runs.lock().ok()?;
+        let run_listing_pages = u64::from(MAX_PAGES).saturating_mul(2).saturating_add(1);
+        repos.iter().try_fold(0_u64, |estimate, repo| {
+            let (_, jobs) = last_jobs.get(repo)?;
+            let mut jobs_per_run = HashMap::<u64, usize>::new();
+            for job in jobs {
+                let count = jobs_per_run.entry(job.run_id).or_default();
+                *count = count.saturating_add(1);
+            }
+            let job_pages = jobs_per_run.values().try_fold(0_u64, |pages, count| {
+                pages.checked_add(u64::try_from(count.div_ceil(JOB_SCAN_PAGE_SIZE)).ok()?)
+            })?;
+            let remembered_runs_without_jobs = open_runs
+                .get(repo)
+                .map(|runs| {
+                    runs.iter()
+                        .filter(|run| !jobs_per_run.contains_key(run))
+                        .count()
+                })
+                .unwrap_or_default();
+            let repo_estimate = run_listing_pages
+                .saturating_add(job_pages)
+                .saturating_add(u64::try_from(remembered_runs_without_jobs).ok()?)
+                .saturating_add(NEW_RUN_HEADROOM_PER_REPO);
+            Some(estimate.saturating_add(repo_estimate))
+        })
+    }
+
+    /// Keep each repository's low-quota reuse check current before fanning out.
+    fn job_scan_has_quota_headroom(&self, repos: &[String]) -> bool {
+        let Some(estimated_requests) = self.estimated_job_scan_requests(repos) else {
+            return false;
+        };
+        let view = self.rate_limit.view();
+        let (Some(limit), Some(remaining), Some(reset_at)) =
+            (view.limit, view.remaining, view.reset_at)
+        else {
+            return false;
+        };
+        if reset_at <= unix_now() {
+            return false;
+        }
+        let reserve = limit / LOW_QUOTA_DIVISOR;
+        remaining > reserve.saturating_add(estimated_requests)
+    }
+
+    pub(crate) async fn workflow_jobs_for_repos(
+        &self,
+        repos: &[String],
+    ) -> Result<Vec<Vec<WorkflowJob>>, GithubError> {
+        if self.job_scan_has_quota_headroom(repos) {
+            try_join_all(repos.iter().map(|repo| self.workflow_jobs(repo))).await
+        } else {
+            // A completed scan updates the shared quota view before the next
+            // repository decides whether to reuse its last jobs snapshot.
+            let mut views = Vec::with_capacity(repos.len());
+            for repo in repos {
+                views.push(self.workflow_jobs(repo).await?);
+            }
+            Ok(views)
+        }
+    }
+
     async fn list_workflow_jobs(&self, repo: &str) -> Result<Vec<WorkflowJob>, GithubError> {
         #[derive(Deserialize)]
         struct Runs {
@@ -607,14 +689,14 @@ impl GithubClient {
         for status in ["queued", "in_progress"] {
             for page in 1..=MAX_PAGES {
                 let runs: Runs = self
-                    .get(&format!(
-                        "/repos/{repo}/actions/runs?status={status}&per_page=100&page={page}"
+                    .get_job_scan(&format!(
+                        "/repos/{repo}/actions/runs?status={status}&per_page={JOB_SCAN_PAGE_SIZE}&page={page}"
                     ))
                     .await?;
                 let n = runs.workflow_runs.len();
                 note(&runs.workflow_runs);
                 run_ids.extend(runs.workflow_runs.into_iter().map(|r| r.id));
-                if n < 100 {
+                if n < JOB_SCAN_PAGE_SIZE {
                     break;
                 }
             }
@@ -626,7 +708,9 @@ impl GithubClient {
         // listing reads each run's live status, so an active run there joins
         // the poll; one logged here was missing from the filtered listings.
         let recent: Runs = self
-            .get(&format!("/repos/{repo}/actions/runs?per_page=100"))
+            .get_job_scan(&format!(
+                "/repos/{repo}/actions/runs?per_page={JOB_SCAN_PAGE_SIZE}"
+            ))
             .await?;
         note(&recent.workflow_runs);
         for id in recent_active_missing(&run_ids, &recent.workflow_runs) {
@@ -695,7 +779,8 @@ impl GithubClient {
             }
         };
         // Eight concurrent listings: enough to cut a ~330-run tick several-fold
-        // while staying far below the installation rate limit per tick.
+        // while staying far below the installation rate limit per tick. The
+        // shared request semaphore also keeps this bound across repositories.
         let (a, b, c, d, e, f, g, h) = tokio::join!(
             worker(),
             worker(),
@@ -746,8 +831,8 @@ impl GithubClient {
         let mut out = Vec::new();
         for page in 1..=MAX_PAGES {
             let jobs: Jobs = self
-                .get(&format!(
-                    "/repos/{repo}/actions/runs/{run}/jobs?filter={filter}&per_page=100&page={page}"
+                .get_job_scan(&format!(
+                    "/repos/{repo}/actions/runs/{run}/jobs?filter={filter}&per_page={JOB_SCAN_PAGE_SIZE}&page={page}"
                 ))
                 .await?;
             let n = jobs.jobs.len();
@@ -759,7 +844,7 @@ impl GithubClient {
                 job.listed_at = Some(listed_at);
                 job
             }));
-            if n < 100 {
+            if n < JOB_SCAN_PAGE_SIZE {
                 break;
             }
         }
@@ -943,5 +1028,304 @@ mod job_tests {
                 .telemetry("example-org/app")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn repository_scans_overlap_without_exceeding_the_request_bound() {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::{KeyPair, KeySize};
+        use axum::extract::{Path, State};
+        use axum::http::{HeaderMap, HeaderValue};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use base64::Engine as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::Instant;
+
+        #[derive(Default)]
+        struct ScanProbe {
+            runs_per_repo: AtomicUsize,
+            remaining_quota: AtomicUsize,
+            consume_quota: AtomicBool,
+            list_requests: AtomicUsize,
+            active_requests: AtomicUsize,
+            max_active_requests: AtomicUsize,
+            active_jobs: AtomicUsize,
+            max_active_jobs: AtomicUsize,
+        }
+
+        async fn issue_token() -> Json<serde_json::Value> {
+            Json(json!({
+                "token": "installation-token",
+                "expires_at": "2099-01-01T00:00:00Z"
+            }))
+        }
+
+        fn quota_headers(probe: &ScanProbe) -> HeaderMap {
+            let remaining = if probe.consume_quota.load(Ordering::Relaxed) {
+                probe
+                    .remaining_quota
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        Some(current.saturating_sub(1))
+                    })
+                    .unwrap_or_default()
+                    .saturating_sub(1)
+            } else {
+                probe.remaining_quota.load(Ordering::Relaxed)
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("x-ratelimit-limit", HeaderValue::from_static("5000"));
+            headers.insert("x-ratelimit-reset", HeaderValue::from_static("4000000000"));
+            headers.insert(
+                "x-ratelimit-remaining",
+                remaining.to_string().parse::<HeaderValue>().unwrap(),
+            );
+            headers
+        }
+
+        async fn quota(
+            State(probe): State<Arc<ScanProbe>>,
+        ) -> (HeaderMap, Json<serde_json::Value>) {
+            (quota_headers(&probe), Json(json!({})))
+        }
+
+        async fn runs(
+            State(probe): State<Arc<ScanProbe>>,
+            Path((_owner, repo)): Path<(String, String)>,
+        ) -> (HeaderMap, Json<serde_json::Value>) {
+            probe.list_requests.fetch_add(1, Ordering::Relaxed);
+            let active = probe.active_requests.fetch_add(1, Ordering::Relaxed) + 1;
+            probe
+                .max_active_requests
+                .fetch_max(active, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            probe.active_requests.fetch_sub(1, Ordering::Relaxed);
+            let repo_index = repo
+                .strip_prefix("repo-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or_default() as u64;
+            let runs: Vec<_> = (0..probe.runs_per_repo.load(Ordering::Relaxed))
+                .map(|i| {
+                    json!({
+                        "id": repo_index * 1_000 + i as u64 + 1,
+                        "status": "queued",
+                        "workflow_id": 7
+                    })
+                })
+                .collect();
+            (
+                quota_headers(&probe),
+                Json(json!({ "workflow_runs": runs })),
+            )
+        }
+
+        async fn run_jobs(
+            State(probe): State<Arc<ScanProbe>>,
+            Path((_owner, _repo, run)): Path<(String, String, u64)>,
+        ) -> (HeaderMap, Json<serde_json::Value>) {
+            probe.list_requests.fetch_add(1, Ordering::Relaxed);
+            let active_requests = probe.active_requests.fetch_add(1, Ordering::Relaxed) + 1;
+            probe
+                .max_active_requests
+                .fetch_max(active_requests, Ordering::Relaxed);
+            let active = probe.active_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+            probe.max_active_jobs.fetch_max(active, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            probe.active_jobs.fetch_sub(1, Ordering::Relaxed);
+            probe.active_requests.fetch_sub(1, Ordering::Relaxed);
+            let body = Json(json!({
+                "jobs": [{
+                    "id": run + 100,
+                    "name": format!("job-{run}"),
+                    "run_id": run,
+                    "status": "queued",
+                    "labels": ["linux"],
+                    "created_at": "2026-12-26T00:00:00Z"
+                }]
+            }));
+            (quota_headers(&probe), body)
+        }
+
+        async fn serial_scan(
+            client: &GithubClient,
+            repos: &[String],
+        ) -> Result<Vec<Vec<WorkflowJob>>, GithubError> {
+            let mut views = Vec::with_capacity(repos.len());
+            for repo in repos {
+                views.push(client.workflow_jobs(repo).await?);
+            }
+            Ok(views)
+        }
+
+        fn assert_ordered_views(
+            views: &[Vec<WorkflowJob>],
+            repos: &[String],
+            runs_per_repo: usize,
+        ) {
+            assert_eq!(views.len(), repos.len());
+            for (repo_index, jobs) in views.iter().enumerate() {
+                assert_eq!(jobs.len(), runs_per_repo);
+                for (run_index, job) in jobs.iter().enumerate() {
+                    assert_eq!(job.run_id, repo_index as u64 * 1_000 + run_index as u64 + 1);
+                }
+            }
+        }
+
+        fn median_ms(samples: &mut [u128]) -> f64 {
+            samples.sort_unstable();
+            samples[samples.len() / 2] as f64 / 1_000_000.0
+        }
+
+        let key_pair = KeyPair::generate(KeySize::Rsa2048).unwrap();
+        let der = AsDer::<Pkcs8V1Der>::as_der(&key_pair).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            encoded
+                .as_bytes()
+                .chunks(64)
+                .map(std::str::from_utf8)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n")
+        );
+        let probe = Arc::new(ScanProbe {
+            runs_per_repo: AtomicUsize::new(66),
+            remaining_quota: AtomicUsize::new(5_000),
+            ..ScanProbe::default()
+        });
+        let app = Router::new()
+            .route(
+                "/orgs/example-org/installation",
+                get(|| async { Json(json!({"id": 1})) }),
+            )
+            .route("/app/installations/1/access_tokens", post(issue_token))
+            .route("/quota", get(quota))
+            .route("/repos/{owner}/{repo}/actions/runs", get(runs))
+            .route(
+                "/repos/{owner}/{repo}/actions/runs/{run}/jobs",
+                get(run_jobs),
+            )
+            .with_state(Arc::clone(&probe));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = GithubClient::new(&api_base, "example-org", "1", pem.as_bytes()).unwrap();
+        let repos: Vec<String> = (0..5).map(|i| format!("example-org/repo-{i}")).collect();
+        serial_scan(&client, &repos).await.unwrap();
+        client.workflow_jobs_for_repos(&repos).await.unwrap();
+
+        let mut serial_samples = Vec::new();
+        let mut parallel_samples = Vec::new();
+        let requests_per_scan = repos.len() * (3 + 66);
+        for sample in 0..5 {
+            if sample % 2 == 0 {
+                let before = probe.list_requests.load(Ordering::Relaxed);
+                let started = Instant::now();
+                let serial = serial_scan(&client, &repos).await.unwrap();
+                serial_samples.push(started.elapsed().as_nanos());
+                assert_ordered_views(&serial, &repos, 66);
+                assert_eq!(
+                    probe.list_requests.load(Ordering::Relaxed) - before,
+                    requests_per_scan
+                );
+
+                let before = probe.list_requests.load(Ordering::Relaxed);
+                let started = Instant::now();
+                let parallel = client.workflow_jobs_for_repos(&repos).await.unwrap();
+                parallel_samples.push(started.elapsed().as_nanos());
+                assert_ordered_views(&parallel, &repos, 66);
+                assert_eq!(
+                    probe.list_requests.load(Ordering::Relaxed) - before,
+                    requests_per_scan
+                );
+            } else {
+                let before = probe.list_requests.load(Ordering::Relaxed);
+                let started = Instant::now();
+                let parallel = client.workflow_jobs_for_repos(&repos).await.unwrap();
+                parallel_samples.push(started.elapsed().as_nanos());
+                assert_ordered_views(&parallel, &repos, 66);
+                assert_eq!(
+                    probe.list_requests.load(Ordering::Relaxed) - before,
+                    requests_per_scan
+                );
+
+                let before = probe.list_requests.load(Ordering::Relaxed);
+                let started = Instant::now();
+                let serial = serial_scan(&client, &repos).await.unwrap();
+                serial_samples.push(started.elapsed().as_nanos());
+                assert_ordered_views(&serial, &repos, 66);
+                assert_eq!(
+                    probe.list_requests.load(Ordering::Relaxed) - before,
+                    requests_per_scan
+                );
+            }
+        }
+
+        let serial_p50_ms = median_ms(&mut serial_samples);
+        let parallel_p50_ms = median_ms(&mut parallel_samples);
+        println!(
+            "borg repo scan benchmark: repos=5 runs_total=330 runs_per_repo=66 delay_ms=5 samples=5 requests_per_scan={requests_per_scan} serial_p50_ms={serial_p50_ms:.2} parallel_p50_ms={parallel_p50_ms:.2}"
+        );
+        assert!(parallel_p50_ms < serial_p50_ms);
+        assert_eq!(
+            probe.max_active_requests.load(Ordering::Relaxed),
+            JOB_SCAN_REQUEST_CONCURRENCY
+        );
+
+        let many_repos: Vec<String> = (0..12).map(|i| format!("example-org/repo-{i}")).collect();
+        let runs_per_repo = 10;
+        probe.runs_per_repo.store(runs_per_repo, Ordering::Relaxed);
+        let limit_client =
+            GithubClient::new(&api_base, "example-org", "1", pem.as_bytes()).unwrap();
+        limit_client
+            .get::<serde_json::Value>("/quota")
+            .await
+            .unwrap();
+        serial_scan(&limit_client, &many_repos).await.unwrap();
+        probe.max_active_requests.store(0, Ordering::Relaxed);
+        probe.max_active_jobs.store(0, Ordering::Relaxed);
+        let before = probe.list_requests.load(Ordering::Relaxed);
+        let views = limit_client
+            .workflow_jobs_for_repos(&many_repos)
+            .await
+            .unwrap();
+        assert_ordered_views(&views, &many_repos, runs_per_repo);
+        assert_eq!(
+            probe.list_requests.load(Ordering::Relaxed) - before,
+            many_repos.len() * (runs_per_repo + RUN_LISTS_PER_REPO as usize)
+        );
+        assert_eq!(
+            probe.max_active_requests.load(Ordering::Relaxed),
+            JOB_SCAN_REQUEST_CONCURRENCY
+        );
+        assert_eq!(
+            probe.max_active_jobs.load(Ordering::Relaxed),
+            JOB_SCAN_REQUEST_CONCURRENCY
+        );
+
+        probe.runs_per_repo.store(99, Ordering::Relaxed);
+        probe.remaining_quota.store(501, Ordering::Relaxed);
+        probe.consume_quota.store(false, Ordering::Relaxed);
+        client.get::<serde_json::Value>("/quota").await.unwrap();
+        probe.consume_quota.store(true, Ordering::Relaxed);
+        let before = probe.list_requests.load(Ordering::Relaxed);
+        let reused_before = client.rate_limit().view().jobs_views_reused;
+        let low_quota_result = client.workflow_jobs_for_repos(&repos).await;
+        let request_delta = probe.list_requests.load(Ordering::Relaxed) - before;
+        let reused_delta = client.rate_limit().view().jobs_views_reused - reused_before;
+        assert!(
+            low_quota_result.is_ok(),
+            "low-quota scan failed after {request_delta} GETs and reused {reused_delta} views: {:?}",
+            low_quota_result.as_ref().err()
+        );
+        assert_eq!(request_delta, 102);
+        assert_eq!(reused_delta, 4);
+        let low_quota_views = low_quota_result.unwrap();
+        assert_eq!(low_quota_views[0].len(), 99);
+        assert!(low_quota_views.iter().skip(1).all(|jobs| jobs.len() == 66));
+        assert!(client.rate_limit().view().remaining.unwrap() < 500);
     }
 }

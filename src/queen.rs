@@ -625,8 +625,9 @@ impl Queen {
 
         let mut jobs = Vec::new();
         let mut observed = Vec::new();
-        for repo in &self.cfg.repos {
-            for job in self.github.workflow_jobs(repo).await? {
+        let repository_jobs = self.github.workflow_jobs_for_repos(&self.cfg.repos).await?;
+        for (repo, repo_jobs) in self.cfg.repos.iter().zip(repository_jobs) {
+            for job in repo_jobs {
                 if let Some(queued) = job.queued(repo)? {
                     jobs.push(queued);
                 }

@@ -328,39 +328,56 @@ fn pacing_keeps_the_shared_pool_running_into_the_working_day() {
         .burst
         .unwrap();
     assert!(paced.pacing.is_some());
-    let mut unpaced = paced.clone();
-    unpaced.pacing = None;
+    // The recorded demand predates the longer merge build. Reproduce the
+    // original unpaced budget window with its 130-minute retirement margin.
+    // Never use that shorter margin for the committed policy comparison.
+    let mut historical = paced.clone();
+    historical.scale_down.retire_margin_secs = 130 * 60;
     for (name, text) in [
         ("2026-12-20", include_str!("replay/2026-12-20.txt")),
         ("2026-12-21", include_str!("replay/2026-12-21.txt")),
     ] {
         let day = parse(text);
-        let (before, after) = (replay(&unpaced, &day), replay(&paced, &day));
-        for (label, o) in [("before", &before), ("after", &after)] {
-            println!(
-                "{name} {label}: {:.0} USD, line reached at minute {:?}, {} drained by it, mean wait {:.1} min, 15-24Z {:.1} min",
-                o.spent.day,
-                o.line_reached.map(|s| s / 60),
-                o.hard_drains,
-                mean(&o.waits.concat()),
-                working_day(o),
-            );
-            println!("  wait     {}", by_hour(o));
-            let cell = |m: &f64| format!("{m:4.1}");
-            let machines: String = o.shared.iter().map(cell).collect();
-            println!("  machines {machines}");
-            assert!(o.spent.day <= 300.0, "{name} {label}: {}", o.spent.day);
-        }
-        // Without pacing both days reproduce what happened: the line is
-        // reached during the working day.
-        let reached = before.line_reached.expect("the line is reached");
+        let (reached, _) = compare_pacing(name, &historical, &day);
         assert!((15 * 3600..20 * 3600).contains(&reached), "{name}");
-        assert!(after.line_reached.is_none_or(|at| at > reached), "{name}");
-        assert!(after.hard_drains <= before.hard_drains, "{name}");
-        assert!(working_day(&after) < working_day(&before) / 2.0, "{name}");
-        assert!(
-            mean(&after.waits.concat()) < mean(&before.waits.concat()),
-            "{name}"
-        );
+
+        // Earlier retirement changes the unpaced spend curve. Both
+        // traces still exhaust the pool during the recorded working day.
+        // With current pacing the pool must last through both recordings.
+        let (reached, paced_limit) = compare_pacing(name, &paced, &day);
+        assert!((15 * 3600..day.recorded_secs).contains(&reached), "{name}");
+        assert_eq!(paced_limit, None, "{name} exhausted the paced budget");
     }
+}
+
+fn compare_pacing(name: &str, paced: &BurstSettings, day: &Day) -> (i64, Option<i64>) {
+    let mut unpaced = paced.clone();
+    unpaced.pacing = None;
+    let (before, after) = (replay(&unpaced, day), replay(paced, day));
+    for (label, o) in [("before", &before), ("after", &after)] {
+        println!(
+            "{name} margin={}s {label}: {:.0} USD, line reached at minute {:?}, {} drained by it, mean wait {:.1} min, 15-24Z {:.1} min",
+            paced.scale_down.retire_margin_secs,
+            o.spent.day,
+            o.line_reached.map(|s| s / 60),
+            o.hard_drains,
+            mean(&o.waits.concat()),
+            working_day(o),
+        );
+        println!("  wait     {}", by_hour(o));
+        let cell = |m: &f64| format!("{m:4.1}");
+        let machines: String = o.shared.iter().map(cell).collect();
+        println!("  machines {machines}");
+        assert!(o.spent.day <= 300.0, "{name} {label}: {}", o.spent.day);
+    }
+    let reached = before.line_reached.expect("the line is reached");
+    assert!(before.hard_drains > 0, "{name}");
+    assert!(after.line_reached.is_none_or(|at| at > reached), "{name}");
+    assert!(after.hard_drains <= before.hard_drains, "{name}");
+    assert!(working_day(&after) < working_day(&before) / 2.0, "{name}");
+    assert!(
+        mean(&after.waits.concat()) < mean(&before.waits.concat()),
+        "{name}"
+    );
+    (reached, after.line_reached)
 }
