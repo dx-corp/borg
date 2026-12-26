@@ -925,7 +925,7 @@ pub struct DroneStatus {
     pub active_leases: u32,
     /// Work units placed on the drone (leased or running). They hold capacity
     /// like leases but are not counted in `active_leases`.
-    pub active_units: u32,
+    pub(crate) active_units: u32,
     pub caches: Vec<CacheStat>,
     pub quarantined: bool,
     pub quarantine_reason: Option<String>,
