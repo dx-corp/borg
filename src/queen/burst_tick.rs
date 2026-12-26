@@ -341,10 +341,24 @@ impl Queen {
                 }
                 BurstAction::Drain { drone, why } => {
                     let reason = format!("{}{why}", crate::burst::DRAIN_REASON_PREFIX);
+                    let invariant_detail = (*why == crate::burst::INVARIANTS_FAILING)
+                        .then(|| invariant_failure_summary(rows, drone))
+                        .flatten();
                     match self.store.set_quarantine(drone, Some(&reason)).await {
                         Ok(_) => {
                             crate::burst::set(vms, drone, |v| v.draining_at = Some(tick.now));
-                            ("drain", Some(drone.clone()), (*why).to_owned())
+                            let detail = match invariant_detail {
+                                Some(summary) => {
+                                    tracing::warn!(
+                                        drone = %drone,
+                                        failures = %summary,
+                                        "burst: draining drone for failing host invariants"
+                                    );
+                                    format!("{why}: {summary}")
+                                }
+                                None => (*why).to_owned(),
+                            };
+                            ("drain", Some(drone.clone()), detail)
                         }
                         Err(e) => ("drain_failed", Some(drone.clone()), short(&e)),
                     }
@@ -426,6 +440,9 @@ impl Queen {
                     if !self.is_leader_epoch(tick.epoch) {
                         break;
                     }
+                    let invariant_detail = (*why == crate::burst::INVARIANTS_FAILING)
+                        .then(|| invariant_failure_summary(rows, drone))
+                        .flatten();
                     match gce.delete_instance(&record.zone, &record.vm).await {
                         Ok(existed) => {
                             if !self.is_leader_epoch(tick.epoch) {
@@ -440,7 +457,18 @@ impl Queen {
                                 tracing::warn!("burst: remove drone {drone}: {e}");
                             }
                             let gone = if existed { "" } else { " (VM already gone)" };
-                            ("delete", Some(drone.clone()), format!("{why}{gone}"))
+                            let detail = match invariant_detail {
+                                Some(summary) => {
+                                    tracing::warn!(
+                                        drone = %drone,
+                                        failures = %summary,
+                                        "burst: deleted drone for failing host invariants{gone}"
+                                    );
+                                    format!("{why}{gone}: {summary}")
+                                }
+                                None => format!("{why}{gone}"),
+                            };
+                            ("delete", Some(drone.clone()), detail)
                         }
                         Err(e) => ("delete_failed", Some(drone.clone()), short(&e)),
                     }
@@ -585,5 +613,49 @@ impl Queen {
                 Ok(Some(short(&e)))
             }
         }
+    }
+}
+
+fn invariant_failure_summary(rows: &[DroneRow], drone: &str) -> Option<String> {
+    let row = rows.iter().find(|r| r.name == drone)?;
+    let facts = row.env_facts.as_ref()?;
+    format_invariant_failures(&facts.host_invariant_failures)
+}
+
+fn format_invariant_failures(failures: &[crate::envcontract::InvariantFailure]) -> Option<String> {
+    let parts: Vec<String> = failures
+        .iter()
+        .filter(|f| f.check != "disk")
+        .map(|f| format!("{}: {}", f.check, f.detail))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("; ");
+    Some(joined.chars().take(300).collect())
+}
+
+#[cfg(test)]
+mod invariant_summary_tests {
+    use super::*;
+    use crate::envcontract::InvariantFailure;
+
+    #[test]
+    fn summarizes_non_disk_invariant_failures_and_bounds_length() {
+        let failures = vec![
+            InvariantFailure {
+                check: "disk".to_owned(),
+                detail: "low free space".to_owned(),
+            },
+            InvariantFailure {
+                check: "container_network".to_owned(),
+                detail: "a container on the default bridge cannot resolve github.com".to_owned(),
+            },
+        ];
+        assert_eq!(
+            format_invariant_failures(&failures).as_deref(),
+            Some("container_network: a container on the default bridge cannot resolve github.com")
+        );
+        assert_eq!(format_invariant_failures(&failures[..1]), None);
     }
 }

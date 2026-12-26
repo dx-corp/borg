@@ -567,6 +567,25 @@ async fn heartbeat(
     store.set_runs_units(&drone, req.runs_units).await?;
     if let Some(facts) = &req.env_facts {
         let facts = sanitize::facts(facts, now);
+        if !facts.host_invariant_failures.is_empty() {
+            let prev = store.env_facts(&drone).await?;
+            let changed = prev
+                .as_ref()
+                .is_none_or(|p| p.host_invariant_failures != facts.host_invariant_failures);
+            if changed {
+                let summary: String = facts
+                    .host_invariant_failures
+                    .iter()
+                    .map(|f| format!("{}: {}", f.check, f.detail))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                tracing::warn!(
+                    drone = %drone,
+                    failures = %summary,
+                    "drone reported host invariant failures"
+                );
+            }
+        }
         queen.note_cpu_pressure(&drone, facts.observed_at, facts.cpu_psi_some_avg10_pm);
         store.set_env_facts(&drone, &facts).await?;
     }
