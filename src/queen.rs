@@ -580,6 +580,24 @@ impl Queen {
         format!("{}-", self.cfg.runner_prefix)
     }
 
+    async fn expire_queued_units(&self, now: i64) -> Result<(), crate::store::StoreError> {
+        if !self.cfg.units.enabled {
+            return Ok(());
+        }
+        let expired_units = self
+            .store
+            .expire_queued_units(now, self.cfg.units.queue_timeout_secs)
+            .await?;
+        if expired_units > 0 {
+            tracing::info!(
+                expired_units,
+                queue_timeout_secs = self.cfg.units.queue_timeout_secs,
+                "expired queued work units"
+            );
+        }
+        Ok(())
+    }
+
     /// One reconciliation pass.
     pub async fn tick(&self, now: OffsetDateTime) -> Result<(), QueenError> {
         let epoch = self.leadership_epoch();
@@ -598,6 +616,9 @@ impl Queen {
         *self.tick_started.lock().expect("tick start lock") =
             Some((now_ts, std::time::Instant::now()));
 
+        // Expire queued work before fallible GitHub polling; repeat after
+        // advance_units to catch leases it requeues in this tick.
+        self.expire_queued_units(now_ts).await?;
         let runners = self.github.list_runners().await?;
         if !self.is_leader_epoch(epoch) {
             return Ok(());
@@ -776,6 +797,7 @@ impl Queen {
         if let Err(e) = self.advance_units(now_ts, &fresh_names).await {
             tracing::warn!("unit pass failed: {e}");
         }
+        self.expire_queued_units(now_ts).await?;
         let unit_leases = self.unit_leases().await;
         let leases = placed(&active, &withheld, &drones, &unit_leases);
         let warm_floors = idle_pending::max_floors(&[&self.cfg.warm_floors]);

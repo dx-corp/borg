@@ -2,7 +2,8 @@
 //!
 //! * `GET /status`, `GET /metrics`, `GET /report`, `GET /jobs/{job_id}` and
 //!   `GET /runs/{run_id}` are read-only and unauthenticated; bind them to a
-//!   private interface.
+//!   private interface. A client bearer token on `/status` adds placement
+//!   history for that client only.
 //! * `POST /v1/heartbeat` and `POST /v1/leases/{id}/result` are the drone API,
 //!   authenticated with `Authorization: Bearer <enrollment token>`.
 //! * `GET|POST /v1/control/burst` and `GET /v1/control/audit` are the operator
@@ -1146,9 +1147,20 @@ pub struct UnitsStatus {
     pub superseded: u64,
     pub oldest_queued_age_secs: u64,
     pub recent: Vec<crate::units::Unit>,
+    /// Latest allocator decision for the oldest queued units, bounded so
+    /// `/status` stays small even when many clients are waiting.
+    pub placement_reasons: Vec<UnitPlacementReason>,
     /// Why queued units are not admitted on drones that otherwise match them
     /// (platform, fresh): the build environment contract's verdict.
     pub not_admitted: Vec<UnitBlock>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnitPlacementReason {
+    pub unit_id: String,
+    pub at: i64,
+    pub outcome: crate::explain::PlacementOutcome,
+    pub reason: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1228,6 +1240,14 @@ fn unit_blocks(
 }
 
 pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError> {
+    build_status_with_unit_client(queen, now, None).await
+}
+
+async fn build_status_with_unit_client(
+    queen: &Queen,
+    now: i64,
+    unit_client: Option<&str>,
+) -> Result<Status, StoreError> {
     let snap = queen.snapshot();
     let cfg = queen.config();
     let rows = queen.store().drones().await?;
@@ -1564,12 +1584,35 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
                 superseded: 0,
                 oldest_queued_age_secs: 0,
                 recent: Vec::new(),
+                placement_reasons: Vec::new(),
                 not_admitted: Vec::new(),
             }
         } else {
             let (joins, receipt_hits) = queen.unit_reuse_counts();
             let store = queen.store();
             let queued = store.units_in(&[crate::units::UnitState::Queued]).await?;
+            let mut placement_reasons = Vec::new();
+            if let Some(client) = unit_client {
+                for unit in queued.iter().filter(|unit| unit.client == client).take(8) {
+                    if let Some(entry) = store
+                        .placement_history(
+                            crate::explain::PlacementKind::Unit,
+                            &unit.id,
+                            Some(client),
+                        )
+                        .await?
+                        .into_iter()
+                        .next()
+                    {
+                        placement_reasons.push(UnitPlacementReason {
+                            unit_id: unit.id.clone(),
+                            at: entry.at,
+                            outcome: entry.outcome,
+                            reason: crate::explain::placement_summary(&entry),
+                        });
+                    }
+                }
+            }
             UnitsStatus {
                 enabled: cfg.units.enabled,
                 counts: store.unit_counts().await?,
@@ -1580,6 +1623,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
                     .first()
                     .map_or(0, |u| u64::try_from(now - u.created_at).unwrap_or(0)),
                 recent: store.recent_units(20).await?,
+                placement_reasons,
                 not_admitted: unit_blocks(cfg, &rows, &queued, now),
             }
         },
@@ -1686,9 +1730,24 @@ async fn run_hosts(
     }))
 }
 
-async fn status(State(queen): State<Arc<Queen>>) -> Result<Json<Status>, ApiError> {
+async fn status(
+    State(queen): State<Arc<Queen>>,
+    headers: HeaderMap,
+) -> Result<Json<Status>, ApiError> {
+    // A standby cannot validate client credentials; preserve public status
+    // and withhold per-client placement history instead of hiding its leader.
+    let unit_client = if headers.contains_key("authorization") && queen.store().authority_ready() {
+        Some(crate::units_api::authenticate_client(&queen, &headers).await?)
+    } else {
+        None
+    };
     Ok(Json(
-        build_status(&queen, OffsetDateTime::now_utc().unix_timestamp()).await?,
+        build_status_with_unit_client(
+            &queen,
+            OffsetDateTime::now_utc().unix_timestamp(),
+            unit_client.as_deref(),
+        )
+        .await?,
     ))
 }
 

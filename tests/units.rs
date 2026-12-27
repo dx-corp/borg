@@ -1723,6 +1723,222 @@ async fn disabled_units_show_only_that_they_are_off() {
 }
 
 #[tokio::test]
+async fn status_shows_why_an_oldest_queued_unit_was_not_placed() {
+    let r = Rig::new(json!({})).await;
+    let _linux = r.drone("linux").await;
+    let (_, submitted) = r
+        .submit(&r.unit(json!({"platform": "macos-aarch64"})))
+        .await;
+    let id = submitted["unit_id"].as_str().unwrap().to_owned();
+    let other_client = enroll::new_token();
+    r.h.queen
+        .store()
+        .enroll_client("other-agent", &enroll::hash_token(&other_client), 0)
+        .await
+        .unwrap();
+    let (_, other_submitted) = r
+        .submit_as(
+            &other_client,
+            &r.unit(json!({
+                "platform": "macos-aarch64",
+                "tree_sha": "fedcba9876543210fedcba9876543210fedcba98"
+            })),
+        )
+        .await;
+    let other_id = other_submitted["unit_id"].as_str().unwrap().to_owned();
+
+    r.tick(1).await;
+    let public_status = r.h.status().await;
+    assert_eq!(public_status["units"]["placement_reasons"], json!([]));
+
+    let response =
+        r.h.http
+            .get(format!("{}/status", r.h.url))
+            .bearer_auth(&r.client)
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let status: Value = response.json().await.unwrap();
+    let reasons = status["units"]["placement_reasons"]
+        .as_array()
+        .expect("status includes placement reasons for queued units");
+    let reason = reasons
+        .iter()
+        .find(|row| row["unit_id"] == id)
+        .expect("the queued unit's latest placement reason is listed");
+    assert!(reasons.iter().all(|row| row["unit_id"] != other_id));
+    assert_eq!(reason["outcome"], "unplaced");
+    assert!(
+        reason["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no host of its platform was considered"),
+        "{reason}"
+    );
+
+    let response =
+        r.h.http
+            .get(format!("{}/status", r.h.url))
+            .bearer_auth(&other_client)
+            .send()
+            .await
+            .unwrap();
+    let other_status: Value = response.json().await.unwrap();
+    let other_reasons = other_status["units"]["placement_reasons"]
+        .as_array()
+        .expect("an authenticated client can see its own placement reasons");
+    assert!(other_reasons.iter().any(|row| row["unit_id"] == other_id));
+    assert!(other_reasons.iter().all(|row| row["unit_id"] != id));
+}
+
+#[tokio::test]
+async fn authenticated_status_on_a_standby_queen_keeps_the_leader_url() {
+    let leader_url = "https://leader.example.test";
+    let h = Harness::start_follower_with(json!({"units": {"enabled": true}}), leader_url).await;
+    let client = enroll::new_token();
+    h.queen
+        .store()
+        .enroll_client("status-reader", &enroll::hash_token(&client), 0)
+        .await
+        .unwrap();
+    h.queen.store().set_authority_ready(false);
+
+    let public_status = h.status().await;
+    let response = h
+        .http
+        .get(format!("{}/status", h.url))
+        .bearer_auth(&client)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let authenticated_status: Value = response.json().await.unwrap();
+    assert_eq!(public_status["leadership"]["leader"], leader_url);
+    assert_eq!(
+        authenticated_status["leadership"]["leader"],
+        public_status["leadership"]["leader"]
+    );
+    assert_eq!(
+        authenticated_status["units"]["placement_reasons"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn queued_units_expire_with_a_visible_reason_but_running_units_do_not() {
+    let long_timeout = u64::try_from(time::Duration::days(30).whole_seconds()).unwrap();
+    let mut r = Rig::new(json!({"units": {
+        "enabled": true,
+        "lease_ttl_secs": 100,
+        "max_attempts": 2,
+        "default_timeout_secs": long_timeout,
+        "max_timeout_secs": long_timeout
+    }}))
+    .await;
+    let drone = r.drone("linux").await;
+    let (_, queued) = r
+        .submit(&r.unit(json!({"platform": "macos-aarch64"})))
+        .await;
+    let queued_id = queued["unit_id"].as_str().unwrap().to_owned();
+    let (_, running) = r
+        .submit(&r.unit(json!({
+            "argv": ["cargo", "test", "running"],
+            "timeout_secs": long_timeout
+        })))
+        .await;
+    let running_id = running["unit_id"].as_str().unwrap().to_owned();
+
+    r.tick(1).await;
+    let grants = r.beat(&drone, &[]).await["units"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(grants.iter().any(|grant| grant["unit_id"] == running_id));
+    r.beat(&drone, &[&running_id]).await;
+    assert_eq!(state_of(&r, &running_id).await, "running");
+
+    let queued_unit = r.h.queen.store().unit(&queued_id).await.unwrap().unwrap();
+    r.base = OffsetDateTime::from_unix_timestamp(
+        queued_unit.created_at + time::Duration::days(9).whole_seconds(),
+    )
+    .unwrap();
+    r.tick(0).await;
+
+    let response = r.get(&format!("/v1/units/{queued_id}")).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let expired: Value = response.json().await.unwrap();
+    assert_eq!(expired["state"], "failed");
+    assert!(
+        expired["failure"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("queued"),
+        "{expired}"
+    );
+    assert_eq!(state_of(&r, &running_id).await, "running");
+}
+
+#[tokio::test]
+async fn queued_units_expire_even_when_github_polling_fails() {
+    let r = Rig::new(json!({})).await;
+    let (_, submitted) = r
+        .submit(&r.unit(json!({"platform": "macos-aarch64"})))
+        .await;
+    let id = submitted["unit_id"].as_str().unwrap().to_owned();
+    let queued = r.h.queen.store().unit(&id).await.unwrap().unwrap();
+    r.h.state().fail_runner_list = true;
+
+    let now = OffsetDateTime::from_unix_timestamp(
+        queued.created_at + time::Duration::days(9).whole_seconds(),
+    )
+    .unwrap();
+    assert!(r.h.queen.tick(now).await.is_err());
+
+    let expired = r.h.queen.store().unit(&id).await.unwrap().unwrap();
+    assert_eq!(expired.state.as_str(), "failed");
+    assert!(expired.failure.unwrap().contains("queue time limit"));
+}
+
+#[tokio::test]
+async fn a_requeued_overdue_unit_expires_before_the_same_tick_can_place_it_again() {
+    let mut r = Rig::new(json!({"units": {
+        "enabled": true,
+        "lease_ttl_secs": 100,
+        "max_attempts": 3
+    }}))
+    .await;
+    let drone = r.drone("linux").await;
+    let (_, submitted) = r.submit(&r.unit(json!({}))).await;
+    let id = submitted["unit_id"].as_str().unwrap().to_owned();
+
+    r.tick(1).await;
+    let leased = r.h.queen.store().unit(&id).await.unwrap().unwrap();
+    assert_eq!((leased.state.as_str(), leased.attempt), ("leased", 1));
+
+    r.base = OffsetDateTime::from_unix_timestamp(
+        leased.created_at + time::Duration::days(9).whole_seconds(),
+    )
+    .unwrap();
+    r.tick(0).await;
+
+    let expired = r.h.queen.store().unit(&id).await.unwrap().unwrap();
+    assert_eq!(expired.state.as_str(), "failed");
+    assert_eq!(
+        expired.attempt, 1,
+        "an overdue requeue must not be placed again"
+    );
+    assert!(expired.failure.unwrap().contains("queue time limit"));
+    assert!(
+        r.beat(&drone, &[]).await["units"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn a_drone_reported_failure_fails_the_unit_and_a_cancelled_unit_keeps_its_reason() {
     let r = Rig::new(json!({})).await;
     let d = r.drone("d1").await;

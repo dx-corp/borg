@@ -2229,6 +2229,7 @@ async fn a_pool_that_takes_no_deploy_work_leaves_a_pinned_deploy_job_its_first_c
     // borg-deploy-pve50 and queued for 25 to 50 minutes.
     pinned_deploy_job_takes_its_only_carrier(json!({
         "units": {"enabled": true},
+        "drone_expiry": {"burst_prefixes": ["gcp-shared-"]},
         "burst": {
             "enabled": true,
             "dry_run": true,
@@ -2241,6 +2242,7 @@ async fn a_pool_that_takes_no_deploy_work_leaves_a_pinned_deploy_job_its_first_c
                 "drone_hours_per_day": 24, "drone_hours_per_month": 700,
                 "max_estimated_usd_per_day": 60, "max_estimated_usd_per_month": 1500,
             },
+            "scale_down": {"idle_secs": 900},
             "gce": {
                 "project": "p", "network": "n", "subnet": "s",
                 "zones": ["us-central1-a"],

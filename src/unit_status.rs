@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::classes::{Class, Scope, Trust};
 use crate::drone::admission::{self, LedgerStatus};
-use crate::explain::{Explanation, HistoryEntry, PlacementOutcome};
+use crate::explain::{Explanation, placement_summary};
 use crate::secret::Secret;
 
 /// Queued units explained per invocation; each is one request to the queen.
@@ -53,45 +53,11 @@ pub struct UnitsReport {
 /// The newest decision in `explanation`, in one line: where the unit went,
 /// or what each considered host said.
 pub fn why_not_placed(explanation: &Explanation) -> Option<String> {
-    let newest: &HistoryEntry = explanation
+    let newest = explanation
         .history
         .iter()
         .max_by_key(|entry| (entry.at, entry.id))?;
-    let d = &newest.decision;
-    if newest.outcome == PlacementOutcome::Granted {
-        return Some(format!(
-            "placed on {}",
-            d.winner.as_deref().unwrap_or("a drone")
-        ));
-    }
-    let mut out = format!(
-        "needs {} vCPU / {} MiB",
-        d.requested.vcpu, d.requested.mem_mib
-    );
-    if let Some(reason) = d.reason {
-        let _ = write!(out, "; {reason:?}");
-    }
-    if d.candidates.is_empty() {
-        out.push_str("; no host of its platform was considered");
-    }
-    for host in d.candidates.iter().take(4) {
-        let _ = write!(
-            out,
-            "; {}: {} MiB and {} vCPU free, {:?}",
-            host.drone_id, host.room.mem_mib, host.room.vcpu, host.rejection_reasons
-        );
-    }
-    if d.candidates.len() > 4 {
-        let _ = write!(
-            out,
-            "; and {} more hosts",
-            d.total_candidates.saturating_sub(4)
-        );
-    }
-    if let Some(host) = &d.reservation {
-        let _ = write!(out, "; {host} is reserved for it");
-    }
-    Some(out)
+    Some(placement_summary(newest))
 }
 
 /// `text` safe to print: every control character (escape sequences, line

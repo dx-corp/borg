@@ -179,6 +179,42 @@ pub fn render_text(report: &Explanation) -> String {
     out
 }
 
+/// A compact summary of one recorded allocator decision for status output.
+pub fn placement_summary(entry: &HistoryEntry) -> String {
+    let d = &entry.decision;
+    if entry.outcome == PlacementOutcome::Granted {
+        return format!("placed on {}", d.winner.as_deref().unwrap_or("a drone"));
+    }
+    let mut out = format!(
+        "needs {} vCPU / {} MiB",
+        d.requested.vcpu, d.requested.mem_mib
+    );
+    if let Some(reason) = d.reason {
+        let _ = write!(out, "; {reason:?}");
+    }
+    if d.candidates.is_empty() {
+        out.push_str("; no host of its platform was considered");
+    }
+    for host in d.candidates.iter().take(4) {
+        let _ = write!(
+            out,
+            "; {}: {} MiB and {} vCPU free, {:?}",
+            host.drone_id, host.room.mem_mib, host.room.vcpu, host.rejection_reasons
+        );
+    }
+    if d.candidates.len() > 4 {
+        let _ = write!(
+            out,
+            "; and {} more hosts",
+            d.total_candidates.saturating_sub(4)
+        );
+    }
+    if let Some(host) = &d.reservation {
+        let _ = write!(out, "; {host} is reserved for it");
+    }
+    out
+}
+
 /// Why no host can take the unit as things stand, from the allocator's
 /// newest decision about it: it was not placed, and every host considered
 /// was turned down for something that waiting does not change (its trust
