@@ -1958,6 +1958,12 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
                 pool_of(&pools, &v.drone).is_some_and(|(j, _)| j == i)
                     && v.draining_at.is_none()
                     && now - v.created_at < max_run - down.retire_margin_secs
+                    // A broken drone's replacement is already allowed (see
+                    // `replacing` below), so it must not push the pool over.
+                    && st
+                        .invariants_failing_since
+                        .get(&v.drone)
+                        .is_none_or(|since| now - since < INVARIANT_REPLACE_SECS)
             })
             .collect();
         pool_active[i] = active.len().min(*cap);
