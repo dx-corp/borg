@@ -290,12 +290,18 @@ pub struct GithubClient {
     job_scan_request_limit: tokio::sync::Semaphore,
     /// Each repository's last complete jobs view, reused while quota is low.
     last_jobs: std::sync::Mutex<HashMap<String, (i64, Vec<WorkflowJob>)>>,
-    /// Per repository, the runs whose jobs were not all completed at the last
-    /// poll. The next poll reads each again even when the run listings leave
-    /// it out, so a queued job never drops out of demand between polls. Each
-    /// keeps its workflow, which only the run listings carry: without it the
-    /// run's jobs reserve their class size, not their learned memory.
-    open_runs: std::sync::Mutex<HashMap<String, BTreeMap<u64, Option<u64>>>>,
+    next_poll: std::sync::Mutex<HashMap<String, PollRuns>>,
+}
+
+// One full retry batch costs at most 80 jobs pages per repository.
+const FIRST_READ_RETRIES: usize = 4;
+
+#[derive(Clone, Default)]
+struct PollRuns {
+    // Only run listings carry the workflow needed for learned memory.
+    open: BTreeMap<u64, Option<u64>>,
+    // No jobs observed yet. Consume on the next completed scan.
+    retry: BTreeMap<u64, Option<u64>>,
 }
 
 struct CachedGet {
@@ -394,7 +400,7 @@ impl GithubClient {
             etags: std::sync::Mutex::new(HashMap::new()),
             job_scan_request_limit: tokio::sync::Semaphore::new(JOB_SCAN_REQUEST_CONCURRENCY),
             last_jobs: std::sync::Mutex::new(HashMap::new()),
-            open_runs: std::sync::Mutex::new(HashMap::new()),
+            next_poll: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -617,7 +623,7 @@ impl GithubClient {
     /// Estimate a complete scan from the last view plus room for new run pages.
     fn estimated_job_scan_requests(&self, repos: &[String]) -> Option<u64> {
         let last_jobs = self.last_jobs.lock().ok()?;
-        let open_runs = self.open_runs.lock().ok()?;
+        let next_poll = self.next_poll.lock().ok()?;
         let run_listing_pages = u64::from(MAX_PAGES).saturating_mul(2).saturating_add(1);
         repos.iter().try_fold(0_u64, |estimate, repo| {
             let (_, jobs) = last_jobs.get(repo)?;
@@ -629,17 +635,19 @@ impl GithubClient {
             let job_pages = jobs_per_run.values().try_fold(0_u64, |pages, count| {
                 pages.checked_add(u64::try_from(count.div_ceil(JOB_SCAN_PAGE_SIZE)).ok()?)
             })?;
-            let remembered_runs_without_jobs = open_runs
-                .get(repo)
-                .map(|runs| {
-                    runs.keys()
-                        .filter(|run| !jobs_per_run.contains_key(run))
-                        .count()
-                })
-                .unwrap_or_default();
+            let runs = next_poll.get(repo)?;
+            let remembered_runs_without_jobs = runs
+                .open
+                .keys()
+                .filter(|run| !jobs_per_run.contains_key(run))
+                .count();
+            let retry_pages = u64::try_from(runs.retry.len())
+                .ok()?
+                .saturating_mul(u64::from(MAX_PAGES));
             let repo_estimate = run_listing_pages
                 .saturating_add(job_pages)
                 .saturating_add(u64::try_from(remembered_runs_without_jobs).ok()?)
+                .saturating_add(retry_pages)
                 .saturating_add(NEW_RUN_HEADROOM_PER_REPO);
             Some(estimate.saturating_add(repo_estimate))
         })
@@ -731,25 +739,30 @@ impl GithubClient {
         // `rust-visibility-scan (rust)` job dropped out of demand and out of
         // the pinned hold. A run seen with an open job is therefore read
         // again until its jobs are all completed, listed or not.
-        let remembered: BTreeMap<u64, Option<u64>> = self
-            .open_runs
+        // Commit both sets together only after the whole scan succeeds.
+        let PollRuns {
+            open: remembered,
+            retry: retries,
+        } = self
+            .next_poll
             .lock()
             .ok()
             .and_then(|m| m.get(repo).cloned())
             .unwrap_or_default();
         let unlisted: BTreeSet<u64> = remembered
             .keys()
+            .chain(retries.keys())
             .filter(|run| !run_ids.contains(run))
             .copied()
             .collect();
         for run in &unlisted {
-            if let Some(&Some(workflow)) = remembered.get(run) {
+            if let Some(&Some(workflow)) = remembered.get(run).or_else(|| retries.get(run)) {
                 workflows.insert(*run, workflow);
             }
         }
         if !unlisted.is_empty() {
             tracing::info!(
-                "{repo}: {} run(s) with open jobs at the last poll are missing from the run listings; polling them anyway: {unlisted:?}",
+                "{repo}: {} remembered run(s) are missing from the run listings; polling them anyway: {unlisted:?}",
                 unlisted.len()
             );
             run_ids.extend(unlisted.iter().copied());
@@ -776,6 +789,10 @@ impl GithubClient {
                     .await
                 {
                     Ok(jobs) => jobs,
+                    // Cooldown can prevent even sending the retry.
+                    Err(e @ GithubError::RateLimited { .. }) if retries.contains_key(&run) => {
+                        return Err(e);
+                    }
                     // A remembered run that no listing returned may be gone
                     // (deleted, say): skipping it must not fail the poll.
                     Err(e) if e.is_transient() || unlisted.contains(&run) => {
@@ -800,23 +817,24 @@ impl GithubClient {
         }
         parts.sort_unstable_by_key(|(i, _)| *i);
         let jobs: Vec<WorkflowJob> = parts.into_iter().flat_map(|(_, jobs)| jobs).collect();
-        // A remembered run skipped on a transient failure stays remembered
-        // and is read again next poll; one GitHub refused otherwise (gone,
-        // say) is forgotten.
+        // Keep confirmed open runs through transient errors. Only a listing
+        // can earn an unconfirmed run another attempt, never a failed retry.
         let mut open = runs_with_open_jobs(&jobs);
-        open.extend(
-            skipped
-                .into_inner()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|r| remembered.contains_key(r)),
-        );
+        let mut skipped = skipped.into_inner().unwrap_or_default();
+        skipped.sort_unstable();
+        open.extend(skipped.iter().filter(|r| remembered.contains_key(r)));
+        let retry = skipped
+            .into_iter()
+            .filter(|r| !remembered.contains_key(r) && !unlisted.contains(r))
+            .take(FIRST_READ_RETRIES)
+            .map(|run| (run, workflows.get(&run).copied()))
+            .collect();
         let open = open
             .into_iter()
             .map(|run| (run, workflows.get(&run).copied()))
             .collect();
-        if let Ok(mut m) = self.open_runs.lock() {
-            m.insert(repo.to_owned(), open);
+        if let Ok(mut m) = self.next_poll.lock() {
+            m.insert(repo.to_owned(), PollRuns { open, retry });
         }
         Ok(jobs)
     }
@@ -1313,6 +1331,21 @@ mod job_tests {
             JOB_SCAN_REQUEST_CONCURRENCY
         );
 
+        // Budget the worst case for an unknown run. Reusing the snapshot
+        // must not consume the retry or send any requests for it.
+        let estimate = client.estimated_job_scan_requests(&repos).unwrap();
+        client
+            .next_poll
+            .lock()
+            .unwrap()
+            .get_mut(&repos[1])
+            .unwrap()
+            .retry
+            .insert(999, Some(7));
+        assert_eq!(
+            client.estimated_job_scan_requests(&repos),
+            Some(estimate + u64::from(MAX_PAGES))
+        );
         probe.runs_per_repo.store(99, Ordering::Relaxed);
         probe.remaining_quota.store(501, Ordering::Relaxed);
         probe.consume_quota.store(false, Ordering::Relaxed);
@@ -1330,6 +1363,11 @@ mod job_tests {
         );
         assert_eq!(request_delta, 102);
         assert_eq!(reused_delta, 4);
+        assert!(
+            client.next_poll.lock().unwrap()[&repos[1]]
+                .retry
+                .contains_key(&999)
+        );
         let low_quota_views = low_quota_result.unwrap();
         assert_eq!(low_quota_views[0].len(), 99);
         assert!(low_quota_views.iter().skip(1).all(|jobs| jobs.len() == 66));

@@ -22,6 +22,97 @@ fn runners_path() -> String {
 }
 
 #[tokio::test]
+async fn first_read_failure_recovers_an_unlisted_run_only_from_fresh_jobs() {
+    let h = Harness::start(json!({})).await;
+    let api = client(&h);
+    let repo = format!("{ORG}/app");
+    let path = format!("/repos/{repo}/actions/runs/1/jobs");
+    h.queue_job(11, "borg-ci-light", 1);
+    h.state().run_workflows.insert(1, 7);
+    h.state().jobs_fail_runs.insert(1, 502);
+    assert!(api.workflow_jobs(&repo).await.unwrap().is_empty());
+    assert_eq!(h.state().http_requests[&path], 1);
+
+    h.state().queued_runs.clear();
+    h.state().jobs_fail_runs.clear();
+    h.state().jobs[0]["id"] = json!(12);
+    assert!(
+        api.workflow_jobs(&format!("{ORG}/other"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let jobs = api.workflow_jobs(&repo).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        (jobs[0].id, jobs[0].run_id, jobs[0].workflow_id),
+        (12, 1, Some(7))
+    );
+    assert_eq!(h.state().http_requests[&path], 2);
+
+    // Now confirmed open: survive another failure without replaying job 12.
+    h.state().jobs_fail_runs.insert(1, 503);
+    assert!(api.workflow_jobs(&repo).await.unwrap().is_empty());
+    h.state().jobs_fail_runs.clear();
+    h.state().jobs[0]["status"] = json!("completed");
+    assert_eq!(
+        api.workflow_jobs(&repo).await.unwrap()[0].status,
+        "completed"
+    );
+    assert!(api.workflow_jobs(&repo).await.unwrap().is_empty());
+    assert_eq!(h.state().http_requests[&path], 4);
+}
+
+#[tokio::test]
+async fn first_read_retry_survives_aborted_scans_and_quota_cooldown() {
+    let h = Harness::start(json!({})).await;
+    let api = client(&h);
+    let repo = format!("{ORG}/app");
+    h.queue_job(11, "borg-ci-light", 1);
+    h.state().jobs_fail_runs.insert(1, 502);
+    assert!(api.workflow_jobs(&repo).await.unwrap().is_empty());
+
+    // Run 1 succeeds but another listed run aborts the whole scan.
+    h.state().queued_runs = vec![2];
+    h.state().jobs_fail_runs.clear();
+    h.state().jobs_fail_runs.insert(2, 401);
+    assert!(api.workflow_jobs(&repo).await.is_err());
+
+    h.state().queued_runs.clear();
+    h.state().jobs_fail_runs.insert(1, 429);
+    assert!(matches!(
+        api.workflow_jobs(&repo).await,
+        Err(GithubError::RateLimited { .. })
+    ));
+    // Simulate quota reset without waiting for the real cooldown.
+    let api = api.with_rate_limit(Default::default());
+    h.state().jobs_fail_runs.clear();
+    h.state().jobs[0]["id"] = json!(12);
+    let jobs = api.workflow_jobs(&repo).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, 12);
+}
+
+#[tokio::test]
+async fn first_read_retries_are_bounded_and_not_duplicated_on_relisting() {
+    let h = Harness::start(json!({})).await;
+    let api = client(&h);
+    let repo = format!("{ORG}/app");
+    let reads = |run| h.state().http_requests[&format!("/repos/{repo}/actions/runs/{run}/jobs")];
+    h.state().queued_runs = (1..=6).collect();
+    h.state().jobs_fail_runs = (1..=6).map(|run| (run, 502)).collect();
+    assert!(api.workflow_jobs(&repo).await.unwrap().is_empty());
+    h.state().queued_runs = vec![1];
+    h.state().jobs_fail_runs.remove(&1);
+    h.state().jobs_fail_runs.insert(2, 404);
+    assert!(api.workflow_jobs(&repo).await.unwrap().is_empty());
+    h.state().queued_runs.clear();
+    h.state().jobs_fail_runs.clear();
+    assert!(api.workflow_jobs(&repo).await.unwrap().is_empty());
+    assert_eq!((1..=6).map(reads).collect::<Vec<_>>(), [2, 2, 2, 2, 1, 1]);
+}
+
+#[tokio::test]
 async fn quota_cooldown_is_shared_by_scheduler_janitor_and_requeuer_but_not_mirror_app() {
     let h = Harness::start(json!({})).await;
     h.enroll("d1").await;
