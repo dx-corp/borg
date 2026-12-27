@@ -1,4 +1,5 @@
 use super::*;
+use sqlx::sqlite::SqliteJournalMode;
 
 fn lease(id: &str, drone: &str) -> LeaseRow {
     LeaseRow {
@@ -21,6 +22,30 @@ async fn store_with(drone: &str) -> Store {
     let s = Store::open_in_memory().await.unwrap();
     s.enroll(drone, &format!("hash-{drone}"), 1).await.unwrap();
     s
+}
+
+#[tokio::test]
+async fn concurrent_open_enables_wal_for_a_new_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("borg.db");
+    let (first, second) = tokio::try_join!(Store::open(&path), Store::open(&path)).unwrap();
+
+    assert!(
+        first
+            .authority_data()
+            .await
+            .unwrap()
+            .drone_tokens
+            .is_empty()
+    );
+    assert!(
+        second
+            .authority_data()
+            .await
+            .unwrap()
+            .drone_tokens
+            .is_empty()
+    );
 }
 
 impl Store {

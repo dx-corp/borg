@@ -12,10 +12,11 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePoolOptions};
 use sqlx::{ConnectOptions, Connection, QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::allocator::{DroneState, HostCaps};
@@ -337,6 +338,8 @@ CREATE TABLE IF NOT EXISTS control_audit (
 pub enum StoreError {
     #[error("database: {0}")]
     Db(#[from] sqlx::Error),
+    #[error("could not enable SQLite WAL mode; current mode is {0}")]
+    JournalMode(String),
     #[error("stored value is corrupt: {0}")]
     Corrupt(String),
     #[error("drone {0} is already enrolled")]
@@ -345,6 +348,19 @@ pub enum StoreError {
     Authority(String),
     #[error("shared authority is not ready")]
     AuthorityNotReady,
+}
+
+const SQLITE_BUSY: i32 = 5;
+const SQLITE_MIGRATION_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+const SQLITE_WAL_RETRY_WINDOW: Duration = Duration::from_secs(10);
+const SQLITE_WAL_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+fn is_sqlite_busy(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|db| db.code())
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code & 0xff == SQLITE_BUSY)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -957,11 +973,16 @@ impl Store {
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
         let opts = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
+            .create_if_missing(true);
         // Migrate on a dedicated connection first so every pooled connection
-        // prepares its statements against the final schema.
-        let mut conn = opts.connect().await?;
+        // prepares its statements against the final schema. WAL mode is
+        // persistent, so only the migration connection needs to enable it.
+        let mut conn = opts
+            .clone()
+            .busy_timeout(SQLITE_MIGRATION_BUSY_TIMEOUT)
+            .connect()
+            .await?;
+        Self::enable_wal_mode(&mut conn).await?;
         Self::migrate(&mut conn).await?;
         conn.close().await?;
         Self::connect(opts, 4).await
@@ -1000,14 +1021,33 @@ impl Store {
         })
     }
 
+    async fn enable_wal_mode(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+        let deadline = Instant::now() + SQLITE_WAL_RETRY_WINDOW;
+        loop {
+            // sqlx-runtime-query: this standalone crate has no offline .sqlx metadata or build-time database for the connection-mode PRAGMA.
+            match sqlx::query_scalar::<_, String>("PRAGMA journal_mode = WAL")
+                .fetch_one(&mut *conn)
+                .await
+            {
+                Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+                Ok(mode) if Instant::now() >= deadline => {
+                    return Err(StoreError::JournalMode(mode));
+                }
+                Ok(_) => {}
+                Err(error) if is_sqlite_busy(&error) && Instant::now() < deadline => {}
+                Err(error) => return Err(error.into()),
+            }
+            tokio::time::sleep(SQLITE_WAL_RETRY_INTERVAL).await;
+        }
+    }
+
     async fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
-        sqlx::raw_sql(SCHEMA).execute(&mut *conn).await?;
-        sqlx::raw_sql(crate::board::store::SCHEMA)
-            .execute(&mut *conn)
-            .await?;
-        // A standby may open the same file before either process owns the
-        // leader lock. Serialize the version read with the copy it protects.
+        // Take SQLite's cross-process writer lock before any schema changes.
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
+        sqlx::raw_sql(crate::board::store::SCHEMA)
+            .execute(&mut *tx)
+            .await?;
         let token_migration_applied: i64 =
             // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM borg_migrations WHERE version = 1)")
@@ -1030,7 +1070,6 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
         // Databases created before these columns existed lack them.
         for ddl in [
             "ALTER TABLE drones ADD COLUMN cache_stats TEXT",
@@ -1092,12 +1131,13 @@ impl Store {
             "ALTER TABLE leases ADD COLUMN job_name TEXT",
         ] {
             // sqlx-runtime-query: DDL is selected from a runtime migration list, not a query macro literal
-            if let Err(e) = sqlx::query(ddl).execute(&mut *conn).await
+            if let Err(e) = sqlx::query(ddl).execute(&mut *tx).await
                 && !e.to_string().contains("duplicate column")
             {
                 return Err(e.into());
             }
         }
+        tx.commit().await?;
         Ok(())
     }
 

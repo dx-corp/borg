@@ -212,6 +212,62 @@ async fn a_run_the_listings_drop_keeps_its_workflow_and_its_learned_memory() {
 }
 
 #[tokio::test]
+async fn pr_only_pending_lease_does_not_grow_to_cover_main_when_pr_leaves() {
+    let h = Harness::start(json!({"classes": {
+        "medium": {"mem_mib": 8192, "vcpu": 2, "docker": true}
+    }}))
+    .await;
+    let token = h.enroll(DRONE).await;
+    h.heartbeat(&token, &[]).await;
+    ran_at(&h, Some(WORKFLOW), "pr", 6, 6800).await;
+    ran_at(&h, Some(WORKFLOW), "main", 6, 8000).await;
+    ran_at(&h, Some(WORKFLOW), "larger", 6, 9600).await;
+    let store = h.queen.store();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let classes = Classes::default();
+    for (id, trust) in [
+        ("pr", borg::classes::Trust::PrOnly),
+        ("shared", borg::classes::Trust::Shared),
+    ] {
+        let row = LeaseRow {
+            runner_id: if id == "pr" { 1 } else { 2 },
+            labels: classes.runner_labels_for(Class::Medium, Scope::Pr, trust),
+            created_at: now,
+            expires_at: now + 600,
+            reserve_mib: Some(8512),
+            ..LeaseRow::new(id, DRONE, Class::Medium, Scope::Pr)
+        };
+        store.insert_lease(&row).await.unwrap();
+    }
+    let mut pr = queued(1, "pr");
+    pr["labels"] = json!([classes.job_label(Class::Medium, Scope::Pr)]);
+    set_jobs(&h, vec![pr.clone(), queued(2, "main")]);
+    h.tick().await;
+    assert_eq!(
+        store.lease("pr").await.unwrap().unwrap().reserve_mib,
+        Some(8512)
+    );
+    set_jobs(&h, vec![pr, queued(3, "larger")]);
+    h.tick().await;
+    assert_eq!(
+        store.lease("pr").await.unwrap().unwrap().reserve_mib,
+        Some(8512)
+    );
+    assert_eq!(
+        store.lease("shared").await.unwrap().unwrap().reserve_mib,
+        Some(9984)
+    );
+    set_jobs(&h, vec![queued(2, "main")]);
+    h.tick().await;
+    assert_eq!(main_mint(&h.status().await), Some(10_048));
+    assert_eq!(store.lease("pr").await.unwrap().unwrap().reserve_mib, None);
+    assert_eq!(
+        store.lease("shared").await.unwrap().unwrap().reserve_mib,
+        Some(10_048)
+    );
+}
+
+#[tokio::test]
 async fn learned_jobs_pack_more_runners_and_each_lease_follows_its_job() {
     let (h, token) = fleet(json!({}), "lint").await;
     set_jobs(&h, (1..=4).map(|id| queued(id, "lint")).collect());
@@ -790,6 +846,63 @@ async fn a_job_only_a_labelled_runner_can_take_holds_no_drone_for_plain_runners(
     let status = h.status().await;
     assert_eq!(status["reserved_for"], json!([]), "{}", status["unmet"]);
     assert_eq!(h.state().mints.len(), 3, "the lint job got a runner");
+}
+
+#[tokio::test]
+async fn a_labelled_runner_is_sized_only_for_jobs_whose_resource_labels_it_carries() {
+    let (h, token) = fleet(json!({}), "lint").await;
+    ran_at(&h, Some(WORKFLOW), "shard", 6, 16_000).await;
+    // Two running class-sized jobs leave 4 GiB: enough for lint at its
+    // declared 3 GiB floor, not enough for the shard even with fit slack.
+    set_jobs(&h, vec![queued(11, "busy"), queued(12, "busy")]);
+    h.tick().await;
+    let busy = h.leases(&token, &[]).await;
+    assert_eq!(busy.len(), 2);
+    let mut ids: Vec<&str> = busy
+        .iter()
+        .map(|l| l["lease_id"].as_str().unwrap())
+        .collect();
+    beat(&h, &token, &ids).await;
+    let mut lint = queued(2, "lint");
+    lint["labels"] = json!(["borg-ci-medium", "borg-mem-3g", "borg-disk-20g"]);
+    let mut shard = queued(1, "shard");
+    for labels in [
+        json!(["borg-ci-medium"]),
+        json!(["borg-ci-medium", "BORG-DISK-20G"]),
+        lint["labels"].clone(),
+        json!(["borg-ci-medium", "borg-mem-3g", "borg-disk-21g"]),
+    ] {
+        shard["labels"] = labels;
+        set_jobs(
+            &h,
+            vec![
+                running(11, "busy", &busy[0], &h),
+                running(12, "busy", &busy[1], &h),
+                shard.clone(),
+                lint.clone(),
+            ],
+        );
+        h.tick().await;
+        if shard["labels"][2] != "borg-disk-21g" {
+            assert_eq!(h.state().mints.len(), 2, "eligible shard: {shard}");
+        }
+    }
+    let grants = h.leases(&token, &ids).await;
+    assert_eq!(grants.len(), 1, "only lint fits: {grants:?}");
+    let labels = grants[0]["labels"].as_array().unwrap();
+    assert!(labels.contains(&json!("borg-disk-20g")));
+    assert!(labels.contains(&json!("borg-mem-3g")));
+    assert!(!labels.contains(&json!("borg-disk-21g")));
+    assert_eq!(grants[0]["reserve_mem_mib"], 3 << 10);
+
+    // The incompatible shard cannot inflate the pending lease next tick.
+    let id = grants[0]["lease_id"].as_str().unwrap();
+    ids.push(id);
+    h.tick().await;
+    assert_eq!(
+        reserve_of(&beat(&h, &token, &ids).await, id),
+        Some(Some(3 << 10))
+    );
 }
 
 #[tokio::test]

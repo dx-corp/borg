@@ -824,9 +824,15 @@ impl Queen {
         let schedulable_slots = self.class_slots(&drones);
         // Size leases by their jobs before anything counts their room.
         let job_memory = self
-            .size_leases(now_ts, &mut active, &observed, &jobs, &drones)
+            .size_leases(
+                now_ts,
+                &mut active,
+                &observed,
+                &jobs,
+                &drones,
+                &mut pinned_groups,
+            )
             .await;
-        pinned::size_labelled(&mut pinned_groups, &job_memory.applied_labelled());
         if let Err(e) = self.advance_units(now_ts, &fresh_names).await {
             tracing::warn!("unit pass failed: {e}");
         }
@@ -867,10 +873,15 @@ impl Queen {
             &deploy_pool_labels,
             Scope::Deploy,
         );
-        let (mut deploy_grants, mut deploy_decisions, mut pinned_unmet, mut pinned_promote) =
-            pinned::place(&deploy_pinned, &mut runner_input, &[], |j| {
-                self.summarize(j, now)
-            });
+        let (
+            mut deploy_grants,
+            mut deploy_decisions,
+            mut pinned_unmet,
+            mut pinned_promote,
+            deploy_credits,
+        ) = pinned::place(&deploy_pinned, &mut runner_input, &[], |j| {
+            self.summarize(j, now)
+        });
         // Held, as `pinned::place` holds them: room taken, never cover for
         // class demand.
         let pinned_deploy_held: Vec<ActiveLease> = deploy_grants
@@ -889,6 +900,7 @@ impl Queen {
             // the unit share, then let the ordinary allocator fill the rest.
             // Pressure still comes from the full runner queue after the usual
             // pending/standby coverage, including shared PR runners for Main.
+            pinned::hold_pending(&mut runner_input, &deploy_credits);
             let mut deploy = allocate_scope(&runner_input, Scope::Deploy);
             let mut held = placement_leases.clone();
             let deploy_leases: Vec<ActiveLease> = deploy
@@ -929,7 +941,7 @@ impl Queen {
                 .leases
                 .extend(pinned_deploy_held.iter().cloned());
         }
-        let (mut pinned_grants, mut pinned_decisions, more_unmet, more_promote) =
+        let (mut pinned_grants, mut pinned_decisions, more_unmet, more_promote, credits) =
             pinned::place(&pinned_groups, &mut runner_input, &unit_reserved, |j| {
                 self.summarize(j, now)
             });
@@ -941,6 +953,8 @@ impl Queen {
             now,
             (Scope::Main, pinned::HOLD_AFTER_SECS),
         ));
+        pinned::hold_pending(&mut runner_input, &deploy_credits);
+        pinned::hold_pending(&mut runner_input, &credits);
         let mut allocation = allocate_reserved(&runner_input, &unit_reserved);
         let runner_grants = allocation.grants.clone();
         if let Some(f) = &self.cfg.pr_fairness {

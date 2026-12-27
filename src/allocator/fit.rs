@@ -60,6 +60,16 @@ pub struct MintFit {
     pub steps: Vec<FitStep>,
 }
 
+impl MintFit {
+    pub(crate) fn pr_only_floor(&self) -> u64 {
+        self.steps
+            .iter()
+            .map(|s| s.need_mib)
+            .max()
+            .map_or(self.floor_mib, |need| self.floor_mib.min(need))
+    }
+}
+
 /// Per `(class, scope)`: the jobs its grants are sized for. A key missing
 /// here is sized by [`MintMem`](super::MintMem) as before.
 pub type MintFits = BTreeMap<(Class, Scope), MintFit>;
@@ -67,11 +77,22 @@ pub type MintFits = BTreeMap<(Class, Scope), MintFit>;
 #[derive(Clone, Copy)]
 struct PendingJob {
     need_mib: u64,
+    pr_only_need_mib: u64,
     step_index: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PendingRunner {
+    held: u64,
+    lease_index: Option<usize>, // Standbys promote separately and never spend a pending lease.
+    pr_only: bool,
 }
 
 /// Jobs already covered by pending runners or deploy standbys that can run them.
 pub(super) struct PendingCoverage {
+    credited: Vec<usize>,
+    counted: BTreeMap<(Class, Scope), Vec<PendingRunner>>,
+    pr_only: BTreeMap<Class, Vec<PendingRunner>>,
     exact_classes: BTreeSet<Class>,
     covered: BTreeMap<(Class, Scope), u32>,
     standby_covered: BTreeMap<(Class, Scope), u32>,
@@ -108,6 +129,7 @@ impl PendingCoverage {
                 for &(key, count) in &keys {
                     let fit = &input.mint_fit[&key];
                     let cover = input.mint_spec(key.0, key.1).mem_mib.max(1);
+                    let pr_only_floor = fit.pr_only_floor();
                     jobs.insert(
                         key,
                         fit.steps
@@ -115,6 +137,11 @@ impl PendingCoverage {
                             .enumerate()
                             .map(|(step_index, step)| PendingJob {
                                 need_mib: step.need_mib.max(fit.floor_mib).min(cover).max(1),
+                                pr_only_need_mib: step
+                                    .need_mib
+                                    .max(pr_only_floor)
+                                    .min(cover)
+                                    .max(1),
                                 step_index,
                             })
                             .take(count as usize)
@@ -124,23 +151,27 @@ impl PendingCoverage {
             }
         }
 
-        let mut pending: BTreeMap<(Class, Scope), Vec<u64>> = BTreeMap::new();
-        let mut pr_only: BTreeMap<Class, Vec<u64>> = BTreeMap::new();
+        let mut pending: BTreeMap<(Class, Scope), Vec<PendingRunner>> = BTreeMap::new();
+        let mut pr_only: BTreeMap<Class, Vec<PendingRunner>> = BTreeMap::new();
         let mut shared_pr = BTreeMap::new();
-        for lease in input
+        for (index, lease) in input
             .leases
             .iter()
-            .filter(|l| l.state == LeaseState::Pending)
+            .enumerate()
+            .filter(|(_, l)| l.state == LeaseState::Pending)
         {
             let Some(host) = free.get(lease.drone_id.as_str()) else {
                 continue;
             };
+            let runner = PendingRunner {
+                held: lease.mem_on(&input.classes),
+                lease_index: Some(index),
+                pr_only: lease.scope == Scope::Pr
+                    && !host.drone.trust.pr_runner_carries_main_label(),
+            };
             if lease.scope == Scope::Pr {
-                if !host.drone.trust.pr_runner_carries_main_label() {
-                    pr_only
-                        .entry(lease.class)
-                        .or_default()
-                        .push(lease.mem_on(&input.classes));
+                if runner.pr_only {
+                    pr_only.entry(lease.class).or_default().push(runner);
                     continue;
                 }
                 *shared_pr.entry(lease.class).or_default() += 1;
@@ -148,17 +179,21 @@ impl PendingCoverage {
             pending
                 .entry((lease.class, lease.scope))
                 .or_default()
-                .push(lease.mem_on(&input.classes));
+                .push(runner);
         }
         for capacities in pending.values_mut() {
             capacities.sort_unstable();
         }
-        let mut standby_mem: BTreeMap<Class, Vec<u64>> = BTreeMap::new();
+        let mut standby_mem: BTreeMap<Class, Vec<PendingRunner>> = BTreeMap::new();
         for lease in standbys {
             standby_mem
                 .entry(lease.class)
                 .or_default()
-                .push(lease.mem_on(&input.classes));
+                .push(PendingRunner {
+                    held: lease.mem_on(&input.classes),
+                    lease_index: None,
+                    pr_only: false,
+                });
         }
         for capacities in standby_mem.values_mut() {
             capacities.sort_unstable();
@@ -168,6 +203,7 @@ impl PendingCoverage {
         let mut covered = BTreeMap::new();
         let mut standby_covered = BTreeMap::new();
         let mut pr_for_main = BTreeMap::new();
+        let mut credited = Vec::new();
         for &class in &exact_classes {
             assign_pending_jobs(
                 class,
@@ -176,6 +212,7 @@ impl PendingCoverage {
                 &mut jobs,
                 &mut removed,
                 &mut covered,
+                &mut credited,
             );
             let (from_pr, mut pr_left) = assign_pending_jobs(
                 class,
@@ -184,6 +221,7 @@ impl PendingCoverage {
                 &mut jobs,
                 &mut removed,
                 &mut covered,
+                &mut credited,
             );
             pr_for_main.insert(class, from_pr);
             if let Some(restricted) = pr_only.remove(&class) {
@@ -197,6 +235,7 @@ impl PendingCoverage {
                 &mut jobs,
                 &mut removed,
                 &mut covered,
+                &mut credited,
             );
             assign_pending_jobs(
                 class,
@@ -205,6 +244,7 @@ impl PendingCoverage {
                 &mut jobs,
                 &mut removed,
                 &mut covered,
+                &mut credited,
             );
             let (from_standby, _) = assign_pending_jobs(
                 class,
@@ -213,6 +253,7 @@ impl PendingCoverage {
                 &mut jobs,
                 &mut removed,
                 &mut standby_covered,
+                &mut credited,
             );
             standby_covered.insert((class, Scope::Deploy), from_standby);
         }
@@ -261,12 +302,51 @@ impl PendingCoverage {
         }
 
         Self {
+            credited,
+            counted: pending,
+            pr_only,
             exact_classes,
             covered,
             standby_covered,
             shared_pr,
             pr_for_main,
             remaining,
+        }
+    }
+
+    // Without an exact ladder, runner_need decides how many pending
+    // runners cover each queue. Leave any surplus for later groups.
+    pub(super) fn credit_count(&mut self, class: Class, scope: Scope, count: u32) {
+        if let Some(runners) = self.counted.get(&(class, scope)) {
+            self.credited.extend(
+                runners
+                    .iter()
+                    .take(count as usize)
+                    .filter_map(|r| r.lease_index),
+            );
+        }
+    }
+
+    pub(super) fn credit_pr_count(&mut self, class: Class, for_main: u32, for_pr: u32) {
+        let key = (class, Scope::Pr);
+        let mut shared = self.counted.remove(&key).unwrap_or_default();
+        // Main can use only shared runners. For PR, spend the smallest
+        // remaining capacities first, preferring PR-only on ties.
+        self.credited.extend(
+            shared
+                .drain(..for_main as usize)
+                .filter_map(|r| r.lease_index),
+        );
+        if for_pr > 0 {
+            let mut candidates = self.pr_only.remove(&class).unwrap_or_default();
+            candidates.extend(shared);
+            candidates.sort_by_key(|r| r.held);
+            self.credited.extend(
+                candidates
+                    .iter()
+                    .take(for_pr as usize)
+                    .filter_map(|r| r.lease_index),
+            );
         }
     }
 
@@ -289,34 +369,40 @@ impl PendingCoverage {
         self.pr_for_main.get(&class).copied().unwrap_or(0)
     }
 
-    pub(super) fn into_remaining(self) -> MintFits {
-        self.remaining
+    pub(super) fn into_parts(self) -> (MintFits, Vec<usize>) {
+        (self.remaining, self.credited)
     }
 }
 
 fn assign_pending_jobs(
     class: Class,
     scope: Scope,
-    pending: Vec<u64>,
+    pending: Vec<PendingRunner>,
     jobs: &mut BTreeMap<(Class, Scope), Vec<PendingJob>>,
     removed: &mut BTreeMap<(Class, Scope), BTreeSet<usize>>,
     covered: &mut BTreeMap<(Class, Scope), u32>,
-) -> (u32, Vec<u64>) {
+    credited: &mut Vec<usize>,
+) -> (u32, Vec<PendingRunner>) {
     let key = (class, scope);
     let mut count = 0;
     let mut leftover = Vec::new();
-    for held in pending {
+    for runner in pending {
         let Some(queue) = jobs.get_mut(&key) else {
-            leftover.push(held);
+            leftover.push(runner);
             continue;
         };
-        let Some(index) = queue
-            .iter()
-            .position(|job| job.need_mib <= held.saturating_add(crate::jobmem::MISPAIR_SLACK_MIB))
-        else {
-            leftover.push(held);
+        let Some(index) = queue.iter().position(|job| {
+            let need = if runner.pr_only {
+                job.pr_only_need_mib
+            } else {
+                job.need_mib
+            };
+            need <= runner.held.saturating_add(crate::jobmem::MISPAIR_SLACK_MIB)
+        }) else {
+            leftover.push(runner);
             continue;
         };
+        credited.extend(runner.lease_index);
         removed
             .entry(key)
             .or_default()

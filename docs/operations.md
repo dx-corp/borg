@@ -1385,6 +1385,11 @@ an active run, and the unfiltered page covers only the newest hundred runs.
 So a run polled with a job not yet completed is polled again on the next tick
 whether or not a listing returns it, until its jobs are all completed or
 GitHub refuses the read with a non-transient error.
+If a listed run's first jobs read fails transiently, the queen keeps up to
+four such run IDs per repository (lowest IDs first) for the next completed scan.
+An omitted run gets one retry, not a queue entry: only jobs returned by
+GitHub count. A second failure while omitted drops the ID. An aborted scan,
+quota cooldown or reuse of a low-quota snapshot does not consume the retry.
 
 `/status` `deploy_coverage` lists the fresh, accepting drones whose trust
 admits deploy jobs (`live_drones`). Deploy jobs run nowhere else, so with
