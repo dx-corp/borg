@@ -300,6 +300,71 @@ fn pending_runners_cover_mixed_fit_jobs_without_overminting() {
     assert!(a.unmet.is_empty(), "{a:?}");
 }
 
+fn pending_pr_input(fit_aware: bool) -> AllocatorInput {
+    let class = Class::Medium;
+    let mut i = input(
+        &[(class, Scope::Main, 1), (class, Scope::Pr, 1)],
+        vec![
+            host("idle"),
+            DroneState {
+                trust: Trust::PrOnly,
+                ..host("pr")
+            },
+        ],
+    );
+    i.leases
+        .push(lease("pr", class, Scope::Pr, LeaseState::Pending));
+    if fit_aware {
+        for scope in [Scope::Main, Scope::Pr] {
+            i.mint_fit.insert(
+                (class, scope),
+                MintFit {
+                    floor_mib: 4096,
+                    steps: vec![step("medium", 6144, 60)],
+                },
+            );
+        }
+    }
+    i
+}
+
+#[test]
+fn pending_pr_only_leaves_main_uncovered_by_count() {
+    let a = allocate(&pending_pr_input(false));
+    assert_eq!(a.grants.len(), 1, "{a:?}");
+    assert_eq!(a.grants[0].scope, Scope::Main);
+    assert_eq!(a.grants[0].drone_id, "idle");
+}
+
+#[test]
+fn pending_pr_only_leaves_main_fit_step_uncovered() {
+    let a = allocate(&pending_pr_input(true));
+    assert_eq!(a.grants.len(), 1, "{a:?}");
+    assert_eq!(a.grants[0].scope, Scope::Main);
+    assert_eq!(a.grants[0].drone_id, "idle");
+    assert_eq!(a.grants[0].mem_mib, 6144);
+}
+
+#[test]
+fn pending_pr_only_cannot_fill_a_main_warm_floor() {
+    for fit_aware in [false, true] {
+        let class = Class::Medium;
+        let mut i = pending_pr_input(fit_aware);
+        // The shared runner covers main, leaving the PR-only runner for PR.
+        i.leases
+            .push(lease("idle", class, Scope::Pr, LeaseState::Pending));
+        assert!(allocate(&i).grants.is_empty());
+        i.warm_floors.push(WarmFloor {
+            class,
+            scope: Scope::Main,
+            count: 2,
+        });
+        let a = allocate(&i);
+        assert_eq!(a.grants.len(), 1, "{a:?}");
+        assert_eq!(a.grants[0].scope, Scope::Main);
+    }
+}
+
 #[test]
 fn a_small_pr_runner_covers_small_pr_work_but_not_a_large_main_job() {
     let mut i = AllocatorInput {

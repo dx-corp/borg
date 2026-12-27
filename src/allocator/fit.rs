@@ -75,6 +75,7 @@ pub(super) struct PendingCoverage {
     exact_classes: BTreeSet<Class>,
     covered: BTreeMap<(Class, Scope), u32>,
     standby_covered: BTreeMap<(Class, Scope), u32>,
+    pub(super) shared_pr: BTreeMap<Class, u32>,
     pr_for_main: BTreeMap<Class, u32>,
     remaining: MintFits,
 }
@@ -82,7 +83,7 @@ pub(super) struct PendingCoverage {
 impl PendingCoverage {
     pub(super) fn new(
         input: &AllocatorInput,
-        known: impl Fn(&str) -> bool,
+        free: &BTreeMap<&str, super::Free<'_>>,
         standbys: &[&ActiveLease],
     ) -> Self {
         let queued = super::sum_counts(input.demand.iter().map(|d| (d.class, d.scope, d.count)));
@@ -124,11 +125,26 @@ impl PendingCoverage {
         }
 
         let mut pending: BTreeMap<(Class, Scope), Vec<u64>> = BTreeMap::new();
+        let mut pr_only: BTreeMap<Class, Vec<u64>> = BTreeMap::new();
+        let mut shared_pr = BTreeMap::new();
         for lease in input
             .leases
             .iter()
-            .filter(|l| l.state == LeaseState::Pending && known(&l.drone_id))
+            .filter(|l| l.state == LeaseState::Pending)
         {
+            let Some(host) = free.get(lease.drone_id.as_str()) else {
+                continue;
+            };
+            if lease.scope == Scope::Pr {
+                if !host.drone.trust.pr_runner_carries_main_label() {
+                    pr_only
+                        .entry(lease.class)
+                        .or_default()
+                        .push(lease.mem_on(&input.classes));
+                    continue;
+                }
+                *shared_pr.entry(lease.class).or_default() += 1;
+            }
             pending
                 .entry((lease.class, lease.scope))
                 .or_default()
@@ -161,7 +177,7 @@ impl PendingCoverage {
                 &mut removed,
                 &mut covered,
             );
-            let (from_pr, pr_left) = assign_pending_jobs(
+            let (from_pr, mut pr_left) = assign_pending_jobs(
                 class,
                 Scope::Main,
                 pending.remove(&(class, Scope::Pr)).unwrap_or_default(),
@@ -170,6 +186,10 @@ impl PendingCoverage {
                 &mut covered,
             );
             pr_for_main.insert(class, from_pr);
+            if let Some(restricted) = pr_only.remove(&class) {
+                pr_left.extend(restricted);
+                pr_left.sort_unstable();
+            }
             assign_pending_jobs(
                 class,
                 Scope::Pr,
@@ -215,7 +235,7 @@ impl PendingCoverage {
             .iter()
             .filter(|l| {
                 l.state == LeaseState::Pending
-                    && known(&l.drone_id)
+                    && free.contains_key(l.drone_id.as_str())
                     && !exact_classes.contains(&l.class)
             })
             .collect();
@@ -244,6 +264,7 @@ impl PendingCoverage {
             exact_classes,
             covered,
             standby_covered,
+            shared_pr,
             pr_for_main,
             remaining,
         }

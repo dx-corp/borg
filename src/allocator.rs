@@ -2362,7 +2362,7 @@ fn runner_need(
         }
     }
     let standby = sum_counts(startable_standbys.iter().map(|l| (l.class, l.scope, 1)));
-    let coverage = PendingCoverage::new(input, |id| free.contains_key(id), &startable_standbys);
+    let coverage = PendingCoverage::new(input, free, &startable_standbys);
     let get = |m: &Counts, c, s| m.get(&(c, s)).copied().unwrap_or(0);
     let mut promote: Vec<Promotion> = Vec::new();
 
@@ -2400,13 +2400,14 @@ fn runner_need(
 
         let pending_main = get(&pending, class, Scope::Main);
         let pending_pr = get(&pending, class, Scope::Pr);
+        let shared_pr = coverage.shared_pr.get(&class).copied().unwrap_or(0);
         let (main_need, pr_need) = if coverage.fit_aware(class) {
             let main_queue = get(&queued, class, Scope::Main);
             let main_floor = get(&floors, class, Scope::Main);
             let from_pr_jobs = coverage.pr_for_main(class);
             let pr_for_floor = main_floor
                 .saturating_sub(pending_main.saturating_add(from_pr_jobs))
-                .min(pending_pr.saturating_sub(from_pr_jobs));
+                .min(shared_pr.saturating_sub(from_pr_jobs));
             let pr_for_main = from_pr_jobs.saturating_add(pr_for_floor);
             let main_need = main_queue
                 .saturating_sub(coverage.covered(class, Scope::Main))
@@ -2418,10 +2419,10 @@ fn runner_need(
             (main_need, pr_need)
         } else {
             // Main demand uses main-only pending runners first, then spare
-            // pull-request runners (they carry the bare label too).
+            // pull-request runners that also carry the bare label.
             let main_total = get(&queued, class, Scope::Main).max(get(&floors, class, Scope::Main));
             let after_main_pending = main_total.saturating_sub(pending_main);
-            let from_pr_pending = after_main_pending.min(pending_pr);
+            let from_pr_pending = after_main_pending.min(shared_pr);
             let main_need = after_main_pending - from_pr_pending;
             let pending_pr_left = pending_pr - from_pr_pending;
             let pr_total = get(&queued, class, Scope::Pr).max(get(&floors, class, Scope::Pr));
