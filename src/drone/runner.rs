@@ -26,6 +26,7 @@ use crate::drone::memlimit::LeaseCgroup;
 use crate::secret::Secret;
 
 const RSS_SAMPLE_EVERY: Duration = Duration::from_secs(2);
+const DISK_SAMPLE_EVERY: Duration = Duration::from_secs(30);
 
 /// The lease's private HOME, a child of the lease directory (removed with it).
 pub(crate) const LEASE_HOME: &str = "_home";
@@ -85,7 +86,12 @@ pub struct RunSpec<'a> {
 pub struct RunOutcome {
     pub exit_code: i32,
     pub duration_secs: u64,
+    /// Highest sampled job RSS or cgroup working set, MiB.
     pub peak_rss_mib: Option<u64>,
+    /// Highest sampled allocation in the lease's `_work`, home and `_diag`.
+    pub peak_work_disk_mib: Option<u64>,
+    /// Highest sampled allocation in this runner slot's retained cache paths.
+    pub peak_cache_slot_disk_mib: Option<u64>,
     pub timed_out: bool,
     pub aborted: bool,
     /// The queen preempted the lease; the runner was interrupted.
@@ -94,8 +100,99 @@ pub struct RunOutcome {
     pub oom_killed: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct DiskSample {
+    work_mib: Option<u64>,
+    cache_slot_mib: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DiskPeaks(DiskSample);
+
+impl DiskPeaks {
+    fn observe(&mut self, sample: DiskSample) {
+        if let Some(next) = sample.work_mib {
+            self.0.work_mib = Some(self.0.work_mib.unwrap_or_default().max(next));
+        }
+        if let Some(next) = sample.cache_slot_mib {
+            self.0.cache_slot_mib = Some(self.0.cache_slot_mib.unwrap_or_default().max(next));
+        }
+    }
+}
+
+async fn disk_usage_peaks(
+    lease_dir: PathBuf,
+    cache_root: PathBuf,
+    exec: Arc<dyn Exec>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> DiskPeaks {
+    let mut interval = tokio::time::interval(DISK_SAMPLE_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut peaks = DiskPeaks::default();
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+        if *stop.borrow() {
+            break;
+        }
+        peaks.observe(
+            sample_disk_usage(lease_dir.clone(), cache_root.clone(), Arc::clone(&exec)).await,
+        );
+    }
+    peaks.observe(sample_disk_usage(lease_dir, cache_root, exec).await);
+    peaks
+}
+
+async fn sample_disk_usage(
+    lease_dir: PathBuf,
+    cache_root: PathBuf,
+    exec: Arc<dyn Exec>,
+) -> DiskSample {
+    tokio::task::spawn_blocking(move || {
+        let work_roots = ["_work", LEASE_HOME, "_diag"].map(|name| lease_dir.join(name));
+        let key = crate::drone::reclaim::cache_slot_key_for_lease(&lease_dir);
+        let cache_roots = crate::drone::reclaim::cache_slot_paths(&cache_root, &key);
+        DiskSample {
+            work_mib: allocated_mib(exec.as_ref(), &work_roots),
+            cache_slot_mib: allocated_mib(exec.as_ref(), &cache_roots),
+        }
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn allocated_mib(exec: &dyn Exec, roots: &[PathBuf]) -> Option<u64> {
+    let mut paths = Vec::new();
+    for root in roots {
+        match fs::symlink_metadata(root) {
+            Ok(_) => paths.push(root.to_string_lossy().into_owned()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let mut args = vec!["-skx".to_owned()];
+    args.extend(paths);
+    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = exec.run("du", &refs).ok().filter(|output| output.success)?;
+    let kib = output.stdout.lines().try_fold(0u64, |sum, line| {
+        let size = line.split_whitespace().next()?.parse::<u64>().ok()?;
+        Some(sum.saturating_add(size))
+    })?;
+    Some(kib.div_ceil(1024))
+}
+
 /// Exit code reported when a job was killed (128 + SIGKILL).
-pub const KILLED_EXIT_CODE: i32 = 137;
+pub const KILLED_EXIT_CODE: i32 = crate::telemetry::KILLED_EXIT_CODE;
 
 /// Recreate `src` under `dst`: directories are created, files are hard-linked
 /// (falling back to a copy across filesystems or when links are refused),
@@ -199,7 +296,7 @@ fn kill_group(exec: &dyn Exec, pgid: u32) {
 /// Run the lease to completion, timeout or abort.
 pub async fn run_lease(
     spec: &RunSpec<'_>,
-    exec: &dyn Exec,
+    exec: Arc<dyn Exec>,
     fs_ops: Arc<dyn FsOps>,
     abort: tokio::sync::watch::Receiver<bool>,
     preempt: tokio::sync::watch::Receiver<bool>,
@@ -294,9 +391,16 @@ pub async fn run_lease(
         // is killed through `exec` instead.
         .kill_on_drop(spec.job_user.is_none());
     let mut child = spawn_retrying(&mut command).await?;
+    let (disk_stop, disk_stop_rx) = tokio::sync::watch::channel(false);
+    let disk_task = tokio::spawn(disk_usage_peaks(
+        lease_dir.clone(),
+        spec.cache_root.to_owned(),
+        Arc::clone(&exec),
+        disk_stop_rx,
+    ));
     let mut outcome = supervise(
         &mut child,
-        exec,
+        exec.as_ref(),
         Limits {
             max_job: spec.max_job,
             preempt_grace: spec.preempt_grace,
@@ -307,6 +411,12 @@ pub async fn run_lease(
         preempt,
     )
     .await;
+    let _ = disk_stop.send(true);
+    let disk_peaks = disk_task.await.unwrap_or_default().0;
+    if let Ok(outcome) = &mut outcome {
+        outcome.peak_work_disk_mib = disk_peaks.work_mib;
+        outcome.peak_cache_slot_disk_mib = disk_peaks.cache_slot_mib;
+    }
     if let (Some(cgroup), Ok(o)) = (spec.cgroup, &mut outcome) {
         o.oom_killed = cgroup.oom_killed();
         if o.oom_killed {
@@ -402,6 +512,8 @@ pub(crate) async fn supervise(
         },
         duration_secs: started.elapsed().as_secs(),
         peak_rss_mib: (peak_kib > 0).then_some(peak_kib / 1024),
+        peak_work_disk_mib: None,
+        peak_cache_slot_disk_mib: None,
         timed_out,
         aborted,
         preempted,
@@ -415,6 +527,7 @@ mod tests {
 
     use super::*;
     use crate::drone::exec::SystemExec;
+    use crate::telemetry::JobOutcome;
 
     fn runner_with_script(dir: &Path, body: &str) -> PathBuf {
         let runner = dir.join("runner");
@@ -449,7 +562,7 @@ mod tests {
         let (_ptx, prx) = tokio::sync::watch::channel(false);
         let out = run_lease(
             &spec,
-            &SystemExec,
+            Arc::new(SystemExec),
             Arc::new(crate::drone::fsops::LocalFs),
             rx,
             prx,
@@ -464,7 +577,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (out, lease_dir) = run(
             dir.path(),
-            "echo \"$@\" > args.txt; printf '%s' \"$ACTIONS_RUNNER_INPUT_JITCONFIG\" > jit.txt; echo \"$BORG_LEASE_ID $BORG_DOCKER_PREFIX $COMPOSE_PROJECT_NAME $DISABLE_RUNNER_UPDATE\" > env.txt; pwd > cwd.txt; tr '\\0' ' ' < /proc/$$/cmdline > cmdline.txt 2>/dev/null || true",
+            "mkdir -p _work; printf x > _work/success; echo \"$@\" > args.txt; printf '%s' \"$ACTIONS_RUNNER_INPUT_JITCONFIG\" > jit.txt; echo \"$BORG_LEASE_ID $BORG_DOCKER_PREFIX $COMPOSE_PROJECT_NAME $DISABLE_RUNNER_UPDATE\" > env.txt; pwd > cwd.txt; tr '\\0' ' ' < /proc/$$/cmdline > cmdline.txt 2>/dev/null || true",
             Duration::from_secs(30),
         )
         .await;
@@ -472,6 +585,11 @@ mod tests {
             (out.exit_code, out.timed_out, out.aborted),
             (0, false, false)
         );
+        assert_eq!(
+            JobOutcome::from_result(out.exit_code, out.preempted),
+            JobOutcome::Success
+        );
+        assert!(out.peak_work_disk_mib.is_some());
         // The JIT config travels in the environment and never in argv.
         assert_eq!(
             fs::read_to_string(lease_dir.join("jit.txt")).unwrap(),
@@ -515,8 +633,18 @@ mod tests {
     #[tokio::test]
     async fn reports_the_runner_exit_code() {
         let dir = tempfile::tempdir().unwrap();
-        let (out, _) = run(dir.path(), "exit 7", Duration::from_secs(30)).await;
+        let (out, _) = run(
+            dir.path(),
+            "mkdir -p _work; printf x > _work/failure; exit 7",
+            Duration::from_secs(30),
+        )
+        .await;
         assert_eq!(out.exit_code, 7);
+        assert_eq!(
+            JobOutcome::from_result(out.exit_code, out.preempted),
+            JobOutcome::Failure
+        );
+        assert!(out.peak_work_disk_mib.is_some());
     }
 
     #[tokio::test]
@@ -524,12 +652,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (out, lease_dir) = run(
             dir.path(),
-            "sleep 300 &\necho $! > child.pid\nwait",
+            "mkdir -p _work; printf x > _work/killed; sleep 300 &\necho $! > child.pid\nwait",
             Duration::from_millis(500),
         )
         .await;
         assert!(out.timed_out);
         assert_eq!(out.exit_code, KILLED_EXIT_CODE);
+        assert_eq!(
+            JobOutcome::from_result(out.exit_code, out.preempted),
+            JobOutcome::Killed
+        );
+        assert!(out.peak_work_disk_mib.is_some());
         let pid = fs::read_to_string(lease_dir.join("child.pid"))
             .unwrap()
             .trim()
@@ -543,6 +676,78 @@ mod tests {
             !alive || cfg!(not(target_os = "linux")),
             "background child {pid} survived"
         );
+    }
+
+    #[tokio::test]
+    async fn disk_measurement_counts_the_lease_and_its_cache_slot_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_root = dir.path().join("work");
+        let lease_dir = work_root.join("slot-0");
+        let work_file = lease_dir.join("_work/checkout/output");
+        fs::create_dir_all(work_file.parent().unwrap()).unwrap();
+        fs::write(&work_file, vec![b'w'; 1 << 20]).unwrap();
+
+        let cache_root = dir.path().join("cache");
+        let slot_key = crate::drone::reclaim::cache_slot_key(&work_root, 0);
+        let slot_file = cache_root
+            .join("mono-ci/slots")
+            .join(slot_key)
+            .join("cargo-target/output");
+        fs::create_dir_all(slot_file.parent().unwrap()).unwrap();
+        fs::write(&slot_file, vec![b'c'; 1 << 20]).unwrap();
+
+        let other_file = cache_root.join("mono-ci/slots/another-slot/cargo-target/output");
+        fs::create_dir_all(other_file.parent().unwrap()).unwrap();
+        fs::write(&other_file, vec![b'o'; 8 << 20]).unwrap();
+
+        let sample = sample_disk_usage(lease_dir, cache_root, Arc::new(SystemExec)).await;
+        assert!(sample.work_mib.is_some_and(|mib| mib >= 1));
+        assert!(
+            sample
+                .cache_slot_mib
+                .is_some_and(|mib| (1..8).contains(&mib))
+        );
+    }
+
+    #[test]
+    fn disk_measurement_runs_as_the_job_user() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingExec(Mutex<Vec<(String, Vec<String>)>>);
+
+        impl Exec for RecordingExec {
+            fn run(&self, program: &str, args: &[&str]) -> io::Result<crate::drone::exec::Output> {
+                self.0.lock().unwrap().push((
+                    program.to_owned(),
+                    args.iter().map(|arg| (*arg).to_owned()).collect(),
+                ));
+                Ok(crate::drone::exec::Output {
+                    success: true,
+                    stdout: "2048 /private/work/_work\n".to_owned(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Arc::new(RecordingExec::default());
+        let job_exec = crate::drone::jobuser::JobExec::new(
+            base.clone(),
+            JobUser {
+                name: "borg-job".into(),
+                home: dir.path().join("home"),
+                priv_bin: "setpriv".into(),
+                groups: None,
+            },
+        );
+        assert_eq!(allocated_mib(&job_exec, &[dir.path().to_owned()]), Some(2));
+        let expected_path = dir.path().to_string_lossy().into_owned();
+        let calls = base.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "setpriv");
+        assert_eq!(calls[0].1.last(), Some(&expected_path));
+        assert!(calls[0].1.iter().any(|arg| arg == "du"));
+        assert!(calls[0].1.iter().any(|arg| arg == "-skx"));
     }
 
     #[tokio::test]
@@ -576,7 +781,7 @@ mod tests {
         });
         let out = run_lease(
             &spec,
-            &SystemExec,
+            Arc::new(SystemExec),
             Arc::new(crate::drone::fsops::LocalFs),
             rx,
             prx,
@@ -620,7 +825,7 @@ mod tests {
         let started = Instant::now();
         let out = run_lease(
             &spec,
-            &SystemExec,
+            Arc::new(SystemExec),
             Arc::new(crate::drone::fsops::LocalFs),
             rx,
             prx,
@@ -658,7 +863,7 @@ mod tests {
         assert!(
             run_lease(
                 &spec,
-                &SystemExec,
+                Arc::new(SystemExec),
                 Arc::new(crate::drone::fsops::LocalFs),
                 rx,
                 prx
@@ -764,7 +969,7 @@ mod tests {
         };
         let out = run_lease(
             &spec,
-            &SystemExec,
+            Arc::new(SystemExec),
             Arc::new(crate::drone::fsops::LocalFs),
             rx,
             prx,

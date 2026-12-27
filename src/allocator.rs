@@ -475,6 +475,12 @@ pub struct ActiveLease {
     /// runner minted with that label is handed a job that asks for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_floor_mib: Option<u64>,
+    /// The class labels of a pending runner minted for pinned deploy jobs
+    /// alone, which ordinary work of its class cannot take. Such a lease is
+    /// `Held`, so it covers no class demand; `pinned::place` counts it for
+    /// the jobs that ask for one of these labels. Empty for any other lease.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_labels: Vec<String>,
 }
 
 impl ActiveLease {
@@ -488,6 +494,7 @@ impl ActiveLease {
             disk_mib: None,
             mem_mib: None,
             mem_floor_mib: None,
+            own_labels: Vec::new(),
         }
     }
 
@@ -502,6 +509,7 @@ impl ActiveLease {
             disk_mib: crate::classes::disk_labels_mib(&g.labels),
             mem_mib: Some(g.mem_mib),
             mem_floor_mib: crate::classes::mem_labels_mib(&g.labels),
+            own_labels: Vec::new(),
         }
     }
 
@@ -1826,6 +1834,7 @@ pub(crate) fn idle_by_scope_with_filter(
 }
 
 type Counts = BTreeMap<(Class, Scope), u32>;
+type ScopeClassCounts = BTreeMap<(Scope, Class), u32>;
 
 fn sum_counts<I: IntoIterator<Item = (Class, Scope, u32)>>(items: I) -> Counts {
     let mut map = BTreeMap::new();
@@ -2322,7 +2331,7 @@ fn share_with_pr(
 fn runner_need(
     input: &AllocatorInput,
     free: &BTreeMap<&str, Free<'_>>,
-) -> (BTreeMap<(Scope, Class), u32>, Vec<Promotion>, Counts) {
+) -> (ScopeClassCounts, Vec<Promotion>, Counts, PendingCoverage) {
     let queued = sum_counts(input.demand.iter().map(|d| (d.class, d.scope, d.count)));
     let floors = sum_counts(
         input
@@ -2338,71 +2347,93 @@ fn runner_need(
             .map(|l| (l.class, l.scope, 1)),
     );
     let mut standby_starts = StandbyStarts::new(&input.leases);
-    let standby = sum_counts(
-        input
-            .leases
-            .iter()
-            // A standby counts only on a drone that may start it: one that is
-            // not accepting (draining, out of disk, in its host-lost
-            // cool-down) or that blocks the standby's class (below the
-            // class's disk floor) is not handed it, so it must not cover
-            // demand. Neither does one its drone's class cap has no room to
-            // start. It still holds its room.
-            .filter(|l| {
-                l.state == LeaseState::Standby
-                    && free.get(l.drone_id.as_str()).is_some_and(|f| {
-                        f.drone.accepting
-                            && !f.drone.blocked_classes.contains(&l.class)
-                            && standby_starts.take(f.drone, l.class)
-                    })
-            })
-            .map(|l| (l.class, l.scope, 1)),
-    );
+    let mut startable_standbys = Vec::new();
+    for lease in input
+        .leases
+        .iter()
+        .filter(|l| l.state == LeaseState::Standby && l.scope == Scope::Deploy)
+    {
+        if free.get(lease.drone_id.as_str()).is_some_and(|f| {
+            f.drone.accepting
+                && !f.drone.blocked_classes.contains(&lease.class)
+                && standby_starts.take(f.drone, lease.class)
+        }) {
+            startable_standbys.push(lease);
+        }
+    }
+    let standby = sum_counts(startable_standbys.iter().map(|l| (l.class, l.scope, 1)));
+    let coverage = PendingCoverage::new(input, |id| free.contains_key(id), &startable_standbys);
     let get = |m: &Counts, c, s| m.get(&(c, s)).copied().unwrap_or(0);
     let mut promote: Vec<Promotion> = Vec::new();
 
     // How many runners each (scope, class) still has to mint.
-    let mut need: BTreeMap<(Scope, Class), u32> = BTreeMap::new();
+    let mut need: ScopeClassCounts = BTreeMap::new();
     for class in Class::ALL {
-        // Deploy demand is absorbed only by pending deploy runners, which in
-        // turn absorb nothing else.
-        let deploy_total =
-            get(&queued, class, Scope::Deploy).max(get(&floors, class, Scope::Deploy));
+        let deploy_queue = get(&queued, class, Scope::Deploy);
+        let deploy_floor = get(&floors, class, Scope::Deploy);
         let pending_deploy = get(&pending, class, Scope::Deploy);
-        // Queued deploy jobs that pending runners do not cover start standby
-        // runners before the queen mints anything.
         let standby_deploy = get(&standby, class, Scope::Deploy);
-        let promoted = get(&queued, class, Scope::Deploy)
-            .saturating_sub(pending_deploy)
-            .min(standby_deploy);
+        let (promoted, deploy_need) = if coverage.fit_aware(class) {
+            let pending_jobs = coverage.covered(class, Scope::Deploy);
+            let standby_jobs = coverage.standby_covered(class);
+            let promoted = deploy_queue.saturating_sub(pending_jobs).min(standby_jobs);
+            let need = deploy_queue
+                .saturating_sub(pending_jobs.saturating_add(standby_jobs))
+                .max(deploy_floor.saturating_sub(pending_deploy + standby_deploy));
+            (promoted, need)
+        } else {
+            let total = deploy_queue.max(deploy_floor);
+            let promoted = deploy_queue
+                .saturating_sub(pending_deploy)
+                .min(standby_deploy);
+            (
+                promoted,
+                total.saturating_sub(pending_deploy + standby_deploy),
+            )
+        };
         if promoted > 0 {
             promote.push(Promotion {
                 class,
                 count: promoted,
             });
         }
-        let deploy_need = deploy_total.saturating_sub(pending_deploy + standby_deploy);
 
         let pending_main = get(&pending, class, Scope::Main);
         let pending_pr = get(&pending, class, Scope::Pr);
-
-        // Main demand uses main-only pending runners first, then spare
-        // pull-request runners (they carry the bare label too).
-        let main_total = get(&queued, class, Scope::Main).max(get(&floors, class, Scope::Main));
-        let after_main_pending = main_total.saturating_sub(pending_main);
-        let from_pr_pending = after_main_pending.min(pending_pr);
-        let main_need = after_main_pending - from_pr_pending;
-        let pending_pr_left = pending_pr - from_pr_pending;
-
-        let pr_total = get(&queued, class, Scope::Pr).max(get(&floors, class, Scope::Pr));
-        let pr_need = pr_total.saturating_sub(pending_pr_left);
+        let (main_need, pr_need) = if coverage.fit_aware(class) {
+            let main_queue = get(&queued, class, Scope::Main);
+            let main_floor = get(&floors, class, Scope::Main);
+            let from_pr_jobs = coverage.pr_for_main(class);
+            let pr_for_floor = main_floor
+                .saturating_sub(pending_main.saturating_add(from_pr_jobs))
+                .min(pending_pr.saturating_sub(from_pr_jobs));
+            let pr_for_main = from_pr_jobs.saturating_add(pr_for_floor);
+            let main_need = main_queue
+                .saturating_sub(coverage.covered(class, Scope::Main))
+                .max(main_floor.saturating_sub(pending_main.saturating_add(pr_for_main)));
+            let pending_pr_left = pending_pr.saturating_sub(pr_for_main);
+            let pr_need = get(&queued, class, Scope::Pr)
+                .saturating_sub(coverage.covered(class, Scope::Pr))
+                .max(get(&floors, class, Scope::Pr).saturating_sub(pending_pr_left));
+            (main_need, pr_need)
+        } else {
+            // Main demand uses main-only pending runners first, then spare
+            // pull-request runners (they carry the bare label too).
+            let main_total = get(&queued, class, Scope::Main).max(get(&floors, class, Scope::Main));
+            let after_main_pending = main_total.saturating_sub(pending_main);
+            let from_pr_pending = after_main_pending.min(pending_pr);
+            let main_need = after_main_pending - from_pr_pending;
+            let pending_pr_left = pending_pr - from_pr_pending;
+            let pr_total = get(&queued, class, Scope::Pr).max(get(&floors, class, Scope::Pr));
+            (main_need, pr_total.saturating_sub(pending_pr_left))
+        };
 
         need.insert((Scope::Deploy, class), deploy_need);
         need.insert((Scope::Main, class), main_need);
         need.insert((Scope::Pr, class), pr_need);
     }
 
-    (need, promote, queued)
+    (need, promote, queued, coverage)
 }
 
 /// Queued demand runners still have to be minted for: the queue less what
@@ -2418,7 +2449,7 @@ pub(crate) fn uncovered_demand(input: &AllocatorInput, granted: &[ActiveLease]) 
         &input.classes,
         input.admission,
     );
-    let (need, _, queued) = runner_need(&input, &free);
+    let (need, _, queued, _) = runner_need(&input, &free);
     need.into_iter()
         .filter_map(|((scope, class), n)| {
             let count = n.min(queued.get(&(class, scope)).copied().unwrap_or(0));
@@ -2444,8 +2475,8 @@ fn allocate_inner(
         input.admission,
     );
 
-    let (mut need, mut promote, queued) = runner_need(input, &free);
-    let mut fit = FitLadders::new(input, |id| free.contains_key(id));
+    let (mut need, mut promote, queued, coverage) = runner_need(input, &free);
+    let mut fit = FitLadders::new(coverage.into_remaining());
     let get = |m: &Counts, c, s| m.get(&(c, s)).copied().unwrap_or(0);
     let mut initial_need = need.clone();
     let pressure_backlog =
@@ -2521,7 +2552,7 @@ fn allocate_inner(
         promote,
         ..Allocation::default()
     };
-    let mut placed: BTreeMap<(Scope, Class), u32> = BTreeMap::new();
+    let mut placed: ScopeClassCounts = BTreeMap::new();
     let mut reserved: BTreeMap<String, (Class, Scope)> = inherited
         .iter()
         .map(|r| (r.drone_id.clone(), (r.class, r.scope)))
@@ -2760,7 +2791,7 @@ fn allocate_inner(
 mod disk;
 pub(crate) use disk::{DiskLedger, admissible_slots};
 mod fit;
-use fit::FitLadders;
+use fit::{FitLadders, PendingCoverage};
 pub use fit::{FitSkip, FitStep, MintFit, MintFits, SKIP_BOUND_SECS};
 
 #[cfg(test)]

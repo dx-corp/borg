@@ -321,6 +321,39 @@ fn new_lease_id() -> String {
 /// Where a preemptible lease's job lives: repo, run id, job id.
 type JobRef<'a> = (&'a str, u64, u64);
 
+fn job_resource_requests(job: &WorkflowJob) -> crate::hostdiag::JobResourceRequests {
+    let Some(labels) = job.labels.as_deref() else {
+        return crate::hostdiag::JobResourceRequests::default();
+    };
+    crate::hostdiag::JobResourceRequests {
+        disk_mib: crate::classes::disk_labels_mib(labels),
+        memory_mib: crate::classes::mem_labels_mib(labels),
+    }
+}
+
+#[cfg(test)]
+mod job_resource_request_tests {
+    use super::*;
+
+    #[test]
+    fn reads_disk_and_memory_requests_from_github_job_labels() {
+        let job: WorkflowJob = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "status": "in_progress",
+            "created_at": "2026-12-26T00:00:00Z",
+            "labels": ["ci-heavy", "borg-disk-96g", "borg-mem-18g"]
+        }))
+        .unwrap();
+        assert_eq!(
+            job_resource_requests(&job),
+            crate::hostdiag::JobResourceRequests {
+                disk_mib: Some(96 * 1024),
+                memory_mib: Some(18 * 1024),
+            }
+        );
+    }
+}
+
 /// Split the active leases into those whose in-progress job is known (the
 /// job's `runner_name` is the lease's runner) and everything else.
 fn split_running<'a>(
@@ -799,7 +832,7 @@ impl Queen {
         }
         self.expire_queued_units(now_ts).await?;
         let unit_leases = self.unit_leases().await;
-        let leases = placed(&active, &withheld, &drones, &unit_leases);
+        let leases = placed(&self.cfg.classes, &active, &withheld, &drones, &unit_leases);
         let warm_floors = idle_pending::max_floors(&[&self.cfg.warm_floors]);
         let placement_drones = drones.clone();
         let mut placement_leases = leases.clone();
@@ -884,6 +917,7 @@ impl Queen {
             // Re-read persisted placements; units hold capacity without
             // offsetting runner demand.
             placement_leases = placed(
+                &self.cfg.classes,
                 &active,
                 &withheld,
                 &placement_drones,
@@ -959,7 +993,13 @@ impl Queen {
             tracing::warn!("unit placement failed: {e}");
         }
         let unit_leases = self.unit_leases().await;
-        placement_leases = placed(&active, &withheld, &placement_drones, &unit_leases);
+        placement_leases = placed(
+            &self.cfg.classes,
+            &active,
+            &withheld,
+            &placement_drones,
+            &unit_leases,
+        );
         // Demand that idle non-borg runners will take is not borg's to add
         // capacity for.
         let unmet_placeable = placeable_unmet(&allocation.unmet, &statics, &self.cfg.classes);
@@ -967,7 +1007,10 @@ impl Queen {
         // used to see runner jobs only, so a window approved for agent gates
         // drained its drone as `no_demand` while units waited.
         let queued_units = match self.store.units_in(&[UnitState::Queued]).await {
-            Ok(units) => units,
+            Ok(mut units) => {
+                units.retain(|u| self.cfg.units.may_start_cloud(u.scope));
+                units
+            }
             Err(e) => {
                 tracing::warn!("queued unit read for burst demand failed: {e}");
                 Vec::new()
@@ -1515,6 +1558,7 @@ impl Queen {
                         disk_mib: None,
                         mem_mib: None,
                         mem_floor_mib: None,
+                        own_labels: Vec::new(),
                     });
                 }
             }
@@ -1570,6 +1614,7 @@ impl Queen {
                         disk_mib: None,
                         mem_mib: None,
                         mem_floor_mib: None,
+                        own_labels: Vec::new(),
                     })
                 })
                 .collect(),
@@ -1767,6 +1812,13 @@ impl Queen {
                             &mut blocked,
                             self.cfg.units.disallowed_classes(&d.id),
                         );
+                        // A deploy-only cloud machine takes no other scope.
+                        if !self.cfg.units.cloud
+                            && self.cfg.drone_expiry.is_burst(&d.id)
+                            && d.trust != crate::classes::Trust::DeployOnly
+                        {
+                            merge_blocked_classes(&mut blocked, Class::ALL);
+                        }
                         d.blocked_classes = blocked;
                         d
                     })
@@ -1987,6 +2039,7 @@ impl Queen {
                     disk_mib: None,
                     mem_mib: None,
                     mem_floor_mib: None,
+                    own_labels: Vec::new(),
                 };
                 base.push(lease);
                 let spec = self.cfg.classes.spec(u.class);
@@ -2028,21 +2081,23 @@ impl Queen {
             .map(|(repo, job)| ((*repo, job.id), job))
             .collect();
         for (repo, job) in observed {
-            if (job.status == "completed" && job.telemetry(repo).is_none())
-                || !job
-                    .runner_name
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with(&prefix))
+            if !job
+                .runner_name
+                .as_deref()
+                .is_some_and(|name| name.starts_with(&prefix))
             {
                 continue;
             }
             if let (Some(id), Some(name)) = (job.runner_id, job.runner_name.as_deref())
                 && let Some(lease) = self.store.lease_for_runner(id, name).await?
             {
-                self.note_job_queue(&lease, repo, job).await;
-                self.store.remember_job(&lease, repo, job.id, now).await?;
+                if job.status != "completed" || job.telemetry(repo).is_some() {
+                    self.note_job_queue(&lease, repo, job).await;
+                    self.store.remember_job(&lease, repo, job.id, now).await?;
+                }
+                let requested = job_resource_requests(job);
                 self.store
-                    .bind_lease_host_job(&lease, repo, job.run_id, job.id, &job.name)
+                    .bind_lease_host_job(&lease, repo, job.run_id, job.id, &job.name, requested)
                     .await?;
                 let workflow = (job.workflow_id, job.workflow_name.as_deref());
                 self.store
@@ -2095,8 +2150,9 @@ impl Queen {
                 continue;
             }
             self.note_job_queue(&lease, &repo, &job).await;
+            let requested = job_resource_requests(&job);
             self.store
-                .bind_lease_host_job(&lease, &repo, job.run_id, job.id, &job.name)
+                .bind_lease_host_job(&lease, &repo, job.run_id, job.id, &job.name, requested)
                 .await?;
             let workflow = (job.workflow_id, job.workflow_name.as_deref());
             self.store

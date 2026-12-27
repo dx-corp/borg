@@ -161,6 +161,7 @@ pub fn select(input: &PreemptInput<'_>) -> Vec<Victim> {
                     disk_mib: None,
                     mem_mib: r.mem_mib,
                     mem_floor_mib: None,
+                    own_labels: Vec::new(),
                 },
             )
         }))

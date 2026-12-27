@@ -621,8 +621,8 @@ pub fn bound_reserve(
 }
 
 /// What a lease reserves given what it would otherwise (`reserve`, `None`
-/// for its class size) and the memory its runner's labels declare
-/// (`floor_mib`, `borg-mem-<N>g`): the larger of the two. A declared floor
+/// for its class size) and the memory its job's labels declare (its runner's
+/// until the job is known; `floor_mib`, `borg-mem-<N>g`): the larger of the two. A declared floor
 /// is the job's own statement of what it needs, so a learned reservation
 /// never takes the lease under it; `None` again means the class size.
 pub fn floored_reserve(

@@ -1605,7 +1605,7 @@ fn the_deployed_queen_config_places_promotion_gates_on_the_deploy_lane() {
     let count = |class: Class| gates.iter().filter(|(_, c)| *c == class).count();
     assert_eq!(
         (count(Class::Light), count(Class::Medium)),
-        (2, 1),
+        (2, 2),
         "{gates:?}"
     );
     for (label, class) in gates.iter().map(|(label, class)| (label.as_str(), *class)) {

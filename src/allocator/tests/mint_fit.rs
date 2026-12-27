@@ -211,6 +211,248 @@ fn a_pending_runner_covers_a_job_it_can_hold_and_leaves_the_large_one_its_turn()
 }
 
 #[test]
+fn an_undersized_pending_runner_does_not_hide_a_large_job_from_idle_capacity() {
+    let mut i = AllocatorInput {
+        classes: classes(),
+        mint_mem_mib: MintMem::from([((Class::Light, Scope::Main), COVER)]),
+        mint_fit: MintFits::from([(
+            (Class::Light, Scope::Main),
+            MintFit {
+                floor_mib: FLOOR,
+                steps: vec![step("propose-lower-ceilings", BIG, 300)],
+            },
+        )]),
+        ..input(
+            &[(Class::Light, Scope::Main, 1)],
+            vec![
+                DroneState {
+                    mem_mib: 8 * 1024,
+                    ..host("idle")
+                },
+                DroneState {
+                    mem_mib: 4 * 1024,
+                    ..host("pending")
+                },
+            ],
+        )
+    };
+    i.leases.push(ActiveLease {
+        mem_mib: Some(SMALL),
+        ..lease("pending", Class::Light, Scope::Main, LeaseState::Pending)
+    });
+
+    let a = allocate(&i);
+
+    assert_eq!(a.grants.len(), 1, "{a:?}");
+    assert_eq!(a.grants[0].drone_id, "idle");
+    assert_eq!(a.grants[0].mem_mib, BIG);
+    assert_eq!(
+        a.decisions[0].sized_for.as_deref(),
+        Some("propose-lower-ceilings")
+    );
+    assert!(a.unmet.is_empty(), "{a:?}");
+    assert_fits(&i, &a);
+}
+
+#[test]
+fn pending_runners_cover_mixed_fit_jobs_without_overminting() {
+    let mut i = AllocatorInput {
+        classes: classes(),
+        mint_mem_mib: MintMem::from([((Class::Light, Scope::Main), COVER)]),
+        mint_fit: MintFits::from([(
+            (Class::Light, Scope::Main),
+            MintFit {
+                floor_mib: FLOOR,
+                steps: vec![
+                    step("receipt", SMALL, 300),
+                    step("propose-lower-ceilings", BIG, 200),
+                ],
+            },
+        )]),
+        ..input(
+            &[(Class::Light, Scope::Main, 2)],
+            vec![
+                DroneState {
+                    mem_mib: SMALL,
+                    ..host("small")
+                },
+                DroneState {
+                    mem_mib: BIG,
+                    ..host("large")
+                },
+            ],
+        )
+    };
+    i.leases.extend([
+        ActiveLease {
+            mem_mib: Some(SMALL),
+            ..lease("small", Class::Light, Scope::Main, LeaseState::Pending)
+        },
+        ActiveLease {
+            mem_mib: Some(BIG),
+            ..lease("large", Class::Light, Scope::Main, LeaseState::Pending)
+        },
+    ]);
+
+    let a = allocate(&i);
+
+    assert!(a.grants.is_empty(), "{a:?}");
+    assert!(a.unmet.is_empty(), "{a:?}");
+}
+
+#[test]
+fn a_small_pr_runner_covers_small_pr_work_but_not_a_large_main_job() {
+    let mut i = AllocatorInput {
+        classes: classes(),
+        mint_mem_mib: MintMem::from([
+            ((Class::Light, Scope::Main), COVER),
+            ((Class::Light, Scope::Pr), COVER),
+        ]),
+        mint_fit: MintFits::from([
+            (
+                (Class::Light, Scope::Main),
+                MintFit {
+                    floor_mib: FLOOR,
+                    steps: vec![step("propose-lower-ceilings", BIG, 300)],
+                },
+            ),
+            (
+                (Class::Light, Scope::Pr),
+                MintFit {
+                    floor_mib: FLOOR,
+                    steps: vec![step("receipt", SMALL, 200)],
+                },
+            ),
+        ]),
+        ..input(
+            &[(Class::Light, Scope::Main, 1), (Class::Light, Scope::Pr, 1)],
+            vec![
+                DroneState {
+                    mem_mib: 8 * 1024,
+                    ..host("idle")
+                },
+                DroneState {
+                    mem_mib: 4 * 1024,
+                    ..host("pending")
+                },
+            ],
+        )
+    };
+    i.leases.push(ActiveLease {
+        mem_mib: Some(FLOOR),
+        ..lease("pending", Class::Light, Scope::Pr, LeaseState::Pending)
+    });
+
+    let a = allocate(&i);
+
+    assert_eq!(a.grants.len(), 1, "{a:?}");
+    assert_eq!(a.grants[0].drone_id, "idle");
+    assert_eq!(a.grants[0].scope, Scope::Main);
+    assert_eq!(a.grants[0].mem_mib, BIG);
+    assert!(a.unmet.is_empty(), "{a:?}");
+    assert_fits(&i, &a);
+}
+
+#[test]
+fn an_undersized_deploy_standby_does_not_hide_a_large_job_from_idle_capacity() {
+    let mut i = AllocatorInput {
+        classes: classes(),
+        mint_mem_mib: MintMem::from([((Class::Light, Scope::Deploy), COVER)]),
+        mint_fit: MintFits::from([(
+            (Class::Light, Scope::Deploy),
+            MintFit {
+                floor_mib: FLOOR,
+                steps: vec![step("propose-lower-ceilings", BIG, 300)],
+            },
+        )]),
+        ..input(
+            &[(Class::Light, Scope::Deploy, 1)],
+            vec![
+                DroneState {
+                    mem_mib: 8 * 1024,
+                    trust: crate::classes::Trust::DeployOnly,
+                    ..host("idle")
+                },
+                DroneState {
+                    mem_mib: 4 * 1024,
+                    trust: crate::classes::Trust::DeployOnly,
+                    ..host("standby")
+                },
+            ],
+        )
+    };
+    i.leases.push(ActiveLease {
+        mem_mib: Some(SMALL),
+        ..lease("standby", Class::Light, Scope::Deploy, LeaseState::Standby)
+    });
+
+    let a = allocate(&i);
+
+    assert!(a.promote.is_empty(), "{a:?}");
+    assert_eq!(a.grants.len(), 1, "{a:?}");
+    assert_eq!(a.grants[0].drone_id, "idle");
+    assert_eq!(a.grants[0].mem_mib, BIG);
+    assert!(a.unmet.is_empty(), "{a:?}");
+    assert_fits(&i, &a);
+}
+
+#[test]
+fn deploy_standbys_cover_mixed_fit_jobs_without_overminting() {
+    let mut i = AllocatorInput {
+        classes: classes(),
+        mint_mem_mib: MintMem::from([((Class::Light, Scope::Deploy), COVER)]),
+        mint_fit: MintFits::from([(
+            (Class::Light, Scope::Deploy),
+            MintFit {
+                floor_mib: FLOOR,
+                steps: vec![
+                    step("receipt", SMALL, 300),
+                    step("propose-lower-ceilings", BIG, 200),
+                ],
+            },
+        )]),
+        ..input(
+            &[(Class::Light, Scope::Deploy, 2)],
+            vec![
+                DroneState {
+                    mem_mib: SMALL,
+                    trust: crate::classes::Trust::DeployOnly,
+                    ..host("small")
+                },
+                DroneState {
+                    mem_mib: BIG,
+                    trust: crate::classes::Trust::DeployOnly,
+                    ..host("large")
+                },
+            ],
+        )
+    };
+    i.leases.extend([
+        ActiveLease {
+            mem_mib: Some(SMALL),
+            ..lease("small", Class::Light, Scope::Deploy, LeaseState::Standby)
+        },
+        ActiveLease {
+            mem_mib: Some(BIG),
+            ..lease("large", Class::Light, Scope::Deploy, LeaseState::Standby)
+        },
+    ]);
+
+    let a = allocate(&i);
+
+    assert_eq!(
+        a.promote,
+        [Promotion {
+            class: Class::Light,
+            count: 2,
+        }],
+        "{a:?}"
+    );
+    assert!(a.grants.is_empty(), "{a:?}");
+    assert!(a.unmet.is_empty(), "{a:?}");
+}
+
+#[test]
 fn no_grant_is_sized_further_under_the_largest_job_than_the_slack() {
     // A floor over the small need: each grant holds the floor.
     let mut i = light_input(300, 4, true);

@@ -74,6 +74,10 @@ pub struct UnitSettings {
     /// hand. A drone that is not named runs any class. Runner leases are not
     /// affected.
     pub drone_classes: BTreeMap<String, Vec<Class>>,
+    /// Whether main and pull-request units may run on, and start, paid cloud
+    /// machines (names under `drone_expiry.burst_prefixes`). Off by default:
+    /// they wait for a machine we own. Deploy units are not affected.
+    pub cloud: bool,
 }
 
 impl Default for UnitSettings {
@@ -93,6 +97,7 @@ impl Default for UnitSettings {
             bundle_wait_secs: 60,
             keep_secs: 7 * 86_400,
             drone_classes: BTreeMap::new(),
+            cloud: false,
         }
     }
 }
@@ -138,6 +143,11 @@ impl UnitSettings {
                 .collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Whether a queued unit of `scope` may start a cloud machine.
+    pub(crate) fn may_start_cloud(&self, scope: Scope) -> bool {
+        self.cloud || scope == Scope::Deploy
     }
 
     /// Whether `drone` may run a work unit of `class`.
@@ -649,11 +659,21 @@ impl Store {
     }
 
     pub async fn recent_units(&self, limit: i64) -> Result<Vec<Unit>, StoreError> {
+        // A row outside its state's newest N cannot be in the global newest N.
+        // Use units_state(state, created_at) to narrow the candidates before
+        // loading full rows. Break timestamp ties identically at both limits.
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let rows = sqlx::query("SELECT * FROM units ORDER BY created_at DESC, id DESC LIMIT ?")
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT u.* FROM (SELECT DISTINCT state FROM units) AS s
+             JOIN units AS u ON u.rowid IN (
+                 SELECT rowid FROM units WHERE state = s.state
+                 ORDER BY created_at DESC, id DESC LIMIT ?1
+             )
+             ORDER BY u.created_at DESC, u.id DESC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(unit_from_row).collect()
     }
 

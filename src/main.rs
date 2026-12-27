@@ -64,6 +64,8 @@ enum Command {
     /// Summarize stored job telemetry: time by job and step, queue wait per
     /// class, cancellation share and host-caused failures per drone.
     Report(ReportArgs),
+    /// Read a run's retained queue phases and per-lease resource diagnostics.
+    History(HistoryArgs),
     /// Explain a retained placement decision for a runner label or work unit.
     Explain(ExplainArgs),
     /// Run a command on the fleet when capacity is free, otherwise here.
@@ -277,6 +279,19 @@ struct ReportArgs {
     #[arg(long, default_value_t = 20)]
     limit: usize,
     /// Print the JSON report instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct HistoryArgs {
+    /// Fetch from a running queen, e.g. http://queen.internal:8080.
+    #[arg(long, env = "BORG_QUEEN")]
+    queen: String,
+    /// GitHub workflow run id to inspect.
+    #[arg(long)]
+    run_id: u64,
+    /// Print the complete response as JSON.
     #[arg(long)]
     json: bool,
 }
@@ -1289,6 +1304,183 @@ async fn report(a: ReportArgs) -> Result<()> {
     Ok(())
 }
 
+async fn history(a: HistoryArgs) -> Result<()> {
+    let endpoint = format!("{}/runs/{}", a.queen.trim_end_matches('/'), a.run_id);
+    let response = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?
+        .get(&endpoint)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(|| format!("GET {endpoint}"))?
+        .json::<borg::api::RunHosts>()
+        .await
+        .context("decode run history")?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        print!("{}", render_run_history(&response));
+    }
+    Ok(())
+}
+
+fn render_run_history(response: &borg::api::RunHosts) -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "Run {}: queue retention={}d, per-lease resource retention={}s",
+        response.run_id, response.queue_retention_days, response.resource_retention_secs
+    );
+    let _ = writeln!(
+        output,
+        "Queue phase records: {}",
+        response.queue_phases.len()
+    );
+    if response.queue_phases_truncated {
+        let _ = writeln!(output, "  result is truncated by the API row cap");
+    }
+    if response.queue_phases.is_empty() {
+        let _ = writeln!(
+            output,
+            "  none retained; this does not prove zero queue wait"
+        );
+    }
+    for job in &response.queue_phases {
+        let _ = write!(
+            output,
+            "  {} job {:?} {} ({}/{})",
+            job.repo,
+            job.job_id,
+            job.job_name,
+            job.class,
+            job.scope.as_str()
+        );
+        if let Some(phases) = &job.phases {
+            let _ = writeln!(
+                output,
+                ": total={:?}s discovery={:?}s placement={:?}s runner_pickup={:?}s burst_enrollment={:?}s",
+                phases.total_secs,
+                phases.discovery_secs,
+                phases.placement_secs,
+                phases.runner_pickup_secs,
+                phases.burst_enrollment_secs
+            );
+        } else {
+            let _ = writeln!(output, ": queue timings unavailable");
+        }
+    }
+    let _ = writeln!(
+        output,
+        "Placement evidence: {} class/scope groups",
+        response.placement_evidence.len()
+    );
+    if response.placement_evidence.is_empty() {
+        let _ = writeln!(
+            output,
+            "  unknown; no retained decision evidence returned (not proof of no compatible runner)"
+        );
+    } else {
+        let _ = writeln!(
+            output,
+            "  association is class/scope window only; decision-time job attribution is unavailable"
+        );
+        for evidence in &response.placement_evidence {
+            let _ = write!(
+                output,
+                "  {}/{}: history_status={:?} job_specific_attribution={:?} window={:?}..{:?}",
+                evidence.class,
+                evidence.scope.as_str(),
+                evidence.history_status,
+                evidence.job_specific_attribution,
+                evidence.window_start_at,
+                evidence.window_end_at
+            );
+            if let Some(reason) = evidence.history_unknown_reason {
+                let _ = write!(
+                    output,
+                    " reason={}",
+                    match reason {
+                        borg::api::RunPlacementUnknownReason::QueueWindowUnavailable =>
+                            "queue_window_unavailable",
+                        borg::api::RunPlacementUnknownReason::NoRetainedDecision =>
+                            "no_retained_decision",
+                        borg::api::RunPlacementUnknownReason::DecisionHistoryTruncated =>
+                            "decision_history_truncated",
+                    }
+                );
+            }
+            if evidence.decisions_truncated {
+                let _ = write!(output, " decision_history_truncated=true");
+            }
+            let _ = writeln!(output);
+            for decision in &evidence.decisions {
+                let compatible_runner = match decision.compatible_runner {
+                    borg::api::RunPlacementCompatibility::WinnerSelected => "winner_selected",
+                    borg::api::RunPlacementCompatibility::NoEligibleCandidateInCompleteSet => {
+                        "none_in_complete_candidate_set"
+                    }
+                    borg::api::RunPlacementCompatibility::Unknown => "unknown",
+                };
+                let _ = writeln!(
+                    output,
+                    "    decision#{} at={} outcome={:?} compatible_runner={} requested={:?} candidates={}/{} complete={} winner={:?}",
+                    decision.history_id,
+                    decision.at,
+                    decision.outcome,
+                    compatible_runner,
+                    decision.requested,
+                    decision.retained_candidates,
+                    decision.total_candidates,
+                    decision.candidate_search_complete,
+                    decision.winner
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        output,
+        "Per-lease resource records: {}",
+        response.jobs.len()
+    );
+    if response.resource_rows_truncated {
+        let _ = writeln!(output, "  result is truncated by the API row cap");
+    }
+    if response.jobs.is_empty() {
+        let _ = writeln!(
+            output,
+            "  none retained; this does not prove there were no Borg jobs"
+        );
+    }
+    for job in &response.jobs {
+        let _ = writeln!(
+            output,
+            "  {} job {:?} {} on {}: peak_rss={:?}MiB requested_label_floor={:?}MiB reservation_override={:?}MiB oom_killed={:?} outcome={:?}",
+            job.repo.as_deref().unwrap_or("unknown repo"),
+            job.job_id,
+            job.job_name.as_deref().unwrap_or("unknown job"),
+            job.drone,
+            job.peak_rss_mib,
+            job.requested_memory_mib,
+            job.reservation_override_mib,
+            job.oom_killed,
+            job.outcome,
+        );
+        let _ = writeln!(
+            output,
+            "    start={:?} end={:?} during={:?} slow_host_reasons={:?}",
+            job.start, job.end, job.during, job.slow_host_reasons
+        );
+    }
+    let _ = writeln!(output, "Readout limitations:");
+    for limitation in &response.limitations {
+        let _ = writeln!(output, "  {}", limitation.replace('_', " "));
+    }
+    output
+}
+
 async fn explain(a: ExplainArgs) -> Result<()> {
     use borg::explain::{Explanation, PlacementKind};
     if let (Some(path), Some(job_id)) = (&a.config, a.job) {
@@ -1680,6 +1872,7 @@ async fn dispatch(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Report(a) => report(a).await,
+        Command::History(a) => history(a).await,
         Command::QueenCtl(a) => queen_ctl(a).await,
         Command::Config {
             command: ConfigCommand::Check { path, drone },

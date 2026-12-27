@@ -140,7 +140,7 @@ and job telemetry at `/report`.
 | [Work units](docs/remote-execution.md) | Remote-only execution, local fallback, and JSON execution results. |
 | [Capability admission](docs/capability-admission.md) | Job-user smoke tests and per-class requirements. |
 | [Work-unit fairness](docs/work-unit-fairness.md) | Capacity shares, client rotation, and starvation protection. |
-| [Placement diagnostics](docs/placement-diagnostics.md) | Explain recorded placement choices with `borg explain`. |
+| [Placement diagnostics](docs/placement-diagnostics.md) | Explain recorded choices and bounded run-history placement evidence with `borg explain` and `borg history`. |
 | [Host caches](docs/operations.md#host-caches) | Cache limits, collection, git mirrors, slots, and compile-cache behavior. |
 | [Drone updates](docs/operations.md#updating-a-drone) | Canary rollout, update manifests, health checks, and rollback. |
 | [Operations reference](docs/operations.md) | APIs, telemetry fields, enrollment, and optional controllers. |

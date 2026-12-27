@@ -196,7 +196,13 @@ fn static_runner_roots(runners: &[crate::drone::credwipe::StaticRunner]) -> Vec<
 /// and a reused lease slot keeps its cache slot. Checked against
 /// borg-deploy-2's twelve slot directories on 2026-11-09.
 pub(crate) fn cache_slot_key(work_root: &Path, index: usize) -> String {
-    let tool_cache = format!("{}/_work/_tool", slot_dir(work_root, index).display());
+    cache_slot_key_for_lease(&slot_dir(work_root, index))
+}
+
+/// The CI cache slot key of a lease directory, matching `RUNNER_TOOL_CACHE`.
+pub(crate) fn cache_slot_key_for_lease(lease_dir: &Path) -> String {
+    let tool_cache = lease_dir.join("_work/_tool");
+    let tool_cache = tool_cache.to_string_lossy();
     hex::encode(Sha256::digest(tool_cache.as_bytes()))
 }
 
@@ -284,6 +290,16 @@ fn ci_slot_roots(cache_root: &Path) -> Vec<PathBuf> {
         .unwrap_or_default();
     out.sort();
     out
+}
+
+/// The retained cache directories assigned to one runner slot, across all
+/// cache namespaces under `cache_root`.
+pub(crate) fn cache_slot_paths(cache_root: &Path, key: &str) -> Vec<PathBuf> {
+    ci_slot_roots(cache_root)
+        .into_iter()
+        .map(|slots| slots.join(key))
+        .filter(|path| path.is_dir())
+        .collect()
 }
 
 /// Home directories on this host: every directory under `/home` plus the job

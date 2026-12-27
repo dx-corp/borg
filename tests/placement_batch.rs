@@ -6,7 +6,8 @@ use borg::allocator::{
 use borg::bid::ScoreWeights;
 use borg::classes::{Class, Classes, Scope};
 use borg::explain::{
-    MAX_DECISION_BYTES, MAX_HISTORY, PlacementKind, PlacementOutcome, PlacementRecord,
+    MAX_DECISION_BYTES, MAX_HISTORY, MAX_QUERY_ROWS, PlacementKind, PlacementOutcome,
+    PlacementRecord,
 };
 use borg::store::Store;
 use serde_json::json;
@@ -242,4 +243,101 @@ async fn batch_retains_newest_records_at_the_global_cap_across_reopening() {
             .await
             .unwrap();
     assert_eq!((count, oldest), (MAX_HISTORY, 1));
+}
+
+#[tokio::test]
+async fn concurrent_placements_prune_by_insert_order_across_id_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queen.db");
+    let store = Store::open(&path).await.unwrap();
+    let decision = decision();
+    let records: Vec<_> = (1..=MAX_HISTORY)
+        .map(|at| runner("initial", at, &decision))
+        .collect();
+    store.record_placements(&records).await.unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    // A missing interior ID leaves room for one more record, regardless of its timestamp.
+    // sqlx-runtime-query: simulate a gap in the retained SQLite rows
+    sqlx::query("DELETE FROM placement_history WHERE id = ?")
+        .bind(MAX_HISTORY / 2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::try_join!(
+        store.record_placement(runner("left", 0, &decision)),
+        store.record_placement(runner("right", 0, &decision)),
+    )
+    .unwrap();
+    // sqlx-runtime-query: verify the exact retained IDs independent of writer order
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM placement_history ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let expected: Vec<_> = (2..=MAX_HISTORY + 2)
+        .filter(|id| *id != MAX_HISTORY / 2)
+        .collect();
+    assert_eq!(ids, expected);
+}
+
+#[tokio::test]
+async fn placement_window_read_reports_truncation_without_exceeding_its_cap() {
+    let store = Store::open_in_memory().await.unwrap();
+    let decision = decision();
+    for at in 0..=MAX_QUERY_ROWS {
+        store
+            .record_placement(runner("label", at, &decision))
+            .await
+            .unwrap();
+    }
+
+    let (rows, truncated) = store
+        .placement_history_between(PlacementKind::Runner, "label", None, 0, 100, MAX_QUERY_ROWS)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), MAX_QUERY_ROWS as usize);
+    assert!(truncated);
+
+    let (narrow, truncated) = store
+        .placement_history_between(PlacementKind::Runner, "label", None, 19, 20, MAX_QUERY_ROWS)
+        .await
+        .unwrap();
+    assert_eq!(narrow.len(), 2);
+    assert!(!truncated);
+}
+
+#[tokio::test]
+async fn placement_window_read_handles_more_than_one_bounded_window_batch() {
+    let store = Store::open_in_memory().await.unwrap();
+    let decision = decision();
+    for at in [0, 4_000] {
+        store
+            .record_placement(runner("label", at, &decision))
+            .await
+            .unwrap();
+    }
+    let windows: Vec<_> = (0_i64..=400)
+        .map(|index| {
+            let start_at = index * 10;
+            (start_at, start_at + 1)
+        })
+        .collect();
+
+    let (rows, truncated) = store
+        .placement_history_in_windows(
+            PlacementKind::Runner,
+            "label",
+            None,
+            &windows,
+            MAX_QUERY_ROWS,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.at).collect::<Vec<_>>(),
+        vec![4_000, 0]
+    );
+    assert!(!truncated);
 }

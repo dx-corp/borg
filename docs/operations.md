@@ -303,7 +303,12 @@ for 7 days and at most 50,000 rows, oldest first. Two read endpoints are
 unauthenticated like `/status`:
 
 - `GET /jobs/{job_id}` returns the lease that ran the job, or 404.
-- `GET /runs/{run_id}` returns `{run_id, jobs: [...]}`, oldest lease first.
+- `GET /runs/{run_id}` returns per-lease `jobs`, queue phases, and bounded
+  `placement_evidence`. Placement evidence is class/scope window history only;
+  it has no exact job decision link. Its direct fields and unknown cases are in
+  [placement diagnostics](placement-diagnostics.md#run-history-placement-evidence).
+  The run view includes completed jobs with retained Borg telemetry, not jobs
+  still queued or never assigned a Borg runner.
 
 ```json
 {
@@ -560,6 +565,10 @@ Drone protocol (bearer: drone token):
 that also serves people (`{"wsl-desktop": ["light", "medium"]}` keeps heavy units
 off the desktop that hosts desk-build). A drone it does not name runs any class;
 runner leases are unaffected.
+
+Main and pull-request units run only on machines we own. They wait rather than
+run on, or start, a paid cloud machine, unless `units.cloud` is true. Deploy
+units still use the cloud deploy machines.
 
 Units are placed by the runner allocator (class capacity, owner caps,
 profiles, quarantine and probation) on drones whose `<os>-<arch>` matches, using
@@ -1170,7 +1179,9 @@ raised to that floor.
 
 A job with a `borg-disk-<N>g` or `borg-mem-<N>g` label goes only to a runner
 minted with that label, so it sizes only those. Runners without one are sized
-by the jobs without one.
+by the jobs without one. GitHub may hand a labelled runner to a job without the
+label; once that job is known, the lease reserves what the job needs, not what
+the runner's label declares.
 
 A job passed over is not starved: once it has waited 600 s
 (`SKIP_BOUND_SECS`), a pass that still cannot place it holds the drone with

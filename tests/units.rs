@@ -1748,6 +1748,15 @@ async fn status_shows_why_an_oldest_queued_unit_was_not_placed() {
     let other_id = other_submitted["unit_id"].as_str().unwrap().to_owned();
 
     r.tick(1).await;
+    r.tick(2).await;
+    let history =
+        r.h.queen
+            .store()
+            .placement_history(borg::explain::PlacementKind::Unit, &id, Some("agent"))
+            .await
+            .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].at, r.base.unix_timestamp() + 2);
     let public_status = r.h.status().await;
     assert_eq!(public_status["units"]["placement_reasons"], json!([]));
 
@@ -1767,6 +1776,8 @@ async fn status_shows_why_an_oldest_queued_unit_was_not_placed() {
         .iter()
         .find(|row| row["unit_id"] == id)
         .expect("the queued unit's latest placement reason is listed");
+    assert_eq!(reasons.len(), 1);
+    assert_eq!(reason["at"], history[0].at);
     assert!(reasons.iter().all(|row| row["unit_id"] != other_id));
     assert_eq!(reason["outcome"], "unplaced");
     assert!(
@@ -2071,4 +2082,66 @@ async fn a_drone_runs_only_the_unit_classes_its_allowlist_names() {
     r.tick(10).await;
     let hb = r.beat(&any, &[]).await;
     assert_eq!(hb["units"][0]["unit_id"], heavy.as_str(), "{hb}");
+}
+
+#[tokio::test]
+async fn a_unit_waits_for_our_own_machine_unless_cloud_is_allowed() {
+    for cloud in [false, true] {
+        let r = Rig::new(json!({
+            "units": {"enabled": true, "cloud": cloud},
+            "drone_expiry": {"burst_prefixes": ["gcp-burst-"]},
+        }))
+        .await;
+        let rented = r.drone("gcp-burst-1").await;
+        let (_, unit) = r.submit(&r.unit(json!({"class": "heavy"}))).await;
+        let unit = unit["unit_id"].as_str().unwrap().to_owned();
+        r.tick(5).await;
+        let hb = r.beat(&rented, &[]).await;
+        assert_eq!(hb["units"][0]["unit_id"] == unit.as_str(), cloud, "{hb}");
+        if !cloud {
+            assert_eq!(state_of(&r, &unit).await, "queued");
+            let ours = r.drone("hetzner-ci-1").await;
+            r.tick(10).await;
+            let hb = r.beat(&ours, &[]).await;
+            assert_eq!(hb["units"][0]["unit_id"], unit.as_str(), "{hb}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_orders_recent_units_across_states_and_breaks_ties_before_limiting() {
+    let r = Rig::new(json!({})).await;
+    let store = r.h.queen.store();
+    let now = r.base.unix_timestamp();
+    for n in 0..46 {
+        let id = format!("unit-{n:02}");
+        let unit =
+            serde_json::from_value(r.unit(json!({"argv": ["cargo", "check", &id]}))).unwrap();
+        // The lowest ID is newest by time. All others tie across both limits.
+        let created = if n == 0 { now } else { now - 1 };
+        store
+            .submit_unit(&unit, "agent", &id, 3600, 3600, created)
+            .await
+            .unwrap();
+        if n % 2 == 0 {
+            store
+                .fail_unit(&id, "synthetic failure", now)
+                .await
+                .unwrap();
+        }
+    }
+    let status = r.h.status().await;
+    let actual: Vec<_> = status["units"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|unit| unit["id"].as_str().unwrap())
+        .collect();
+    let expected: Vec<_> = std::iter::once(0)
+        .chain((27..46).rev())
+        .map(|n| format!("unit-{n:02}"))
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(status["units"]["counts"]["queued"], 23);
+    assert_eq!(status["units"]["counts"]["failed"], 23);
 }

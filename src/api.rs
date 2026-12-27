@@ -31,11 +31,18 @@ mod handoff;
 mod heartbeat_fence;
 mod job_memory;
 mod router;
+mod run_history;
 mod sanitize;
 mod serve;
 mod stuck_metric;
 mod wire;
 pub use router::router;
+use run_history::run_hosts;
+pub use run_history::{
+    RunHosts, RunPlacementAssociation, RunPlacementCompatibility, RunPlacementDecision,
+    RunPlacementEvidence, RunPlacementEvidenceStatus, RunPlacementJobAttribution,
+    RunPlacementUnknownReason,
+};
 pub use serve::{RUNTIME_SHUTDOWN, SHUTDOWN_GRACE, block_on_bounded, serve, serve_with_grace};
 pub use wire::{LeaseGrant, LeaseReserve, ResultRequest};
 
@@ -59,7 +66,7 @@ use crate::reclaim::ReclaimStats;
 use crate::rollout::Phase as RolloutPhase;
 use crate::secret::Secret;
 use crate::store::{Finish, LeaseResult, LeaseStatus, StoreError};
-use crate::telemetry::{MAX_REPORT_ROWS, Report, build_report};
+use crate::telemetry::{JobOutcome, MAX_REPORT_ROWS, Report, build_report};
 use crate::units::UnitGrant;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -768,9 +775,13 @@ async fn lease_result(
         exit_code: req.exit_code,
         duration_secs: req.duration_secs,
         peak_rss_mib: req.peak_rss_mib,
+        peak_work_disk_mib: req.peak_work_disk_mib,
+        peak_cache_slot_disk_mib: req.peak_cache_slot_disk_mib,
+        outcome: JobOutcome::from_result(req.exit_code, req.preempted),
         // A kill in the drone's container while the lease ran counts for
         // the job as well: it was part of what the host had no memory for.
-        oom_killed: req.oom_killed || req.host_oom,
+        oom_killed: req.oom_killed.unwrap_or(false) || req.host_oom,
+        oom_killed_reported: req.oom_killed.is_some() || req.host_oom,
     };
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let finish = queen
@@ -783,7 +794,7 @@ async fn lease_result(
         if result.oom_killed && finish == Finish::Ended {
             // The job outgrew its memory limit and was killed alone: its own
             // outcome, recorded for the fleet, never a host failure.
-            let reason = job_memory::kill_reason(&id, req.oom_killed);
+            let reason = job_memory::kill_reason(&id, req.oom_killed.unwrap_or(false));
             queen
                 .store()
                 .record_health_event(now, &drone, "oom_killed", &reason)
@@ -1252,7 +1263,6 @@ async fn build_status_with_unit_client(
     let cfg = queen.config();
     let rows = queen.store().drones().await?;
     let active = queen.store().active_leases().await?;
-
     let mut held: Vec<ActiveLease> = active.iter().map(crate::queen::as_active).collect();
     // What a runner minted at the last pass reserved, so free slots are
     // counted by the size the next grant takes.
@@ -1594,16 +1604,7 @@ async fn build_status_with_unit_client(
             let mut placement_reasons = Vec::new();
             if let Some(client) = unit_client {
                 for unit in queued.iter().filter(|unit| unit.client == client).take(8) {
-                    if let Some(entry) = store
-                        .placement_history(
-                            crate::explain::PlacementKind::Unit,
-                            &unit.id,
-                            Some(client),
-                        )
-                        .await?
-                        .into_iter()
-                        .next()
-                    {
+                    if let Some(entry) = store.latest_unit_placement(&unit.id, client).await? {
                         placement_reasons.push(UnitPlacementReason {
                             unit_id: unit.id.clone(),
                             at: entry.at,
@@ -1707,27 +1708,6 @@ async fn job_host(
         .await?
         .map(Json)
         .ok_or(ApiError::NotFound)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RunHosts {
-    run_id: u64,
-    jobs: Vec<JobHostView>,
-}
-
-/// `GET /runs/{run_id}`: every job of a workflow run that ran on a borg
-/// runner, oldest lease first. An unknown run has an empty `jobs` list.
-async fn run_hosts(
-    State(queen): State<Arc<Queen>>,
-    Path(run_id): Path<u64>,
-) -> Result<Json<RunHosts>, ApiError> {
-    Ok(Json(RunHosts {
-        run_id,
-        jobs: queen
-            .store()
-            .run_hosts(run_id, slow_cpu_psi_pct(&queen))
-            .await?,
-    }))
 }
 
 async fn status(

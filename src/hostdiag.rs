@@ -20,9 +20,11 @@ use sqlx::Row;
 use crate::classes::{Class, Scope};
 use crate::probe::{self, Host};
 use crate::store::{LeaseResult, LeaseRow, Store, StoreError};
+use crate::telemetry::JobOutcome;
 
 /// Rows are kept this long after the lease was granted.
 pub(crate) const KEEP_SECS: i64 = 7 * 86_400;
+pub(crate) const MAX_RUN_HOST_ROWS: i64 = 1_000;
 /// At most this many rows are kept; the oldest go first.
 pub(crate) const MAX_ROWS: i64 = 50_000;
 /// CPU pressure (`some avg10`, percent) at job start that marks a slow host
@@ -411,14 +413,14 @@ fn slow_host_reasons(
 /// One lease as `GET /jobs/{id}` and `GET /runs/{id}` show it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobHostView {
-    lease_id: String,
+    pub lease_id: String,
     pub drone: String,
     class: Class,
     scope: Scope,
-    repo: Option<String>,
-    run_id: Option<u64>,
-    job_id: Option<u64>,
-    job_name: Option<String>,
+    pub repo: Option<String>,
+    pub run_id: Option<u64>,
+    pub job_id: Option<u64>,
+    pub job_name: Option<String>,
     /// When the queen granted the lease.
     leased_at: i64,
     /// When the drone reported the result.
@@ -426,12 +428,37 @@ pub struct JobHostView {
     /// Runner wall time the drone reported.
     duration_secs: Option<u64>,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub peak_rss_mib: Option<u64>,
+    #[serde(default)]
+    peak_work_disk_mib: Option<u64>,
+    #[serde(default)]
+    peak_cache_slot_disk_mib: Option<u64>,
+    #[serde(default)]
+    requested_disk_mib: Option<u64>,
+    #[serde(default)]
+    pub requested_memory_mib: Option<u64>,
+    /// Job-specific reservation override, if the lease persisted one.
+    #[serde(default)]
+    pub reservation_override_mib: Option<u64>,
+    /// Positive stored signals are retained; None means no positive signal or
+    /// explicit negative report was retained.
+    #[serde(default)]
+    pub oom_killed: Option<bool>,
+    #[serde(default)]
+    pub outcome: JobOutcome,
     pub start: Option<HostSample>,
     pub end: Option<HostSample>,
-    during: Option<During>,
+    pub during: Option<During>,
     /// The drone was overloaded when the job started or while it ran.
     slow_host: bool,
-    slow_host_reasons: Vec<String>,
+    pub slow_host_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct JobResourceRequests {
+    pub disk_mib: Option<u64>,
+    pub memory_mib: Option<u64>,
 }
 
 fn to_i64(v: u64) -> i64 {
@@ -466,7 +493,17 @@ fn clean(s: &str) -> String {
 
 macro_rules! select_sql {
     () => {
-        "SELECT lease_id, drone, class, scope, repo, run_id, job_id, job_name, leased_at, finished_at, exit_code, duration_secs, start_sample, end_sample FROM lease_hosts"
+        "SELECT h.lease_id, h.drone, h.class, h.scope, h.repo, h.run_id, h.job_id, h.job_name,
+                h.leased_at, h.finished_at, h.exit_code, h.duration_secs, l.exit_code AS lease_exit_code,
+                l.duration_secs AS lease_duration_secs, h.start_sample, h.end_sample,
+                h.requested_disk_mib, h.requested_memory_mib,
+                l.reserve_mib AS reservation_override_mib, l.oom_killed,
+                l.oom_killed_reported,
+                COALESCE(h.peak_rss_mib, l.peak_rss_mib) AS peak_rss_mib,
+                COALESCE(h.peak_work_disk_mib, l.peak_work_disk_mib) AS peak_work_disk_mib,
+                COALESCE(h.peak_cache_slot_disk_mib, l.peak_cache_slot_disk_mib) AS peak_cache_slot_disk_mib,
+                COALESCE(l.outcome, h.outcome) AS lease_outcome, l.preempted_at
+         FROM lease_hosts h LEFT JOIN leases l ON l.id = h.lease_id"
     };
 }
 
@@ -485,11 +522,18 @@ impl Store {
         let end = report.and_then(|r| r.end.clone()).map(|s| s.sanitized(now));
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
-            "INSERT INTO lease_hosts (lease_id, drone, class, scope, leased_at, finished_at, exit_code, duration_secs, start_sample, end_sample)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO lease_hosts (lease_id, drone, class, scope, leased_at, finished_at, exit_code, duration_secs,
+                                      peak_rss_mib, peak_work_disk_mib, peak_cache_slot_disk_mib, outcome,
+                                      start_sample, end_sample)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(lease_id) DO UPDATE SET
-               finished_at = excluded.finished_at, exit_code = excluded.exit_code,
-               duration_secs = excluded.duration_secs,
+               finished_at = COALESCE(finished_at, excluded.finished_at),
+               exit_code = COALESCE(exit_code, excluded.exit_code),
+               duration_secs = COALESCE(duration_secs, excluded.duration_secs),
+               peak_rss_mib = COALESCE(peak_rss_mib, excluded.peak_rss_mib),
+               peak_work_disk_mib = COALESCE(peak_work_disk_mib, excluded.peak_work_disk_mib),
+               peak_cache_slot_disk_mib = COALESCE(peak_cache_slot_disk_mib, excluded.peak_cache_slot_disk_mib),
+               outcome = COALESCE(outcome, excluded.outcome),
                start_sample = COALESCE(excluded.start_sample, start_sample),
                end_sample = COALESCE(excluded.end_sample, end_sample)",
         )
@@ -501,6 +545,10 @@ impl Store {
         .bind(now)
         .bind(i64::from(result.exit_code))
         .bind(to_i64(result.duration_secs))
+        .bind(result.peak_rss_mib.map(to_i64))
+        .bind(result.peak_work_disk_mib.map(to_i64))
+        .bind(result.peak_cache_slot_disk_mib.map(to_i64))
+        .bind(result.outcome.as_str())
         .bind(json(start.as_ref())?)
         .bind(json(end.as_ref())?)
         .execute(&self.pool)
@@ -516,18 +564,24 @@ impl Store {
         run_id: u64,
         job_id: u64,
         job_name: &str,
+        requested: JobResourceRequests,
     ) -> Result<(), StoreError> {
         let name = clean(job_name);
         let run_id = (run_id != 0).then(|| to_i64(run_id));
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
-            "INSERT INTO lease_hosts (lease_id, drone, class, scope, leased_at, repo, run_id, job_id, job_name)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO lease_hosts (lease_id, drone, class, scope, leased_at, repo, run_id, job_id, job_name,
+                                      requested_disk_mib, requested_memory_mib)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(lease_id) DO UPDATE SET
                repo = excluded.repo, run_id = COALESCE(excluded.run_id, run_id),
-               job_id = excluded.job_id, job_name = COALESCE(excluded.job_name, job_name)
+               job_id = excluded.job_id, job_name = COALESCE(excluded.job_name, job_name),
+               requested_disk_mib = COALESCE(excluded.requested_disk_mib, requested_disk_mib),
+               requested_memory_mib = COALESCE(excluded.requested_memory_mib, requested_memory_mib)
              WHERE job_id IS NOT excluded.job_id OR run_id IS NOT COALESCE(excluded.run_id, run_id)
-               OR job_name IS NOT COALESCE(excluded.job_name, job_name)",
+               OR job_name IS NOT COALESCE(excluded.job_name, job_name)
+               OR requested_disk_mib IS NOT COALESCE(excluded.requested_disk_mib, requested_disk_mib)
+               OR requested_memory_mib IS NOT COALESCE(excluded.requested_memory_mib, requested_memory_mib)",
         )
         .bind(&lease.id)
         .bind(&lease.drone)
@@ -538,6 +592,8 @@ impl Store {
         .bind(run_id)
         .bind(to_i64(job_id))
         .bind((!name.is_empty()).then_some(name))
+        .bind(requested.disk_mib.map(to_i64))
+        .bind(requested.memory_mib.map(to_i64))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -552,7 +608,7 @@ impl Store {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let row = sqlx::query(concat!(
             select_sql!(),
-            " WHERE job_id = ? ORDER BY leased_at DESC LIMIT 1"
+            " WHERE h.job_id = ? ORDER BY h.leased_at DESC LIMIT 1"
         ))
         .bind(to_i64(job_id))
         .fetch_optional(&self.pool)
@@ -567,7 +623,7 @@ impl Store {
         cpu_psi_pct: f64,
     ) -> Result<Option<JobHostView>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let row = sqlx::query(concat!(select_sql!(), " WHERE lease_id = ?"))
+        let row = sqlx::query(concat!(select_sql!(), " WHERE h.lease_id = ?"))
             .bind(lease_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -579,16 +635,24 @@ impl Store {
         &self,
         run_id: u64,
         cpu_psi_pct: f64,
-    ) -> Result<Vec<JobHostView>, StoreError> {
+    ) -> Result<(Vec<JobHostView>, bool), StoreError> {
+        let limit = MAX_RUN_HOST_ROWS;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(concat!(
             select_sql!(),
-            " WHERE run_id = ? ORDER BY leased_at, lease_id LIMIT 1000"
+            " WHERE h.run_id = ? ORDER BY h.leased_at, h.lease_id LIMIT ?"
         ))
         .bind(to_i64(run_id))
+        .bind(limit + 1)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(|r| view(r, cpu_psi_pct)).collect()
+        let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
+        let jobs = rows
+            .iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|r| view(r, cpu_psi_pct))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok((jobs, truncated))
     }
 
     /// Drop rows granted before `before`, then all but the newest `max_rows`.
@@ -630,6 +694,25 @@ fn view(r: &sqlx::sqlite::SqliteRow, cpu_psi_pct: f64) -> Result<JobHostView, St
         .and_then(|(s, e)| during(s, e));
     let reasons = slow_host_reasons(start.as_ref(), during.as_ref(), cpu_psi_pct);
     let u = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok());
+    let exit_code = r
+        .get::<Option<i64>, _>("lease_exit_code")
+        .or_else(|| r.get("exit_code"))
+        .and_then(|v| i32::try_from(v).ok());
+    let stored_outcome: Option<JobOutcome> = r
+        .get::<Option<String>, _>("lease_outcome")
+        .as_deref()
+        .map(enum_from)
+        .transpose()?;
+    let outcome = stored_outcome
+        .filter(|outcome| *outcome != JobOutcome::Unknown)
+        .unwrap_or_else(|| {
+            JobOutcome::from_result(
+                exit_code.unwrap_or(-1),
+                r.get::<Option<i64>, _>("preempted_at").is_some(),
+            )
+        });
+    let oom_killed = r.get::<bool, _>("oom_killed");
+    let oom_killed_reported = r.get::<bool, _>("oom_killed_reported");
     Ok(JobHostView {
         lease_id: r.get("lease_id"),
         drone: r.get("drone"),
@@ -641,10 +724,18 @@ fn view(r: &sqlx::sqlite::SqliteRow, cpu_psi_pct: f64) -> Result<JobHostView, St
         job_name: r.get("job_name"),
         leased_at: r.get("leased_at"),
         finished_at: r.get("finished_at"),
-        duration_secs: u(r.get("duration_secs")),
-        exit_code: r
-            .get::<Option<i64>, _>("exit_code")
-            .and_then(|v| i32::try_from(v).ok()),
+        duration_secs: u(r
+            .get::<Option<i64>, _>("lease_duration_secs")
+            .or_else(|| r.get("duration_secs"))),
+        exit_code,
+        peak_rss_mib: u(r.get("peak_rss_mib")),
+        peak_work_disk_mib: u(r.get("peak_work_disk_mib")),
+        peak_cache_slot_disk_mib: u(r.get("peak_cache_slot_disk_mib")),
+        requested_disk_mib: u(r.get("requested_disk_mib")),
+        requested_memory_mib: u(r.get("requested_memory_mib")),
+        reservation_override_mib: u(r.get("reservation_override_mib")),
+        oom_killed: (oom_killed || oom_killed_reported).then_some(oom_killed),
+        outcome,
         start,
         end,
         during,
@@ -925,7 +1016,11 @@ mod tests {
             exit_code: 1,
             duration_secs: 90,
             peak_rss_mib: None,
+            peak_work_disk_mib: None,
+            peak_cache_slot_disk_mib: None,
+            outcome: JobOutcome::Failure,
             oom_killed: false,
+            oom_killed_reported: true,
         };
         let start = HostSample {
             at: 110,
@@ -949,19 +1044,28 @@ mod tests {
             end: Some(end),
         };
         // a: job seen first, result later.
-        s.bind_lease_host_job(&a, "o/r", 7, 70, "e2e (shard 3)")
-            .await
-            .unwrap();
+        s.bind_lease_host_job(
+            &a,
+            "o/r",
+            7,
+            70,
+            "e2e (shard 3)",
+            JobResourceRequests::default(),
+        )
+        .await
+        .unwrap();
         s.record_lease_host(&a, &result, Some(&report), 220)
             .await
             .unwrap();
         // b: result first (old drone, no samples), job later.
         s.record_lease_host(&b, &result, None, 230).await.unwrap();
-        s.bind_lease_host_job(&b, "o/r", 7, 71, "lint")
+        s.bind_lease_host_job(&b, "o/r", 7, 71, "lint", JobResourceRequests::default())
             .await
             .unwrap();
         // c: another run.
-        s.bind_lease_host_job(&c, "o/r", 8, 80, "x").await.unwrap();
+        s.bind_lease_host_job(&c, "o/r", 8, 80, "x", JobResourceRequests::default())
+            .await
+            .unwrap();
 
         let v = s.job_host(70, 30.0).await.unwrap().unwrap();
         assert_eq!(v.drone, "shared-box");
@@ -983,7 +1087,8 @@ mod tests {
         assert!(!old.slow_host);
         assert_eq!(old.exit_code, Some(1));
 
-        let run = s.run_hosts(7, 30.0).await.unwrap();
+        let (run, truncated) = s.run_hosts(7, 30.0).await.unwrap();
+        assert!(!truncated);
         assert_eq!(
             run.iter().map(|v| v.lease_id.as_str()).collect::<Vec<_>>(),
             ["a", "b"]
@@ -991,9 +1096,16 @@ mod tests {
         assert!(s.job_host(999, 30.0).await.unwrap().is_none());
 
         // Re-binding the same job is a no-op; a retried result keeps samples.
-        s.bind_lease_host_job(&a, "o/r", 7, 70, "e2e (shard 3)")
-            .await
-            .unwrap();
+        s.bind_lease_host_job(
+            &a,
+            "o/r",
+            7,
+            70,
+            "e2e (shard 3)",
+            JobResourceRequests::default(),
+        )
+        .await
+        .unwrap();
         s.record_lease_host(&a, &result, None, 240).await.unwrap();
         assert!(s.job_host(70, 30.0).await.unwrap().unwrap().start.is_some());
 
@@ -1002,5 +1114,95 @@ mod tests {
         assert!(s.job_host(70, 30.0).await.unwrap().is_none());
         assert!(s.job_host(71, 30.0).await.unwrap().is_none());
         assert!(s.job_host(80, 30.0).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn run_rows_include_resource_peaks_reservations_oom_and_coverage() {
+        let s = Store::open_in_memory().await.unwrap();
+        s.enroll("shared-box", "hash", 1).await.unwrap();
+        let cases = [
+            ("success", 81, 0, JobOutcome::Success, false, true),
+            ("failure", 82, 1, JobOutcome::Failure, false, true),
+            ("killed", 83, 137, JobOutcome::Killed, false, false),
+            ("legacy-oom", 84, 137, JobOutcome::Killed, true, false),
+        ];
+        for (id, job_id, exit_code, expected_outcome, oom_killed, oom_reported) in cases {
+            let mut lease = lease(id, 100);
+            if id == "success" {
+                lease.reserve_mib = Some(12_288);
+            }
+            s.insert_lease(&lease).await.unwrap();
+            let result = LeaseResult {
+                exit_code,
+                duration_secs: 90,
+                peak_rss_mib: Some(2048),
+                peak_work_disk_mib: Some(4096),
+                peak_cache_slot_disk_mib: Some(8192),
+                outcome: JobOutcome::from_result(exit_code, false),
+                oom_killed,
+                oom_killed_reported: oom_reported,
+            };
+            s.finish_lease(&lease.id, "shared-box", &result, 220)
+                .await
+                .unwrap();
+            s.bind_lease_host_job(
+                &lease,
+                "o/r",
+                9,
+                job_id,
+                id,
+                JobResourceRequests {
+                    disk_mib: Some(96 * 1024),
+                    memory_mib: Some(18 * 1024),
+                },
+            )
+            .await
+            .unwrap();
+            s.record_lease_host(&lease, &result, None, 220)
+                .await
+                .unwrap();
+
+            let job = s.job_host(job_id, 30.0).await.unwrap().unwrap();
+            assert_eq!(job.outcome, expected_outcome);
+            assert_eq!(job.peak_rss_mib, Some(2048));
+            assert_eq!(job.peak_work_disk_mib, Some(4096));
+            assert_eq!(job.peak_cache_slot_disk_mib, Some(8192));
+            assert_eq!(job.requested_disk_mib, Some(96 * 1024));
+            assert_eq!(job.requested_memory_mib, Some(18 * 1024));
+            assert_eq!(
+                job.reservation_override_mib,
+                (id == "success").then_some(12_288)
+            );
+            assert_eq!(
+                job.oom_killed,
+                (oom_killed || oom_reported).then_some(oom_killed)
+            );
+            let wire = serde_json::to_value(job).unwrap();
+            assert_eq!(wire["outcome"], expected_outcome.as_str());
+            assert_eq!(wire["peak_work_disk_mib"], 4096);
+            assert_eq!(wire["requested_memory_mib"], 18 * 1024);
+            assert_eq!(
+                wire["reservation_override_mib"].as_u64(),
+                (id == "success").then_some(12_288)
+            );
+            assert_eq!(
+                wire["oom_killed"].as_bool(),
+                (oom_killed || oom_reported).then_some(oom_killed)
+            );
+        }
+
+        let (run_rows, truncated) = s.run_hosts(9, 30.0).await.unwrap();
+        assert_eq!(run_rows.len(), 4);
+        assert!(!truncated);
+
+        assert_eq!(s.remove_drone("shared-box").await.unwrap(), Some(0));
+        let retained = s.job_host(83, 30.0).await.unwrap().unwrap();
+        assert_eq!(retained.outcome, JobOutcome::Killed);
+        assert_eq!(retained.peak_rss_mib, Some(2048));
+        assert_eq!(retained.peak_work_disk_mib, Some(4096));
+        assert_eq!(retained.peak_cache_slot_disk_mib, Some(8192));
+        assert_eq!(retained.requested_disk_mib, Some(96 * 1024));
+        assert_eq!(retained.requested_memory_mib, Some(18 * 1024));
+        assert_eq!(retained.oom_killed, None);
     }
 }
