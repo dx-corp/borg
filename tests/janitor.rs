@@ -261,7 +261,7 @@ async fn a_delivery_run_whose_job_starts_before_the_cancel_is_kept() {
     {
         let mut st = h.state();
         st.pr_runs.push(publish_run(1, "queued", "a"));
-        st.pr_runs.push(publish_run(2, "queued", "b"));
+        st.pr_runs.push(publish_run(2, "in_progress", "b"));
     }
     // The run still reads `queued` when its first job starts, after the jobs
     // were first read and while the janitor rereads the run.
@@ -367,19 +367,48 @@ fn selected(h: &Harness, run: u64, leg: (&str, Option<&str>)) {
 #[tokio::test]
 async fn delivery_runs_whose_publish_legs_all_wait_are_superseded_by_the_newest() {
     // A backlog: selection ran for every push, and no publish leg has a
-    // runner. Only the newest run stays.
+    // runner. The newest run stays, and the oldest, which is next in line.
     let h = Harness::start(light_delivery_rule(None)).await;
-    for (id, sha) in [(1, "a"), (2, "b"), (3, "c")] {
+    for (id, sha) in [(1, "a"), (2, "b"), (3, "c"), (4, "d")] {
         h.state().pr_runs.push(publish_run(id, "queued", sha));
         selected(&h, id, ("queued", None));
     }
     let r = h.janitor_pass().await;
     assert_eq!(
         (r.superseded_push, r.cancelled, r.started_push),
-        (2, 2, 0),
+        (3, 2, 0),
         "{r:?}"
     );
-    assert_eq!(h.state().cancelled, [1, 2]);
+    assert_eq!(h.state().cancelled, [2, 3]);
+}
+
+#[tokio::test]
+async fn steady_merges_never_cancel_the_delivery_run_next_in_line() {
+    // Until 2026-12-18 the queen cancelled every unstarted Publish Images run
+    // but the newest. With a merge between passes the newest was always
+    // replaced before it got a runner, and main stopped publishing.
+    let h = Harness::start(delivery_rule()).await;
+    h.state().pr_runs.push(publish_run(1, "queued", "s1"));
+    for id in 2..=6 {
+        h.state()
+            .pr_runs
+            .push(publish_run(id, "queued", &format!("s{id}")));
+        h.janitor_pass().await;
+        assert!(!h.state().cancelled.contains(&1), "after merge {id}");
+    }
+    assert_eq!(h.state().cancelled, [2, 3, 4, 5], "only the runs between");
+
+    // Run 1 gets its runner: run 6, now the oldest that waits, is next.
+    h.state()
+        .jobs
+        .push(json!({"id": 10, "run_id": 1, "status": "in_progress"}));
+    for id in 7..=8 {
+        h.state()
+            .pr_runs
+            .push(publish_run(id, "queued", &format!("s{id}")));
+        h.janitor_pass().await;
+    }
+    assert_eq!(h.state().cancelled, [2, 3, 4, 5, 7]);
 }
 
 #[tokio::test]
@@ -459,7 +488,7 @@ async fn a_publish_leg_that_starts_before_the_cancel_keeps_the_delivery_run() {
     h.state()
         .jobs
         .push(job(10, 1, "changes", "completed", Some("success")));
-    h.state().pr_runs.push(publish_run(2, "queued", "b"));
+    h.state().pr_runs.push(publish_run(2, "in_progress", "b"));
     let reached = std::sync::Arc::new(tokio::sync::Notify::new());
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     h.state().hold_run_read = Some((reached.clone(), release.clone()));
@@ -479,8 +508,8 @@ async fn a_publish_leg_that_starts_before_the_cancel_keeps_the_delivery_run() {
 #[tokio::test]
 async fn a_cancelled_delivery_run_that_stays_queued_is_force_cancelled() {
     let h = Harness::start(light_delivery_rule(Some(0))).await;
-    for (id, sha) in [(1, "a"), (2, "b")] {
-        h.state().pr_runs.push(publish_run(id, "queued", sha));
+    for (id, status, sha) in [(1, "queued", "a"), (2, "in_progress", "b")] {
+        h.state().pr_runs.push(publish_run(id, status, sha));
         selected(&h, id, ("queued", None));
     }
     h.state().stuck_on_cancel.push(1);
@@ -502,8 +531,8 @@ async fn a_cancelled_delivery_run_that_stays_queued_is_force_cancelled() {
 async fn a_stuck_cancelled_delivery_run_is_not_forced_without_the_setting_or_once_a_job_runs() {
     // No setting: the cancel is not repeated and nothing is forced.
     let h = Harness::start(light_delivery_rule(None)).await;
-    for (id, sha) in [(1, "a"), (2, "b")] {
-        h.state().pr_runs.push(publish_run(id, "queued", sha));
+    for (id, status, sha) in [(1, "queued", "a"), (2, "in_progress", "b")] {
+        h.state().pr_runs.push(publish_run(id, status, sha));
         selected(&h, id, ("queued", None));
     }
     h.state().stuck_on_cancel.push(1);
@@ -516,8 +545,8 @@ async fn a_stuck_cancelled_delivery_run_is_not_forced_without_the_setting_or_onc
     // With the setting, a job that started after the cancel (the run's own
     // end-of-run catch-up) is left to finish.
     let h = Harness::start(light_delivery_rule(Some(0))).await;
-    for (id, sha) in [(1, "a"), (2, "b")] {
-        h.state().pr_runs.push(publish_run(id, "queued", sha));
+    for (id, status, sha) in [(1, "queued", "a"), (2, "in_progress", "b")] {
+        h.state().pr_runs.push(publish_run(id, status, sha));
         selected(&h, id, ("queued", None));
     }
     h.state().stuck_on_cancel.push(1);

@@ -628,6 +628,8 @@ impl Janitor {
             push_workflows.extend(st.superseded_unstarted_workflows.iter().cloned());
         }
         let awaiting_cancel = self.force_stuck_delivery_cancels(repo, runs, report).await;
+        // The delivery workflows and branches whose next run is already kept.
+        let mut next_kept: BTreeSet<(u64, Option<&str>)> = BTreeSet::new();
         for (run, newer) in superseded_pushes(runs, &st.superseded_push_branches, &push_workflows) {
             // Cancelled in an earlier pass and not finished yet: the cancel
             // is not sent again.
@@ -659,6 +661,16 @@ impl Janitor {
                 report.started_push += 1;
                 continue;
             };
+            // `runs` is oldest first, so this is the delivery run next in line
+            // for a runner. While the newest has not started, cancelling this
+            // one too would let steady merges replace every waiting run before
+            // any starts, and nothing would be delivered.
+            if unstarted_only
+                && newer.status != "in_progress"
+                && next_kept.insert((run.workflow_id, run.head_branch.as_deref()))
+            {
+                continue;
+            }
             let outcome = self
                 .cancel_checked(repo, run, &why, self.settings.dry_run, unstarted_only)
                 .await;

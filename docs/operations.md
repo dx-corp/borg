@@ -1534,7 +1534,9 @@ reach:
   when a newer run of the same workflow is queued, running or pending, but
   only while none of their jobs has started. The newest run is never
   cancelled, a run with a started job is never cancelled, and
-  `workflow_dispatch` runs are never candidates. List a workflow only when
+  `workflow_dispatch` runs are never candidates. Until the newest run is
+  running, the oldest unstarted one is kept too: it is next in line for a
+  runner, and nothing replaces it, so steady merges cannot starve delivery. List a workflow only when
   its newest run publishes what an older one would (publish.yml selects every
   image whose closure key has no published image, whichever commit changed
   it).
