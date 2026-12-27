@@ -8,12 +8,15 @@ use std::path::Path;
 use borg::drone::caches::{rustflags, sccache};
 use borg::drone::exec::{Exec, Output, SystemExec};
 
-/// Keep each fixture's local cache independent of runner backend settings.
+/// Keep each fixture's local cache independent of the caller's cache and
+/// incremental-build settings.
 struct FixtureExec;
 
 impl Exec for FixtureExec {
     fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output> {
-        let mut argv = Vec::new();
+        // sccache refuses to compile while an inherited CARGO_INCREMENTAL is
+        // set; a fixture that wants it sets it after this.
+        let mut argv = vec!["-u".to_owned(), "CARGO_INCREMENTAL".to_owned()];
         for name in std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
             .filter(|name| name.starts_with("SCCACHE_"))
@@ -47,7 +50,18 @@ fn run_with(env: &[(String, String)], program: &str, args: &[&str]) -> bool {
     argv.push(program.to_owned());
     argv.extend(args.iter().map(|a| (*a).to_owned()));
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-    FixtureExec.run("env", &argv).is_ok_and(|o| o.success)
+    match FixtureExec.run("env", &argv) {
+        Ok(output) => {
+            if !output.success {
+                eprintln!("{program} {args:?} failed: {output:?}");
+            }
+            output.success
+        }
+        Err(error) => {
+            eprintln!("{program} {args:?} did not start: {error}");
+            false
+        }
+    }
 }
 
 struct TestServer {

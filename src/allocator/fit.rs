@@ -22,7 +22,7 @@
 //! drone closest to fitting it ([`super::Reservation`]), and smaller work of
 //! its key is kept off that drone until it drains enough to take it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,250 @@ pub struct MintFit {
 /// here is sized by [`MintMem`](super::MintMem) as before.
 pub type MintFits = BTreeMap<(Class, Scope), MintFit>;
 
+#[derive(Clone, Copy)]
+struct PendingJob {
+    need_mib: u64,
+    step_index: usize,
+}
+
+/// Jobs already covered by pending runners or deploy standbys that can run them.
+pub(super) struct PendingCoverage {
+    exact_classes: BTreeSet<Class>,
+    covered: BTreeMap<(Class, Scope), u32>,
+    standby_covered: BTreeMap<(Class, Scope), u32>,
+    pr_for_main: BTreeMap<Class, u32>,
+    remaining: MintFits,
+}
+
+impl PendingCoverage {
+    pub(super) fn new(
+        input: &AllocatorInput,
+        known: impl Fn(&str) -> bool,
+        standbys: &[&ActiveLease],
+    ) -> Self {
+        let queued = super::sum_counts(input.demand.iter().map(|d| (d.class, d.scope, d.count)));
+        let mut exact_classes = BTreeSet::new();
+        let mut jobs = BTreeMap::new();
+        for class in Class::ALL {
+            let keys: Vec<((Class, Scope), u32)> = queued
+                .iter()
+                .filter_map(|(&(c, scope), &count)| {
+                    (c == class && count > 0).then_some(((c, scope), count))
+                })
+                .collect();
+            if !keys.is_empty()
+                && keys.iter().all(|&(key, count)| {
+                    input
+                        .mint_fit
+                        .get(&key)
+                        .is_some_and(|fit| fit.steps.len() == count as usize)
+                })
+            {
+                exact_classes.insert(class);
+                for &(key, count) in &keys {
+                    let fit = &input.mint_fit[&key];
+                    let cover = input.mint_spec(key.0, key.1).mem_mib.max(1);
+                    jobs.insert(
+                        key,
+                        fit.steps
+                            .iter()
+                            .enumerate()
+                            .map(|(step_index, step)| PendingJob {
+                                need_mib: step.need_mib.max(fit.floor_mib).min(cover).max(1),
+                                step_index,
+                            })
+                            .take(count as usize)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+
+        let mut pending: BTreeMap<(Class, Scope), Vec<u64>> = BTreeMap::new();
+        for lease in input
+            .leases
+            .iter()
+            .filter(|l| l.state == LeaseState::Pending && known(&l.drone_id))
+        {
+            pending
+                .entry((lease.class, lease.scope))
+                .or_default()
+                .push(lease.mem_on(&input.classes));
+        }
+        for capacities in pending.values_mut() {
+            capacities.sort_unstable();
+        }
+        let mut standby_mem: BTreeMap<Class, Vec<u64>> = BTreeMap::new();
+        for lease in standbys {
+            standby_mem
+                .entry(lease.class)
+                .or_default()
+                .push(lease.mem_on(&input.classes));
+        }
+        for capacities in standby_mem.values_mut() {
+            capacities.sort_unstable();
+        }
+
+        let mut removed: BTreeMap<(Class, Scope), BTreeSet<usize>> = BTreeMap::new();
+        let mut covered = BTreeMap::new();
+        let mut standby_covered = BTreeMap::new();
+        let mut pr_for_main = BTreeMap::new();
+        for &class in &exact_classes {
+            assign_pending_jobs(
+                class,
+                Scope::Main,
+                pending.remove(&(class, Scope::Main)).unwrap_or_default(),
+                &mut jobs,
+                &mut removed,
+                &mut covered,
+            );
+            let (from_pr, pr_left) = assign_pending_jobs(
+                class,
+                Scope::Main,
+                pending.remove(&(class, Scope::Pr)).unwrap_or_default(),
+                &mut jobs,
+                &mut removed,
+                &mut covered,
+            );
+            pr_for_main.insert(class, from_pr);
+            assign_pending_jobs(
+                class,
+                Scope::Pr,
+                pr_left,
+                &mut jobs,
+                &mut removed,
+                &mut covered,
+            );
+            assign_pending_jobs(
+                class,
+                Scope::Deploy,
+                pending.remove(&(class, Scope::Deploy)).unwrap_or_default(),
+                &mut jobs,
+                &mut removed,
+                &mut covered,
+            );
+            let (from_standby, _) = assign_pending_jobs(
+                class,
+                Scope::Deploy,
+                standby_mem.remove(&class).unwrap_or_default(),
+                &mut jobs,
+                &mut removed,
+                &mut standby_covered,
+            );
+            standby_covered.insert((class, Scope::Deploy), from_standby);
+        }
+
+        let mut remaining = input.mint_fit.clone();
+        for (key, indexes) in removed {
+            if let Some(fit) = remaining.get_mut(&key) {
+                fit.steps = fit
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !indexes.contains(index))
+                    .map(|(_, step)| step.clone())
+                    .collect();
+            }
+        }
+
+        let mut legacy_pending: Vec<&ActiveLease> = input
+            .leases
+            .iter()
+            .filter(|l| {
+                l.state == LeaseState::Pending
+                    && known(&l.drone_id)
+                    && !exact_classes.contains(&l.class)
+            })
+            .collect();
+        legacy_pending.sort_by_key(|l| std::cmp::Reverse(l.mem_on(&input.classes)));
+        for lease in legacy_pending {
+            let cover = input.mint_spec(lease.class, lease.scope).mem_mib;
+            let Some(fit) = remaining.get_mut(&(lease.class, lease.scope)) else {
+                continue;
+            };
+            let held = lease.mem_on(&input.classes);
+            let size = |step: &FitStep| step.need_mib.max(fit.floor_mib).min(cover);
+            let covered = fit
+                .steps
+                .iter()
+                .position(|step| size(step) <= held)
+                .or_else(|| {
+                    (0..fit.steps.len())
+                        .min_by_key(|&i| (size(&fit.steps[i]), std::cmp::Reverse(i)))
+                });
+            if let Some(index) = covered {
+                fit.steps.remove(index);
+            }
+        }
+
+        Self {
+            exact_classes,
+            covered,
+            standby_covered,
+            pr_for_main,
+            remaining,
+        }
+    }
+
+    pub(super) fn fit_aware(&self, class: Class) -> bool {
+        self.exact_classes.contains(&class)
+    }
+
+    pub(super) fn covered(&self, class: Class, scope: Scope) -> u32 {
+        self.covered.get(&(class, scope)).copied().unwrap_or(0)
+    }
+
+    pub(super) fn standby_covered(&self, class: Class) -> u32 {
+        self.standby_covered
+            .get(&(class, Scope::Deploy))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn pr_for_main(&self, class: Class) -> u32 {
+        self.pr_for_main.get(&class).copied().unwrap_or(0)
+    }
+
+    pub(super) fn into_remaining(self) -> MintFits {
+        self.remaining
+    }
+}
+
+fn assign_pending_jobs(
+    class: Class,
+    scope: Scope,
+    pending: Vec<u64>,
+    jobs: &mut BTreeMap<(Class, Scope), Vec<PendingJob>>,
+    removed: &mut BTreeMap<(Class, Scope), BTreeSet<usize>>,
+    covered: &mut BTreeMap<(Class, Scope), u32>,
+) -> (u32, Vec<u64>) {
+    let key = (class, scope);
+    let mut count = 0;
+    let mut leftover = Vec::new();
+    for held in pending {
+        let Some(queue) = jobs.get_mut(&key) else {
+            leftover.push(held);
+            continue;
+        };
+        let Some(index) = queue
+            .iter()
+            .position(|job| job.need_mib <= held.saturating_add(crate::jobmem::MISPAIR_SLACK_MIB))
+        else {
+            leftover.push(held);
+            continue;
+        };
+        removed
+            .entry(key)
+            .or_default()
+            .insert(queue.remove(index).step_index);
+        count += 1;
+    }
+    if count > 0 {
+        *covered.entry(key).or_default() += count;
+    }
+    (count, leftover)
+}
+
 /// A larger queued job a grant was not sized for, because no drone had room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FitSkip {
@@ -92,32 +336,8 @@ pub(super) struct FitLadders {
 }
 
 impl FitLadders {
-    /// The input's ladders, less the jobs pending runners already cover: each
-    /// pending runner, largest first, covers the oldest job it is sized for,
-    /// else the smallest job left. A large job no pending runner can hold
-    /// stays uncovered, so it keeps its turn.
-    pub(super) fn new(input: &AllocatorInput, known: impl Fn(&str) -> bool) -> Self {
-        let mut left = input.mint_fit.clone();
-        let mut pending: Vec<&ActiveLease> = input
-            .leases
-            .iter()
-            .filter(|l| l.state == LeaseState::Pending && known(&l.drone_id))
-            .collect();
-        pending.sort_by_key(|l| std::cmp::Reverse(l.mem_on(&input.classes)));
-        for lease in pending {
-            let cover = input.mint_spec(lease.class, lease.scope).mem_mib;
-            let Some(fit) = left.get_mut(&(lease.class, lease.scope)) else {
-                continue;
-            };
-            let held = lease.mem_on(&input.classes);
-            let size = |s: &FitStep| s.need_mib.max(fit.floor_mib).min(cover);
-            let covered = fit.steps.iter().position(|s| size(s) <= held).or_else(|| {
-                (0..fit.steps.len()).min_by_key(|&i| (size(&fit.steps[i]), std::cmp::Reverse(i)))
-            });
-            if let Some(i) = covered {
-                fit.steps.remove(i);
-            }
-        }
+    /// The input's ladders less jobs covered by eligible existing capacity.
+    pub(super) fn new(left: MintFits) -> Self {
         Self {
             left,
             held: BTreeMap::new(),

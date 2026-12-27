@@ -1259,6 +1259,21 @@ fn a_wave_never_drains_the_last_drone_carrying_a_label() {
         "{why}"
     );
 
+    // Nor does a shared drone that carries it: it runs main and pull request
+    // work, never deploy work. 12/26: the shared burst pool carried the label,
+    // so pve50 was cordoned behind a promotion that waited on a smoke test
+    // only pve50 could run.
+    let mut g = f.clone();
+    let mut shared = gcp(&["cgroup-host-ns"]);
+    shared.name = "gcp-shared-1".to_owned();
+    shared.trust = Trust::Shared;
+    g.push(shared);
+    g.push(gcp(&["gcp-usc1"]));
+    let a = advance(1000, &s, OLD, NEW, Some(last_wave(1000)), &g, &[], &[]);
+    assert!(!a.state.members.contains(&"borg-deploy".to_owned()));
+    let why = a.waiting.as_deref().unwrap();
+    assert!(why.contains("carrying cgroup-host-ns"), "{why}");
+
     // One that carries it (and more) does.
     let mut g = f.clone();
     g.push(gcp(&["cgroup-host-ns", "gcp-usc1"]));

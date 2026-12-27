@@ -465,6 +465,9 @@ impl Queen {
     /// - a standby, and a busy lease whose job is not in the listing, keep
     ///   what they hold.
     ///
+    /// A `borg-mem-<N>g` label on the job, or on the runner until its job is
+    /// known, is the least the lease reserves.
+    ///
     /// Changes are written to the store and to `active`. In dry-run nothing
     /// is written and the view reports what would be reserved.
     pub(super) async fn size_leases(
@@ -521,12 +524,14 @@ impl Queen {
             }
         };
         let (plain, labelled) = (sizes(false), sizes(true));
-        // Per runner, the job in progress on it: repository, workflow, name.
-        let running: HashMap<&str, (&str, Option<u64>, &str)> = observed
+        // Per runner, the job in progress on it: repository, workflow, name,
+        // and the job's own labels when GitHub reports them.
+        type OnRunner<'a> = (&'a str, Option<u64>, &'a str, Option<&'a [String]>);
+        let running: HashMap<&str, OnRunner<'_>> = observed
             .iter()
             .filter(|(_, j)| j.status == "in_progress")
             .filter_map(|(repo, j)| {
-                let job = (*repo, j.workflow_id, j.name.as_str());
+                let job = (*repo, j.workflow_id, j.name.as_str(), j.labels.as_deref());
                 Some((j.runner_name.as_deref()?, job))
             })
             .collect();
@@ -537,15 +542,13 @@ impl Queen {
         for lease in active.iter_mut() {
             let class_mem = classes.spec(lease.class).mem_mib;
             // The lease's class is the job's: its runner carries that label.
-            let job =
-                running
-                    .get(lease.runner_name.as_str())
-                    .map(|&(repo, workflow_id, job_name)| JobRef {
-                        repo,
-                        workflow_id,
-                        job_name,
-                        class: lease.class,
-                    });
+            let on_runner = running.get(lease.runner_name.as_str());
+            let job = on_runner.map(|&(repo, workflow_id, job_name, _)| JobRef {
+                repo,
+                workflow_id,
+                job_name,
+                class: lease.class,
+            });
             let wanted = match (job, lease.state) {
                 (Some(job), _) => bound_reserve(
                     &profiles,
@@ -575,12 +578,27 @@ impl Queen {
                 }
                 (None, _) => lease.reserve_mib,
             };
-            // The memory its runner's labels declare is the least it holds,
-            // whatever was learned.
-            let floor = mem_labels_mib(&lease.labels);
+            // The memory a job's labels declare is the least its lease holds,
+            // whatever was learned. GitHub hands a labelled runner to any job
+            // whose labels it covers, so once the job is known its own labels
+            // count, not the runner's. Until then, or when GitHub does not
+            // report them, the runner's do. A busy lease whose job is not in
+            // this listing keeps what it holds: it was minted over the floor,
+            // or lowered when its job was seen.
+            let minted_floor = mem_labels_mib(&lease.labels);
+            let floor = match (on_runner, lease.state) {
+                (Some((_, _, _, Some(labels))), _) => mem_labels_mib(labels),
+                (Some(_), _) | (None, LeaseStatus::Pending) => minted_floor,
+                (None, _) => None,
+            };
             let wanted = floored_reserve(wanted, class_mem, floor);
-            // Dry-run holds class sizes, like off, never under the floor.
-            let held = floored_reserve(wanted.filter(|_| applied), class_mem, floor);
+            // Dry-run holds class sizes, like off, never under the memory the
+            // runner was minted for.
+            let held = if applied {
+                wanted
+            } else {
+                floored_reserve(None, class_mem, minted_floor)
+            };
             self.reserve(lease, held, job).await;
             let e = by_class.entry(lease.class).or_insert(ClassReserved {
                 class: lease.class,

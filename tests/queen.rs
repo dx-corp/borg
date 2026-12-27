@@ -121,11 +121,18 @@ async fn queue_stages_use_github_identity_and_preserve_drone_telemetry() {
     assert!(queued.started_at.is_none());
 
     let mut job = running_feedback_job(&lease, 81);
+    job["run_id"] = json!(9001);
     let created = OffsetDateTime::from_unix_timestamp(queued.queued_at).unwrap();
     let start = OffsetDateTime::now_utc() + time::Duration::seconds(1);
     job["created_at"] = json!(created.format(&Rfc3339).unwrap());
     job["started_at"] = json!(start.format(&Rfc3339).unwrap());
     job["labels"] = json!(["borg-ci-light-pr"]);
+    job["status"] = json!("in_progress");
+    job["conclusion"] = Value::Null;
+    job["completed_at"] = Value::Null;
+    h.state().jobs = vec![job.clone()];
+    h.tick().await;
+
     job["status"] = json!("completed");
     job["conclusion"] = json!("success");
     job["completed_at"] = json!(
@@ -142,7 +149,8 @@ async fn queue_stages_use_github_identity_and_preserve_drone_telemetry() {
         &id,
         json!({
             "exit_code": 0, "duration_secs": 10,
-            "telemetry": {"job_name": "drone name", "repo": repo, "conclusion": "success"}
+            "telemetry": {"job_name": "drone name", "repo": repo, "run_id": 9001,
+                          "conclusion": "success"}
         }),
     )
     .await;
@@ -170,6 +178,43 @@ async fn queue_stages_use_github_identity_and_preserve_drone_telemetry() {
         assert_eq!(stage.samples, 1);
         assert_eq!(stage.p50_secs, stage.p95_secs);
     }
+
+    let history: Value = h
+        .http
+        .get(format!("{}/runs/9001", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history["run_id"], 9001);
+    assert_eq!(history["queue_retention_days"], 30);
+    assert_eq!(history["resource_retention_secs"], 7 * 24 * 60 * 60);
+    assert_eq!(history["queue_phases_truncated"], false);
+    assert_eq!(history["resource_rows_truncated"], false);
+    assert_eq!(history["queue_phases"][0]["job_id"], 81);
+    assert_eq!(
+        history["queue_phases"][0]["repo"].as_str(),
+        Some(repo.as_str())
+    );
+    assert!(history["queue_phases"][0]["phases"]["total_secs"].is_number());
+    assert!(history["limitations"].as_array().unwrap().len() >= 4);
+    let placement = &history["placement_evidence"][0];
+    assert_eq!(placement["class"], "light");
+    assert_eq!(placement["scope"], "pr");
+    assert_eq!(placement["association"], "class_scope_window_only");
+    assert_eq!(placement["history_status"], "retained");
+    assert_eq!(
+        placement["job_specific_attribution"],
+        "unavailable_at_decision"
+    );
+    assert_eq!(
+        placement["decisions"][0]["compatible_runner"],
+        "winner_selected"
+    );
+    assert_eq!(placement["decisions"][0]["outcome"], "granted");
+    assert!(placement["decisions"][0]["requested"]["mem_mib"].is_number());
 }
 
 fn labels(mint: &Value) -> Vec<String> {
@@ -1854,8 +1899,8 @@ async fn job_listing_reads_runs_concurrently_and_keeps_run_order() {
         let mut st = h.state();
         st.jobs_by_run = true;
         st.jobs_delay_ms = 40;
-        st.queued_runs = (1..=16).rev().collect();
-        st.jobs = (1..=16u64)
+        st.queued_runs = (1..=40).rev().collect();
+        st.jobs = (1..=40u64)
             .map(|run| {
                 json!({"id": 100 + run, "run_id": run, "status": "queued",
                        "labels": ["borg-ci-light"], "created_at": created})
@@ -1871,12 +1916,12 @@ async fn job_listing_reads_runs_concurrently_and_keeps_run_order() {
         .unwrap();
     assert_eq!(
         jobs.iter().map(|j| (j.run_id, j.id)).collect::<Vec<_>>(),
-        (1..=16u64).map(|run| (run, 100 + run)).collect::<Vec<_>>(),
+        (1..=40u64).map(|run| (run, 100 + run)).collect::<Vec<_>>(),
         "every run's jobs, in run-id order"
     );
     let peak = h.state().jobs_max_inflight;
     assert!(peak > 1, "jobs listings overlap (peak {peak})");
-    assert!(peak <= 8, "at most eight listings at once (peak {peak})");
+    assert!(peak <= 16, "at most 16 listings at once (peak {peak})");
 }
 
 #[tokio::test]
@@ -2218,7 +2263,57 @@ async fn a_pinned_deploy_job_takes_its_only_carrier_before_unpinned_deploy_work(
     // on-prem deploy drone carries. The deploy pass gave that drone's free
     // slot to an unpinned deploy check every time one freed, while the GCE
     // deploy drones had room, so the gate queued 15 to 17 minutes at a time.
-    let h = Harness::start(json!({"units": {"enabled": true}})).await;
+    pinned_deploy_job_takes_its_only_carrier(json!({"units": {"enabled": true}})).await;
+}
+
+#[tokio::test]
+async fn a_pool_that_takes_no_deploy_work_leaves_a_pinned_deploy_job_its_first_claim() {
+    // 2026-12-26: the shared burst pool, for main and pull-request work, also
+    // enrolls with `cgroup-host-ns`. That made the label read as one any pool
+    // drone could serve, so release smoke tests lost their first claim on
+    // borg-deploy-pve50 and queued for 25 to 50 minutes.
+    pinned_deploy_job_takes_its_only_carrier(json!({
+        "units": {"enabled": true},
+        "drone_expiry": {"burst_prefixes": ["gcp-shared-"]},
+        "burst": {
+            "enabled": true,
+            "dry_run": true,
+            "max_drones": 1,
+            "allowance": {
+                "approved_by": "founder", "approval": "test",
+                "expires_at": "2099-01-01T00:00:00Z",
+            },
+            "budget": {
+                "drone_hours_per_day": 24, "drone_hours_per_month": 700,
+                "max_estimated_usd_per_day": 60, "max_estimated_usd_per_month": 1500,
+            },
+            "scale_down": {"idle_secs": 900},
+            "gce": {
+                "project": "p", "network": "n", "subnet": "s",
+                "zones": ["us-central1-a"],
+            },
+            "pools": [{
+                "name": "shared",
+                "vm_prefix": "borg-gce-shared-",
+                "drone_prefix": "gcp-shared-",
+                "instance_template": "projects/p/global/instanceTemplates/t",
+                "machine_type": "n2d-standard-48",
+                "max_drones": 1,
+                "hourly_cost_usd": 2.14,
+                "trust": "shared",
+                "scale_up": {
+                    "classes": ["heavy", "medium"], "weights": {"main": 3, "pr": 1},
+                    "min_weighted_unmet": 6, "sustained_secs": 60,
+                },
+                "extra_labels": ["cgroup-host-ns"],
+            }],
+        },
+    }))
+    .await;
+}
+
+async fn pinned_deploy_job_takes_its_only_carrier(cfg: Value) {
+    let h = Harness::start(cfg).await;
     let pve = h.enroll("pve").await;
     let gce = h.enroll("gce").await;
     let pve_beat = json!({
@@ -2270,4 +2365,63 @@ async fn a_pinned_deploy_job_takes_its_only_carrier_before_unpinned_deploy_work(
             .any(|l| l.contains(&"borg-ci-light-deploy".to_owned())),
         "the unpinned deploy job goes to the other deploy drone: {on_gce:?}"
     );
+}
+
+fn labels_of(beat: &Value) -> Vec<Vec<String>> {
+    beat["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| serde_json::from_value(l["labels"].clone()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_runner_for_a_pinned_deploy_job_takes_no_other_deploy_work() {
+    // 2026-12-27: borg minted three runners on borg-deploy-pve50 for release
+    // smoke tests. They also carried the light deploy label, so GitHub gave
+    // two to UI checks that any deploy drone could run.
+    let h = Harness::start(json!({
+        "classes": {"aliases": {"release-smoke": {"class": "light", "scope": "deploy"}}},
+    }))
+    .await;
+    let pve = h.enroll("pve").await;
+    let beat = json!({"trust": "deploy", "extra_labels": ["cgroup-host-ns"]});
+    h.heartbeat_with(&pve, beat.clone()).await;
+    let light = "borg-ci-light-deploy".to_owned();
+    let smoke = "release-smoke".to_owned();
+
+    // An ordinary deploy job gets a general runner on the only drone.
+    h.queue_job(1, &light, 60);
+    h.tick().await;
+    let first = labels_of(&h.heartbeat_with(&pve, beat.clone()).await);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains(&light), "{first:?}");
+
+    // That runner may go to the ordinary job, so it does not cover the smoke
+    // test, which gets one no other job can take.
+    {
+        let created = (OffsetDateTime::now_utc() - time::Duration::seconds(60))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        h.state().jobs.push(json!({
+            "id": 2, "status": "queued",
+            "labels": ["release-smoke", "cgroup-host-ns"],
+            "created_at": created,
+        }));
+    }
+    h.tick().await;
+    let second = labels_of(&h.heartbeat_with(&pve, beat.clone()).await);
+    let own: Vec<_> = second.iter().filter(|l| !l.contains(&light)).collect();
+    assert_eq!(own.len(), 1, "{second:?}");
+    assert!(own[0].contains(&smoke) && own[0].contains(&"cgroup-host-ns".to_owned()));
+
+    // It covers the smoke test on later passes, and only that: a second
+    // ordinary job still gets a runner of its own.
+    let minted = h.state().mints.len();
+    h.tick().await;
+    assert_eq!(h.state().mints.len(), minted, "nothing is minted twice");
+    h.queue_job(3, &light, 60);
+    h.tick().await;
+    assert_eq!(h.state().mints.len(), minted + 1);
 }

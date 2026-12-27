@@ -55,10 +55,15 @@ use crate::github::{QueuedJob, WorkflowJob};
 use crate::hostlost::{HostLostRow, Outcome};
 use crate::store::{LeaseRow, Store, StoreError};
 
+/// Exit code Borg's runner reports after it has to kill a job process group.
+pub const KILLED_EXIT_CODE: i32 = 137;
+
 pub const MAX_STEPS: usize = 64;
 pub const MAX_NAME_CHARS: usize = 120;
 /// Rows the report reads at most (newest first).
 pub const MAX_REPORT_ROWS: i64 = 100_000;
+/// Bound the queue-phase response for one workflow run.
+pub const MAX_RUN_QUEUE_ROWS: i64 = 2_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +76,43 @@ pub enum Conclusion {
     #[default]
     #[serde(other)]
     Unknown,
+}
+
+/// The outcome of a Borg lease's runner process, independent of GitHub's
+/// eventual job conclusion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutcome {
+    Success,
+    Failure,
+    Killed,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl JobOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Killed => "killed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Derive the process outcome recorded with a lease result.
+    pub fn from_result(exit_code: i32, preempted: bool) -> Self {
+        if preempted || exit_code == KILLED_EXIT_CODE {
+            Self::Killed
+        } else if exit_code == 0 {
+            Self::Success
+        } else if exit_code > 0 {
+            Self::Failure
+        } else {
+            Self::Unknown
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +247,43 @@ impl QueueTiming {
             ("burst_enrollment", self.burst_enrollment_secs),
         ]
     }
+
+    pub fn phase_durations(&self) -> QueuePhaseDurations {
+        let [
+            (_, total),
+            (_, discovery),
+            (_, placement),
+            (_, runner_pickup),
+            (_, burst_enrollment),
+        ] = self.intervals();
+        QueuePhaseDurations {
+            total_secs: total,
+            discovery_secs: discovery,
+            placement_secs: placement,
+            runner_pickup_secs: runner_pickup,
+            burst_enrollment_secs: burst_enrollment,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuePhaseDurations {
+    pub total_secs: Option<u64>,
+    pub discovery_secs: Option<u64>,
+    pub placement_secs: Option<u64>,
+    pub runner_pickup_secs: Option<u64>,
+    pub burst_enrollment_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunQueueJob {
+    pub job_id: Option<u64>,
+    pub repo: String,
+    pub job_name: String,
+    pub class: Class,
+    pub scope: Scope,
+    pub queue_timing: Option<QueueTiming>,
+    pub phases: Option<QueuePhaseDurations>,
 }
 
 /// How long one finished job of a class ran.
@@ -300,6 +379,49 @@ impl Store {
                 class AS queue_class, scope AS queue_scope FROM github_job_queue WHERE repo=? AND job_id=?",
         ).bind(repo).bind(to_i64(job_id)).fetch_optional(&self.pool).await?;
         row.as_ref().map_or(Ok(None), QueueTiming::from_row)
+    }
+
+    /// Queue phase timings for the completed Borg jobs in a workflow run.
+    pub async fn queue_timing_for_run(
+        &self,
+        run_id: u64,
+        limit: i64,
+    ) -> Result<(Vec<RunQueueJob>, bool), StoreError> {
+        let limit = limit.clamp(1, MAX_RUN_QUEUE_ROWS);
+        // sqlx-runtime-query: standalone-buildable SQLite store; query! needs a build-time database.
+        let rows = sqlx::query(
+            "SELECT t.repo, t.job_name, t.class, t.scope, q.job_id AS queue_job_id,
+                    q.created_at AS queued_at, q.first_seen_at, q.placement_at,
+                    q.started_at, q.vm_boot_secs, q.class AS queue_class,
+                    q.scope AS queue_scope
+             FROM job_telemetry t
+             LEFT JOIN github_job_queue q ON q.lease_id = t.lease_id
+             WHERE t.run_id = ?
+             ORDER BY COALESCE(q.created_at, t.finished_at), t.repo, t.job_name
+             LIMIT ?",
+        )
+        .bind(to_i64(run_id))
+        .bind(limit.saturating_add(1))
+        .fetch_all(&self.pool)
+        .await?;
+        let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
+        let jobs = rows
+            .iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|row| {
+                let queue_timing = QueueTiming::from_row(row)?;
+                Ok(RunQueueJob {
+                    job_id: row.get::<Option<i64>, _>("queue_job_id").map(to_u64),
+                    repo: row.get("repo"),
+                    job_name: row.get("job_name"),
+                    class: parse(&row.get::<String, _>("class"))?,
+                    scope: parse(&row.get::<String, _>("scope"))?,
+                    phases: queue_timing.as_ref().map(QueueTiming::phase_durations),
+                    queue_timing,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok((jobs, truncated))
     }
 
     /// Match both GitHub runner coordinates; never attribute a static or reused name.
@@ -1356,6 +1478,49 @@ mod tests {
         assert_eq!(s.prune_telemetry(601).await.unwrap(), 1);
         assert!(s.telemetry_since(0, 10).await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn run_queue_history_marks_api_row_cap_truncation() {
+        let s = Store::open_in_memory().await.unwrap();
+        s.enroll("d1", "h", 0).await.unwrap();
+        for n in 1..=2 {
+            let lease = LeaseRow {
+                id: format!("l{n}"),
+                drone: "d1".into(),
+                class: Class::Medium,
+                scope: Scope::Main,
+                labels: vec![],
+                runner_name: "r".into(),
+                runner_id: n,
+                jit_config: None,
+                state: crate::store::LeaseStatus::Done,
+                created_at: 0,
+                expires_at: 0,
+                reserve_mib: None,
+            };
+            let mut telemetry = row(
+                "d1",
+                Class::Medium,
+                "job",
+                Conclusion::Success,
+                FailureClass::Unknown,
+            )
+            .telemetry;
+            telemetry.job_name = format!("job-{n}");
+            telemetry.run_id = 9;
+            s.record_telemetry(&lease, &telemetry, 10, i64::try_from(n).unwrap())
+                .await
+                .unwrap();
+        }
+
+        let (jobs, truncated) = s.queue_timing_for_run(9, 1).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(truncated);
+        let (jobs, truncated) = s.queue_timing_for_run(9, 2).await.unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(!truncated);
+    }
+
     #[tokio::test]
     async fn pending_job_identity_survives_restart_and_expires_with_telemetry() {
         let dir = tempfile::tempdir().unwrap();

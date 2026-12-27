@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{ConnectOptions, Connection, Row, SqlitePool};
+use sqlx::{ConnectOptions, Connection, QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::allocator::{DroneState, HostCaps};
 use crate::api::CacheStat;
@@ -27,6 +27,10 @@ use crate::probe::Capacity;
 use crate::reclaim::{DeletionRecord, ReclaimStats};
 use crate::rollout::RolloutState;
 use crate::secret::Secret;
+use crate::telemetry::JobOutcome;
+
+// 805 binds per query stay below SQLite's default 999-parameter limit.
+const MAX_PLACEMENT_WINDOWS_PER_QUERY: usize = 400;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS queen_leader (
@@ -133,6 +137,10 @@ CREATE TABLE IF NOT EXISTS unit_bundles (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS units_active_key ON units(key) WHERE state IN ('queued', 'leased', 'running');
 CREATE INDEX IF NOT EXISTS units_state ON units(state, created_at);
+-- Reuse the newest successful receipt without scanning every completed unit.
+CREATE INDEX IF NOT EXISTS units_receipt ON units(key, finished_at DESC) WHERE state = 'done' AND exit_code = 0;
+-- Each queen tick checks the same expiry range for bundles, logs and units.
+CREATE INDEX IF NOT EXISTS units_expiry ON units(state, finished_at) WHERE state IN ('done', 'failed');
 CREATE TABLE IF NOT EXISTS unit_logs (
     unit_id TEXT NOT NULL,
     offset  INTEGER NOT NULL,
@@ -173,7 +181,10 @@ CREATE TABLE IF NOT EXISTS leases (
     finished_at  INTEGER,
     exit_code    INTEGER,
     duration_secs INTEGER,
-    peak_rss_mib INTEGER
+    peak_rss_mib INTEGER,
+    peak_work_disk_mib INTEGER,
+    peak_cache_slot_disk_mib INTEGER,
+    outcome TEXT NOT NULL DEFAULT 'unknown'
 );
 CREATE INDEX IF NOT EXISTS leases_state ON leases(state);
 CREATE INDEX IF NOT EXISTS leases_runner ON leases(runner_id, runner_name);
@@ -227,6 +238,12 @@ CREATE TABLE IF NOT EXISTS lease_hosts (
     run_id        INTEGER,
     job_id        INTEGER,
     job_name      TEXT,
+    requested_disk_mib INTEGER,
+    requested_memory_mib INTEGER,
+    peak_rss_mib INTEGER,
+    peak_work_disk_mib INTEGER,
+    peak_cache_slot_disk_mib INTEGER,
+    outcome TEXT,
     finished_at   INTEGER,
     exit_code     INTEGER,
     duration_secs INTEGER,
@@ -567,9 +584,18 @@ impl Finish {
 pub struct LeaseResult {
     pub exit_code: i32,
     pub duration_secs: u64,
+    /// The runner's existing per-lease memory peak, MiB.
     pub peak_rss_mib: Option<u64>,
+    /// Sampled allocation in the lease's work directories, MiB.
+    pub peak_work_disk_mib: Option<u64>,
+    /// Sampled allocation in the lease slot's retained caches, MiB.
+    pub peak_cache_slot_disk_mib: Option<u64>,
+    /// The outcome derived from the runner's exit code and preemption state.
+    pub outcome: JobOutcome,
     /// The kernel OOM-killed a job process at the lease's memory limit.
     pub oom_killed: bool,
+    /// Whether this result explicitly reported an OOM signal.
+    pub oom_killed_reported: bool,
 }
 
 #[derive(Clone)]
@@ -748,8 +774,10 @@ impl Store {
                 .bind(record.at).bind(record.kind.as_str()).bind(record.key).bind(record.client)
                 .bind(enum_text(&record.outcome)?).bind(decision).execute(&mut *tx).await?;
         }
+        // The first row past the cap is the newest one to delete. With no
+        // excess rows the subquery returns NULL, so the delete matches nothing.
         // sqlx-runtime-query: all batch inserts and retention form one transaction
-        sqlx::query("DELETE FROM placement_history WHERE id NOT IN (SELECT id FROM placement_history ORDER BY id DESC LIMIT ?)")
+        sqlx::query("DELETE FROM placement_history WHERE id <= (SELECT id FROM placement_history ORDER BY id DESC LIMIT 1 OFFSET ?)")
             .bind(MAX_HISTORY).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -764,10 +792,33 @@ impl Store {
         key: &str,
         client: Option<&str>,
     ) -> Result<Vec<crate::explain::HistoryEntry>, StoreError> {
+        self.placement_history_rows(kind, key, client, crate::explain::MAX_QUERY_ROWS)
+            .await
+    }
+
+    /// Status shows only the newest decision for each queued unit.
+    pub(crate) async fn latest_unit_placement(
+        &self,
+        key: &str,
+        client: &str,
+    ) -> Result<Option<crate::explain::HistoryEntry>, StoreError> {
+        Ok(self
+            .placement_history_rows(crate::explain::PlacementKind::Unit, key, Some(client), 1)
+            .await?
+            .pop())
+    }
+
+    async fn placement_history_rows(
+        &self,
+        kind: crate::explain::PlacementKind,
+        key: &str,
+        client: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<crate::explain::HistoryEntry>, StoreError> {
         // sqlx-runtime-query: typed bounded query; no command payloads selected
         let rows = sqlx::query("SELECT id, at, kind, key, outcome, decision FROM placement_history WHERE kind = ? AND key = ? AND (? IS NULL OR client = ?) ORDER BY id DESC LIMIT ?")
             .bind(kind.as_str()).bind(key).bind(client).bind(client)
-            .bind(crate::explain::MAX_QUERY_ROWS).fetch_all(&self.pool).await?;
+            .bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
                 Ok(crate::explain::HistoryEntry {
@@ -780,6 +831,127 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// A bounded slice of retained placement decisions in an observed time
+    /// window. `truncated` means the returned rows are not the whole retained
+    /// set for that window; an empty result never means no decision occurred.
+    pub async fn placement_history_between(
+        &self,
+        kind: crate::explain::PlacementKind,
+        key: &str,
+        client: Option<&str>,
+        start_at: i64,
+        end_at: i64,
+        limit: i64,
+    ) -> Result<(Vec<crate::explain::HistoryEntry>, bool), StoreError> {
+        if start_at > end_at {
+            return Ok((Vec::new(), false));
+        }
+        self.placement_history_in_windows(kind, key, client, &[(start_at, end_at)], limit)
+            .await
+    }
+
+    /// Reads a bounded set of retained decisions within supplied queue
+    /// windows, excluding decisions only between separated windows. Results
+    /// are capped across the windows; omitted rows or windows set `truncated`.
+    pub async fn placement_history_in_windows(
+        &self,
+        kind: crate::explain::PlacementKind,
+        key: &str,
+        client: Option<&str>,
+        windows: &[(i64, i64)],
+        limit: i64,
+    ) -> Result<(Vec<crate::explain::HistoryEntry>, bool), StoreError> {
+        let limit = limit.clamp(1, crate::explain::MAX_QUERY_ROWS);
+        let mut intervals: Vec<_> = windows
+            .iter()
+            .copied()
+            .filter(|(start_at, end_at)| start_at <= end_at)
+            .collect();
+        if intervals.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        intervals.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+        for (start_at, end_at) in intervals {
+            if let Some((_, previous_end)) = merged.last_mut()
+                && start_at <= previous_end.saturating_add(1)
+            {
+                *previous_end = (*previous_end).max(end_at);
+            } else {
+                merged.push((start_at, end_at));
+            }
+        }
+
+        let max_windows =
+            usize::try_from(crate::telemetry::MAX_RUN_QUEUE_ROWS).unwrap_or(usize::MAX);
+        let omitted_windows = merged.len().saturating_sub(max_windows);
+        if omitted_windows > 0 {
+            merged.drain(..omitted_windows);
+        }
+
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        let query_limit = limit.saturating_add(1);
+        let mut truncated = omitted_windows > 0;
+        let mut entries: Vec<crate::explain::HistoryEntry> = Vec::new();
+        for chunk in merged.chunks(MAX_PLACEMENT_WINDOWS_PER_QUERY) {
+            let mut query =
+                QueryBuilder::<Sqlite>::new("WITH windows(start_at, end_at) AS (VALUES ");
+            for (index, &(start_at, end_at)) in chunk.iter().enumerate() {
+                if index > 0 {
+                    query.push(", ");
+                }
+                query
+                    .push("(")
+                    .push_bind(start_at)
+                    .push(", ")
+                    .push_bind(end_at)
+                    .push(")");
+            }
+            query
+                .push(
+                    ") SELECT id, at, kind, key, outcome, decision FROM placement_history \
+                     WHERE kind = ",
+                )
+                .push_bind(kind.as_str())
+                .push(" AND key = ")
+                .push_bind(key)
+                .push(" AND (")
+                .push_bind(client)
+                .push(" IS NULL OR client = ")
+                .push_bind(client)
+                .push(") AND EXISTS (SELECT 1 FROM windows WHERE placement_history.at >= windows.start_at AND placement_history.at <= windows.end_at)")
+                .push(" ORDER BY placement_history.at DESC, placement_history.id DESC LIMIT ")
+                .push_bind(query_limit);
+            let query = query.build();
+            // sqlx-runtime-query: the VALUES clause depends on runtime window count.
+            let rows = query.fetch_all(&self.pool).await?;
+            truncated |= i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
+            let chunk_entries = rows
+                .into_iter()
+                .take(limit_usize)
+                .map(|row| {
+                    Ok(crate::explain::HistoryEntry {
+                        id: row.try_get("id")?,
+                        at: row.try_get("at")?,
+                        kind: enum_from(&row.try_get::<String, _>("kind")?)?,
+                        key: row.try_get("key")?,
+                        outcome: enum_from(&row.try_get::<String, _>("outcome")?)?,
+                        decision: from_text(&row.try_get::<String, _>("decision")?)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            entries.extend(chunk_entries);
+        }
+        entries.sort_unstable_by(|left, right| {
+            right.at.cmp(&left.at).then_with(|| right.id.cmp(&left.id))
+        });
+        if entries.len() > limit_usize {
+            truncated = true;
+            entries.truncate(limit_usize);
+        }
+        Ok((entries, truncated))
     }
 
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
@@ -881,6 +1053,16 @@ impl Store {
             "ALTER TABLE units ADD COLUMN scope TEXT NOT NULL DEFAULT 'pr'",
             "ALTER TABLE units ADD COLUMN supersede_key TEXT",
             "ALTER TABLE leases ADD COLUMN oom_killed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE leases ADD COLUMN oom_killed_reported INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE leases ADD COLUMN peak_work_disk_mib INTEGER",
+            "ALTER TABLE leases ADD COLUMN peak_cache_slot_disk_mib INTEGER",
+            "ALTER TABLE leases ADD COLUMN outcome TEXT NOT NULL DEFAULT 'unknown'",
+            "ALTER TABLE lease_hosts ADD COLUMN requested_disk_mib INTEGER",
+            "ALTER TABLE lease_hosts ADD COLUMN requested_memory_mib INTEGER",
+            "ALTER TABLE lease_hosts ADD COLUMN peak_rss_mib INTEGER",
+            "ALTER TABLE lease_hosts ADD COLUMN peak_work_disk_mib INTEGER",
+            "ALTER TABLE lease_hosts ADD COLUMN peak_cache_slot_disk_mib INTEGER",
+            "ALTER TABLE lease_hosts ADD COLUMN outcome TEXT",
             "ALTER TABLE units ADD COLUMN record INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE clients ADD COLUMN max_scope TEXT NOT NULL DEFAULT 'pr'",
             "ALTER TABLE clients ADD COLUMN expires_at INTEGER",
@@ -2173,7 +2355,7 @@ impl Store {
     /// still counts: an ephemeral runner deregisters when its job ends, so
     /// a pass can mark the lease done while its drone is still cleaning up,
     /// and the result that follows carries the only record of the job's
-    /// peak memory and of an OOM kill. Its end time stays the queen's.
+    /// peak resources, outcome, and an OOM kill. Its end time stays the queen's.
     pub async fn finish_lease(
         &self,
         id: &str,
@@ -2195,15 +2377,33 @@ impl Store {
         let ended = sqlx::query(
             "UPDATE leases SET state = 'done',
                finished_at = CASE WHEN state = 'done' THEN COALESCE(finished_at, ?1) ELSE ?1 END,
-               jit_config = NULL, exit_code = ?2, duration_secs = ?3, peak_rss_mib = ?4, oom_killed = ?5
-             WHERE id = ?6 AND (state IN ('standby', 'pending', 'running', 'expired')
+               jit_config = NULL, exit_code = ?2, duration_secs = ?3, peak_rss_mib = ?4,
+               peak_work_disk_mib = ?5, peak_cache_slot_disk_mib = ?6, outcome = ?7,
+               oom_killed = ?8, oom_killed_reported = ?9
+             WHERE id = ?10 AND (state IN ('standby', 'pending', 'running', 'expired')
                OR (state = 'done' AND exit_code IS NULL))",
         )
         .bind(now)
         .bind(i64::from(result.exit_code))
         .bind(i64::try_from(result.duration_secs).unwrap_or(i64::MAX))
-        .bind(result.peak_rss_mib.map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
+        .bind(
+            result
+                .peak_rss_mib
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+        )
+        .bind(
+            result
+                .peak_work_disk_mib
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+        )
+        .bind(
+            result
+                .peak_cache_slot_disk_mib
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+        )
+        .bind(result.outcome.as_str())
         .bind(result.oom_killed)
+        .bind(result.oom_killed_reported)
         .bind(id)
         .execute(&self.pool)
         .await?

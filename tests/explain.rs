@@ -148,6 +148,7 @@ fn records_reservation_and_whether_backfill_preserves_the_reserved_job() {
             disk_mib: None,
             mem_mib: None,
             mem_floor_mib: None,
+            own_labels: Vec::new(),
         });
         i.queue_ages.push(QueueAge {
             class: Class::Heavy,

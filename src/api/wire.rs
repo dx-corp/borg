@@ -51,6 +51,12 @@ pub struct ResultRequest {
     pub duration_secs: u64,
     #[serde(default)]
     pub peak_rss_mib: Option<u64>,
+    /// Allocated space in this lease's private runner work directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_work_disk_mib: Option<u64>,
+    /// Allocated space in this lease slot's retained cache directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_cache_slot_disk_mib: Option<u64>,
     /// Compact per-job summary; see [`crate::telemetry`] for the wire format.
     #[serde(default)]
     pub telemetry: Option<JobTelemetry>,
@@ -58,9 +64,10 @@ pub struct ResultRequest {
     #[serde(default)]
     pub preempted: bool,
     /// The kernel OOM-killed a process of the job at its memory limit. The
-    /// job's own outcome, never a host failure.
-    #[serde(default)]
-    pub oom_killed: bool,
+    /// job's own outcome, never a host failure. None means this result did not
+    /// report the signal (for example, an older drone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_killed: Option<bool>,
     /// The kernel OOM-killed a process in the drone's container while this
     /// lease ran, and the lease has no cgroup of its own to say whose it
     /// was ([`crate::drone::memlimit::container_oom_kills`]). The host ran
@@ -73,4 +80,26 @@ pub struct ResultRequest {
     /// [`crate::hostdiag`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) host: Option<LeaseHostReport>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResultRequest;
+
+    #[test]
+    fn absent_oom_field_stays_unknown_but_explicit_false_is_retained() {
+        let mut payload = serde_json::json!({"exit_code": 0, "duration_secs": 0});
+        let absent: ResultRequest = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(absent.oom_killed, None);
+        assert!(
+            serde_json::to_value(absent)
+                .unwrap()
+                .get("oom_killed")
+                .is_none()
+        );
+
+        payload["oom_killed"] = serde_json::json!(false);
+        let explicit: ResultRequest = serde_json::from_value(payload).unwrap();
+        assert_eq!(explicit.oom_killed, Some(false));
+    }
 }

@@ -4,11 +4,11 @@
 //! which is exchanged for an installation token, which authorizes everything
 //! else. Drones only ever receive single-use JIT runner configs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::future::try_join_all;
+use futures_util::future::{join_all, try_join_all};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
@@ -181,7 +181,10 @@ impl WorkflowJob {
 /// Upper bound on pages fetched per list call (100 items per page).
 const MAX_PAGES: u32 = 20;
 const JOB_SCAN_PAGE_SIZE: usize = 100;
-const JOB_SCAN_REQUEST_CONCURRENCY: usize = 8;
+/// Job listings read at once. A pass places work only after the whole read, and
+/// on 2026-12-27 about 450 active runs took 30 to 40 s at 8, while light jobs
+/// that finish in 20 to 40 s left their slots empty until the next pass.
+const JOB_SCAN_REQUEST_CONCURRENCY: usize = 16;
 const RUN_LISTS_PER_REPO: u64 = 3;
 const NEW_RUN_HEADROOM_PER_REPO: u64 = JOB_SCAN_PAGE_SIZE as u64 * RUN_LISTS_PER_REPO;
 /// Refresh the installation token this long before it expires.
@@ -289,8 +292,10 @@ pub struct GithubClient {
     last_jobs: std::sync::Mutex<HashMap<String, (i64, Vec<WorkflowJob>)>>,
     /// Per repository, the runs whose jobs were not all completed at the last
     /// poll. The next poll reads each again even when the run listings leave
-    /// it out, so a queued job never drops out of demand between polls.
-    open_runs: std::sync::Mutex<HashMap<String, BTreeSet<u64>>>,
+    /// it out, so a queued job never drops out of demand between polls. Each
+    /// keeps its workflow, which only the run listings carry: without it the
+    /// run's jobs reserve their class size, not their learned memory.
+    open_runs: std::sync::Mutex<HashMap<String, BTreeMap<u64, Option<u64>>>>,
 }
 
 struct CachedGet {
@@ -627,7 +632,7 @@ impl GithubClient {
             let remembered_runs_without_jobs = open_runs
                 .get(repo)
                 .map(|runs| {
-                    runs.iter()
+                    runs.keys()
                         .filter(|run| !jobs_per_run.contains_key(run))
                         .count()
                 })
@@ -726,13 +731,22 @@ impl GithubClient {
         // `rust-visibility-scan (rust)` job dropped out of demand and out of
         // the pinned hold. A run seen with an open job is therefore read
         // again until its jobs are all completed, listed or not.
-        let remembered: BTreeSet<u64> = self
+        let remembered: BTreeMap<u64, Option<u64>> = self
             .open_runs
             .lock()
             .ok()
             .and_then(|m| m.get(repo).cloned())
             .unwrap_or_default();
-        let unlisted: BTreeSet<u64> = remembered.difference(&run_ids).copied().collect();
+        let unlisted: BTreeSet<u64> = remembered
+            .keys()
+            .filter(|run| !run_ids.contains(run))
+            .copied()
+            .collect();
+        for run in &unlisted {
+            if let Some(&Some(workflow)) = remembered.get(run) {
+                workflows.insert(*run, workflow);
+            }
+        }
         if !unlisted.is_empty() {
             tracing::info!(
                 "{repo}: {} run(s) with open jobs at the last poll are missing from the run listings; polling them anyway: {unlisted:?}",
@@ -778,21 +792,10 @@ impl GithubClient {
                 got.push((i, jobs_of_run));
             }
         };
-        // Eight concurrent listings: enough to cut a ~330-run tick several-fold
-        // while staying far below the installation rate limit per tick. The
-        // shared request semaphore also keeps this bound across repositories.
-        let (a, b, c, d, e, f, g, h) = tokio::join!(
-            worker(),
-            worker(),
-            worker(),
-            worker(),
-            worker(),
-            worker(),
-            worker(),
-            worker()
-        );
+        // The shared request semaphore keeps this bound across repositories.
+        let workers = join_all((0..JOB_SCAN_REQUEST_CONCURRENCY).map(|_| worker())).await;
         let mut parts = Vec::with_capacity(run_ids.len());
-        for w in [a, b, c, d, e, f, g, h] {
+        for w in workers {
             parts.extend(w?);
         }
         parts.sort_unstable_by_key(|(i, _)| *i);
@@ -806,8 +809,12 @@ impl GithubClient {
                 .into_inner()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|r| remembered.contains(r)),
+                .filter(|r| remembered.contains_key(r)),
         );
+        let open = open
+            .into_iter()
+            .map(|run| (run, workflows.get(&run).copied()))
+            .collect();
         if let Ok(mut m) = self.open_runs.lock() {
             m.insert(repo.to_owned(), open);
         }

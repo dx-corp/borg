@@ -7,7 +7,7 @@ use crate::support;
 
 use borg::classes::{Class, Classes, Scope};
 use borg::store::{LeaseResult, LeaseRow, LeaseStatus};
-use borg::telemetry::{Conclusion, FailureClass, JobTelemetry};
+use borg::telemetry::{Conclusion, FailureClass, JobOutcome, JobTelemetry};
 use serde_json::{Value, json};
 use support::Harness;
 use time::OffsetDateTime;
@@ -61,7 +61,11 @@ async fn ran_at(h: &Harness, workflow: Option<u64>, job: &str, n: u64, peak_mib:
             exit_code: 0,
             duration_secs: 300,
             peak_rss_mib: Some(peak_mib),
+            peak_work_disk_mib: None,
+            peak_cache_slot_disk_mib: None,
+            outcome: JobOutcome::Success,
             oom_killed: false,
+            oom_killed_reported: true,
         };
         store
             .finish_lease(&lease.id, DRONE, &result, now - 60)
@@ -184,6 +188,27 @@ fn reserve_of(resp: &Value, id: &str) -> Option<Option<u64>> {
         .iter()
         .find(|r| r["lease_id"] == id)
         .map(|r| r["mem_mib"].as_u64())
+}
+
+#[tokio::test]
+async fn a_run_the_listings_drop_keeps_its_workflow_and_its_learned_memory() {
+    // 2026-12-27: 275 of 562 job sizings in 14 minutes had no workflow. Their
+    // runs were remembered, not listed, so merge-gate jobs that peak near
+    // 6 GiB each held the heavy class's 20 GiB.
+    let (h, token) = fleet(json!({}), "lint").await;
+    set_jobs(&h, vec![queued(1, "lint")]);
+    h.tick().await;
+    // GitHub's listings leave the run out from now on; two more jobs queue.
+    for last in 2..=3 {
+        set_jobs(&h, (1..=last).map(|id| queued(id, "lint")).collect());
+        h.state().queued_runs.clear();
+        h.tick().await;
+    }
+    let leases = h.leases(&token, &[]).await;
+    assert_eq!(leases.len(), 3);
+    for lease in &leases {
+        assert_eq!(lease["reserve_mem_mib"], LEARNED_MIB);
+    }
 }
 
 #[tokio::test]
@@ -765,4 +790,55 @@ async fn a_job_only_a_labelled_runner_can_take_holds_no_drone_for_plain_runners(
     let status = h.status().await;
     assert_eq!(status["reserved_for"], json!([]), "{}", status["unmet"]);
     assert_eq!(h.state().mints.len(), 3, "the lint job got a runner");
+}
+
+#[tokio::test]
+async fn a_labelled_runner_reserves_what_the_job_it_was_handed_needs() {
+    // 2026-12-27: half the runners minted for a `borg-mem-32g` job were handed
+    // a heavy job without that label, and held 32 GiB for jobs that need 10 to
+    // 16: a sixth of all the memory the fleet reserved in a day.
+    const FLOOR_MIB: u64 = 13 << 10;
+    let (h, token) = fleet(json!({}), "lint").await;
+    let labelled = |mut job: Value| {
+        job["labels"] = json!(["borg-ci-medium", "borg-mem-13g"]);
+        job
+    };
+    set_jobs(
+        &h,
+        vec![labelled(queued(1, "big")), labelled(queued(2, "big"))],
+    );
+    h.tick().await;
+    let leases = h.leases(&token, &[]).await;
+    assert_eq!(leases.len(), 2);
+    let ids: Vec<&str> = leases
+        .iter()
+        .map(|l| l["lease_id"].as_str().unwrap())
+        .collect();
+    for lease in &leases {
+        assert_eq!(lease["reserve_mem_mib"], FLOOR_MIB);
+    }
+
+    // GitHub does not say which labels `lint` has: the runner's still count.
+    let big = labelled(running(1, "big", &leases[0], &h));
+    let mut lint = running(3, "lint", &leases[1], &h);
+    lint["labels"] = Value::Null;
+    set_jobs(&h, vec![big.clone(), lint]);
+    h.tick().await;
+    let resp = beat(&h, &token, &ids).await;
+    assert_eq!(reserve_of(&resp, ids[1]), Some(Some(FLOOR_MIB)));
+
+    // It does: `lint` never asked for the memory, `big` did.
+    let lint = running(3, "lint", &leases[1], &h);
+    set_jobs(&h, vec![big, lint]);
+    h.tick().await;
+    let resp = beat(&h, &token, &ids).await;
+    assert_eq!(reserve_of(&resp, ids[0]), Some(Some(FLOOR_MIB)));
+    assert_eq!(reserve_of(&resp, ids[1]), Some(Some(LEARNED_MIB)));
+
+    // A poll that leaves both jobs out changes neither.
+    set_jobs(&h, vec![]);
+    h.tick().await;
+    let resp = beat(&h, &token, &ids).await;
+    assert_eq!(reserve_of(&resp, ids[0]), Some(Some(FLOOR_MIB)));
+    assert_eq!(reserve_of(&resp, ids[1]), Some(Some(LEARNED_MIB)));
 }

@@ -617,8 +617,8 @@ fn last_of_scope(
 
 /// The extra label `d` is the last busy carrier of, if telling it now would
 /// leave none: no other fresh, schedulable drone in service and not already
-/// updating carries it and runs a class `d` runs in a scope `d`'s trust
-/// admits. A job that asks for the label runs only there: on 12/07 GCP
+/// updating carries it and runs a class `d` runs in the most trusted scope
+/// `d` admits. A job that asks for the label runs only there: on 12/07 GCP
 /// deploy drones counted for pve50, which alone carries `cgroup-host-ns`;
 /// the wave cordoned it behind a promotion finalizer that waited on a Dex
 /// gate only pve50 could run, and every promotion stalled. A label is judged
@@ -641,13 +641,16 @@ fn last_label_carrier<'a>(
                 .as_deref()
                 .is_some_and(|v| same_release(v, target))
     };
+    // The most trusted scope `d` runs: its label's jobs there have the fewest
+    // homes. A shared drone with the label is no home for deploy work.
+    let scope = [Scope::Deploy, Scope::Main, Scope::Pr]
+        .into_iter()
+        .find(|&scope| d.trust.admits(scope))?;
     let shares_work = |o: &DroneView| {
-        d.slots.iter().filter(|&(_, &n)| n > 0).any(|(c, _)| {
-            o.slots.get(c).is_some_and(|&n| n > 0)
-                && [Scope::Deploy, Scope::Main, Scope::Pr]
-                    .into_iter()
-                    .any(|scope| d.trust.admits(scope) && o.trust.admits(scope))
-        })
+        o.trust.admits(scope)
+            && d.slots
+                .iter()
+                .any(|(c, &n)| n > 0 && o.slots.get(c).is_some_and(|&n| n > 0))
     };
     d.labels.iter().map(String::as_str).find(|label| {
         !drones.iter().any(|o| {

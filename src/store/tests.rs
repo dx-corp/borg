@@ -277,7 +277,11 @@ async fn only_the_owning_drone_can_finish_and_finishing_is_idempotent() {
         exit_code: 0,
         duration_secs: 5,
         peak_rss_mib: Some(100),
+        peak_work_disk_mib: None,
+        peak_cache_slot_disk_mib: None,
+        outcome: JobOutcome::Success,
         oom_killed: false,
+        oom_killed_reported: true,
     };
     assert_eq!(
         s.finish_lease("l1", "d2", &r, 500).await.unwrap(),
@@ -319,7 +323,11 @@ async fn the_first_result_of_a_lease_the_queen_already_ended_is_kept() {
         exit_code: 137,
         duration_secs: 5,
         peak_rss_mib: Some(7000),
+        peak_work_disk_mib: Some(9000),
+        peak_cache_slot_disk_mib: Some(12000),
+        outcome: JobOutcome::Killed,
         oom_killed: true,
+        oom_killed_reported: true,
     };
     assert_eq!(
         s.finish_lease("l1", "d1", &killed, 500).await.unwrap(),

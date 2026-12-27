@@ -2,7 +2,8 @@
 //!
 //! * `GET /status`, `GET /metrics`, `GET /report`, `GET /jobs/{job_id}` and
 //!   `GET /runs/{run_id}` are read-only and unauthenticated; bind them to a
-//!   private interface.
+//!   private interface. A client bearer token on `/status` adds placement
+//!   history for that client only.
 //! * `POST /v1/heartbeat` and `POST /v1/leases/{id}/result` are the drone API,
 //!   authenticated with `Authorization: Bearer <enrollment token>`.
 //! * `GET|POST /v1/control/burst` and `GET /v1/control/audit` are the operator
@@ -30,11 +31,18 @@ mod handoff;
 mod heartbeat_fence;
 mod job_memory;
 mod router;
+mod run_history;
 mod sanitize;
 mod serve;
 mod stuck_metric;
 mod wire;
 pub use router::router;
+use run_history::run_hosts;
+pub use run_history::{
+    RunHosts, RunPlacementAssociation, RunPlacementCompatibility, RunPlacementDecision,
+    RunPlacementEvidence, RunPlacementEvidenceStatus, RunPlacementJobAttribution,
+    RunPlacementUnknownReason,
+};
 pub use serve::{RUNTIME_SHUTDOWN, SHUTDOWN_GRACE, block_on_bounded, serve, serve_with_grace};
 pub use wire::{LeaseGrant, LeaseReserve, ResultRequest};
 
@@ -58,7 +66,7 @@ use crate::reclaim::ReclaimStats;
 use crate::rollout::Phase as RolloutPhase;
 use crate::secret::Secret;
 use crate::store::{Finish, LeaseResult, LeaseStatus, StoreError};
-use crate::telemetry::{MAX_REPORT_ROWS, Report, build_report};
+use crate::telemetry::{JobOutcome, MAX_REPORT_ROWS, Report, build_report};
 use crate::units::UnitGrant;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -767,9 +775,13 @@ async fn lease_result(
         exit_code: req.exit_code,
         duration_secs: req.duration_secs,
         peak_rss_mib: req.peak_rss_mib,
+        peak_work_disk_mib: req.peak_work_disk_mib,
+        peak_cache_slot_disk_mib: req.peak_cache_slot_disk_mib,
+        outcome: JobOutcome::from_result(req.exit_code, req.preempted),
         // A kill in the drone's container while the lease ran counts for
         // the job as well: it was part of what the host had no memory for.
-        oom_killed: req.oom_killed || req.host_oom,
+        oom_killed: req.oom_killed.unwrap_or(false) || req.host_oom,
+        oom_killed_reported: req.oom_killed.is_some() || req.host_oom,
     };
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let finish = queen
@@ -782,7 +794,7 @@ async fn lease_result(
         if result.oom_killed && finish == Finish::Ended {
             // The job outgrew its memory limit and was killed alone: its own
             // outcome, recorded for the fleet, never a host failure.
-            let reason = job_memory::kill_reason(&id, req.oom_killed);
+            let reason = job_memory::kill_reason(&id, req.oom_killed.unwrap_or(false));
             queen
                 .store()
                 .record_health_event(now, &drone, "oom_killed", &reason)
@@ -1146,9 +1158,20 @@ pub struct UnitsStatus {
     pub superseded: u64,
     pub oldest_queued_age_secs: u64,
     pub recent: Vec<crate::units::Unit>,
+    /// Latest allocator decision for the oldest queued units, bounded so
+    /// `/status` stays small even when many clients are waiting.
+    pub placement_reasons: Vec<UnitPlacementReason>,
     /// Why queued units are not admitted on drones that otherwise match them
     /// (platform, fresh): the build environment contract's verdict.
     pub not_admitted: Vec<UnitBlock>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnitPlacementReason {
+    pub unit_id: String,
+    pub at: i64,
+    pub outcome: crate::explain::PlacementOutcome,
+    pub reason: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1228,11 +1251,18 @@ fn unit_blocks(
 }
 
 pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError> {
+    build_status_with_unit_client(queen, now, None).await
+}
+
+async fn build_status_with_unit_client(
+    queen: &Queen,
+    now: i64,
+    unit_client: Option<&str>,
+) -> Result<Status, StoreError> {
     let snap = queen.snapshot();
     let cfg = queen.config();
     let rows = queen.store().drones().await?;
     let active = queen.store().active_leases().await?;
-
     let mut held: Vec<ActiveLease> = active.iter().map(crate::queen::as_active).collect();
     // What a runner minted at the last pass reserved, so free slots are
     // counted by the size the next grant takes.
@@ -1564,12 +1594,26 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
                 superseded: 0,
                 oldest_queued_age_secs: 0,
                 recent: Vec::new(),
+                placement_reasons: Vec::new(),
                 not_admitted: Vec::new(),
             }
         } else {
             let (joins, receipt_hits) = queen.unit_reuse_counts();
             let store = queen.store();
             let queued = store.units_in(&[crate::units::UnitState::Queued]).await?;
+            let mut placement_reasons = Vec::new();
+            if let Some(client) = unit_client {
+                for unit in queued.iter().filter(|unit| unit.client == client).take(8) {
+                    if let Some(entry) = store.latest_unit_placement(&unit.id, client).await? {
+                        placement_reasons.push(UnitPlacementReason {
+                            unit_id: unit.id.clone(),
+                            at: entry.at,
+                            outcome: entry.outcome,
+                            reason: crate::explain::placement_summary(&entry),
+                        });
+                    }
+                }
+            }
             UnitsStatus {
                 enabled: cfg.units.enabled,
                 counts: store.unit_counts().await?,
@@ -1580,6 +1624,7 @@ pub async fn build_status(queen: &Queen, now: i64) -> Result<Status, StoreError>
                     .first()
                     .map_or(0, |u| u64::try_from(now - u.created_at).unwrap_or(0)),
                 recent: store.recent_units(20).await?,
+                placement_reasons,
                 not_admitted: unit_blocks(cfg, &rows, &queued, now),
             }
         },
@@ -1665,30 +1710,24 @@ async fn job_host(
         .ok_or(ApiError::NotFound)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RunHosts {
-    run_id: u64,
-    jobs: Vec<JobHostView>,
-}
-
-/// `GET /runs/{run_id}`: every job of a workflow run that ran on a borg
-/// runner, oldest lease first. An unknown run has an empty `jobs` list.
-async fn run_hosts(
+async fn status(
     State(queen): State<Arc<Queen>>,
-    Path(run_id): Path<u64>,
-) -> Result<Json<RunHosts>, ApiError> {
-    Ok(Json(RunHosts {
-        run_id,
-        jobs: queen
-            .store()
-            .run_hosts(run_id, slow_cpu_psi_pct(&queen))
-            .await?,
-    }))
-}
-
-async fn status(State(queen): State<Arc<Queen>>) -> Result<Json<Status>, ApiError> {
+    headers: HeaderMap,
+) -> Result<Json<Status>, ApiError> {
+    // A standby cannot validate client credentials; preserve public status
+    // and withhold per-client placement history instead of hiding its leader.
+    let unit_client = if headers.contains_key("authorization") && queen.store().authority_ready() {
+        Some(crate::units_api::authenticate_client(&queen, &headers).await?)
+    } else {
+        None
+    };
     Ok(Json(
-        build_status(&queen, OffsetDateTime::now_utc().unix_timestamp()).await?,
+        build_status_with_unit_client(
+            &queen,
+            OffsetDateTime::now_utc().unix_timestamp(),
+            unit_client.as_deref(),
+        )
+        .await?,
     ))
 }
 

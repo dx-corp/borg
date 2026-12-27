@@ -96,6 +96,22 @@ pub(super) fn place<Q, F>(
         }
         let disk_need = group.disk_gib.map(|gib| gib << 10);
         let mem_need = group.mem_gib.map(|gib| gib << 10);
+        // A waiting deploy runner covers these jobs only when GitHub could
+        // hand it no other work: see `PinnedGroup::asks`.
+        if !group.wants.is_empty() {
+            for l in &mut sub.leases {
+                if l.scope != Scope::Deploy {
+                    continue;
+                }
+                if l.own_labels.iter().any(|own| group.asks(own)) {
+                    l.state = LeaseState::Pending;
+                } else if l.state == LeaseState::Pending
+                    && !group.asks(&input.classes.job_label(l.class, Scope::Deploy))
+                {
+                    l.state = LeaseState::Held;
+                }
+            }
+        }
         // Only an idle runner minted for this disk and memory floor carries
         // the labels these jobs ask for. Any other pending runner, and every
         // deploy standby, cannot take them: it holds its room and disk
@@ -152,6 +168,9 @@ pub(super) fn place<Q, F>(
         for g in &mut placed.grants {
             g.labels.extend(group.disk_labels.iter().cloned());
             g.labels.extend(group.mem_labels.iter().cloned());
+            if g.scope == Scope::Deploy && !group.wants.is_empty() {
+                g.labels.retain(|l| group.asks(l));
+            }
         }
         let held: Vec<ActiveLease> = placed
             .grants
@@ -194,10 +213,11 @@ pub(super) const DEPLOY_HOLD_AFTER_SECS: i64 = 5 * 60;
 /// checks took every slot that freed there and three GCE deploy drones had
 /// room).
 ///
-/// A group pinned by a burst pool's own label (`pool_labels`) stays whole in
-/// the rest: every drone of that pool carries it, so it is not scarce, and
-/// the hundreds of publish jobs that ask for one would otherwise all go
-/// before the deploy work any deploy drone can take.
+/// A group pinned by the label of a burst pool that runs `scope` work
+/// (`pool_labels`) stays whole in the rest: every drone of that pool carries
+/// it, so it is not scarce, and the hundreds of publish jobs that ask for one
+/// would otherwise all go before the deploy work any deploy drone can take.
+// formal: begin borg_pinned_carrier/Carrier.FirstClaim
 pub(super) fn split_scope(
     groups: &BTreeMap<PinKey, PinnedGroup>,
     classes: &Classes,
@@ -235,6 +255,7 @@ pub(super) fn split_scope(
     }
     (matching, rest)
 }
+// formal: end borg_pinned_carrier/Carrier.FirstClaim
 
 /// Hold a drone for each pinned group whose `scope` job has waited
 /// `after_secs` ([`HOLD_AFTER_SECS`] for main, [`DEPLOY_HOLD_AFTER_SECS`] for
@@ -453,6 +474,22 @@ pub(super) struct PinnedGroup {
     /// memory label ([`size_labelled`]); `None` sizes them as any other.
     sizes: Option<super::job_memory::MintSizes>,
     pub(super) jobs: Vec<QueuedJob>,
+}
+
+impl PinnedGroup {
+    /// Whether a job of the group asks for `label`. A deploy runner minted for
+    /// the group carries only such labels: GitHub hands a runner to any queued
+    /// job whose labels it covers, so one that also carried its class's other
+    /// labels went to ordinary deploy work (2026-12-27: two of three runners
+    /// minted on borg-deploy-pve50 for release smoke tests ran UI checks any
+    /// deploy drone could take, and the smoke tests stayed queued).
+    // formal: begin borg_pinned_carrier/Carrier.Mint
+    fn asks(&self, label: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|j| j.labels.iter().any(|l| l.eq_ignore_ascii_case(label)))
+    }
+    // formal: end borg_pinned_carrier/Carrier.Mint
 }
 
 /// Size the runners of each group with a disk or memory label by `sizes`.
@@ -774,6 +811,7 @@ mod tests {
             disk_mib: None,
             mem_mib: Some(18 << 10),
             mem_floor_mib: Some(18 << 10),
+            own_labels: Vec::new(),
         };
         let mut input = hold_input(drones.clone(), vec![pending]);
         assert!(hold(&groups, &mut input, after(HOLD_AFTER_SECS), MAIN).is_empty());
@@ -930,6 +968,7 @@ mod tests {
                 disk_mib: None,
                 mem_mib: None,
                 mem_floor_mib: None,
+                own_labels: Vec::new(),
             }],
             warm_floors: Vec::new(),
             queue_ages: Vec::new(),
@@ -1043,6 +1082,7 @@ mod tests {
             disk_mib: None,
             mem_mib: Some(12 << 10),
             mem_floor_mib: None,
+            own_labels: Vec::new(),
         };
         let extra = |ids: &[&str]| -> HashMap<String, Vec<String>> {
             ids.iter()
@@ -1165,6 +1205,7 @@ mod tests {
             disk_mib: crate::classes::disk_labels_mib(&labels),
             mem_mib: None,
             mem_floor_mib: crate::classes::mem_labels_mib(&labels),
+            own_labels: Vec::new(),
         }
     }
 

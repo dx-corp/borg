@@ -53,6 +53,8 @@ pub struct UnitSettings {
     pub receipt_ttl_secs: i64,
     /// A placed unit the drone has not acknowledged within this is re-queued.
     pub lease_ttl_secs: i64,
+    /// A unit still queued after this long fails rather than waiting forever.
+    pub queue_timeout_secs: i64,
     /// Time limit when the client gives none.
     pub default_timeout_secs: u64,
     pub max_timeout_secs: u64,
@@ -72,6 +74,10 @@ pub struct UnitSettings {
     /// hand. A drone that is not named runs any class. Runner leases are not
     /// affected.
     pub drone_classes: BTreeMap<String, Vec<Class>>,
+    /// Whether main and pull-request units may run on, and start, paid cloud
+    /// machines (names under `drone_expiry.burst_prefixes`). Off by default:
+    /// they wait for a machine we own. Deploy units are not affected.
+    pub cloud: bool,
 }
 
 impl Default for UnitSettings {
@@ -81,6 +87,7 @@ impl Default for UnitSettings {
             capacity_share_percent: 25,
             receipt_ttl_secs: 7 * 86_400,
             lease_ttl_secs: 120,
+            queue_timeout_secs: 7 * 86_400,
             default_timeout_secs: 3600,
             max_timeout_secs: 4 * 3600,
             max_attempts: 3,
@@ -90,6 +97,7 @@ impl Default for UnitSettings {
             bundle_wait_secs: 60,
             keep_secs: 7 * 86_400,
             drone_classes: BTreeMap::new(),
+            cloud: false,
         }
     }
 }
@@ -101,6 +109,7 @@ impl UnitSettings {
         }
         if self.receipt_ttl_secs <= 0
             || self.lease_ttl_secs <= 0
+            || self.queue_timeout_secs <= 0
             || self.keep_secs <= 0
             || self.default_timeout_secs == 0
             || self.max_timeout_secs < self.default_timeout_secs
@@ -134,6 +143,11 @@ impl UnitSettings {
                 .collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Whether a queued unit of `scope` may start a cloud machine.
+    pub(crate) fn may_start_cloud(&self, scope: Scope) -> bool {
+        self.cloud || scope == Scope::Deploy
     }
 
     /// Whether `drone` may run a work unit of `class`.
@@ -645,11 +659,21 @@ impl Store {
     }
 
     pub async fn recent_units(&self, limit: i64) -> Result<Vec<Unit>, StoreError> {
+        // A row outside its state's newest N cannot be in the global newest N.
+        // Use units_state(state, created_at) to narrow the candidates before
+        // loading full rows. Break timestamp ties identically at both limits.
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let rows = sqlx::query("SELECT * FROM units ORDER BY created_at DESC, id DESC LIMIT ?")
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT u.* FROM (SELECT DISTINCT state FROM units) AS s
+             JOIN units AS u ON u.rowid IN (
+                 SELECT rowid FROM units WHERE state = s.state
+                 ORDER BY created_at DESC, id DESC LIMIT ?1
+             )
+             ORDER BY u.created_at DESC, u.id DESC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(unit_from_row).collect()
     }
 
@@ -924,6 +948,43 @@ impl Store {
             .execute(&self.pool)
             .await?;
         self.delete_unit_bundle(id).await
+    }
+
+    /// Fail units that have remained queued past their queue time limit.
+    /// The conditional update leaves a unit alone if a drone placed it after
+    /// the scan; only `queued` units can expire, never a lease or a running job.
+    pub async fn expire_queued_units(
+        &self,
+        now: i64,
+        queue_timeout_secs: i64,
+    ) -> Result<u64, StoreError> {
+        let cutoff = now.saturating_sub(queue_timeout_secs);
+        // sqlx-runtime-query: standalone-buildable SQLite store
+        let rows = sqlx::query(
+            "SELECT id FROM units WHERE state = 'queued' AND created_at <= ? ORDER BY created_at, id",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        let failure =
+            format!("queued for at least {queue_timeout_secs} seconds; queue time limit expired");
+        let mut expired = 0u64;
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            // sqlx-runtime-query: keep the state check atomic with the expiry
+            let ended = sqlx::query("UPDATE units SET state = 'failed', failure = ?, finished_at = ? WHERE id = ? AND state = 'queued' AND created_at <= ?")
+                .bind(&failure)
+                .bind(now)
+                .bind(&id)
+                .bind(cutoff)
+                .execute(&self.pool)
+                .await?;
+            if ended.rows_affected() > 0 {
+                self.delete_unit_bundle(&id).await?;
+                expired = expired.saturating_add(1);
+            }
+        }
+        Ok(expired)
     }
 
     /// Store the client's bundle for a unit that is still waiting to be

@@ -26,6 +26,7 @@ pub(crate) fn as_active(l: &LeaseRow) -> ActiveLease {
         disk_mib: disk_labels_mib(&l.labels),
         mem_mib: l.reserve_mib,
         mem_floor_mib: mem_labels_mib(&l.labels),
+        own_labels: Vec::new(),
     }
 }
 
@@ -52,9 +53,13 @@ pub(super) fn as_placed(l: &LeaseRow, withheld: &HashMap<String, Vec<Class>>) ->
 /// same ledger in the same order and keeps it back
 /// ([`DiskLedger::for_starts`]), so the job it was minted for goes elsewhere.
 /// Units not yet acknowledged are judged first, then leases oldest first,
-/// each against what the ones before it took.
+/// each against what the ones before it took. Last, a pending runner minted
+/// for pinned deploy jobs alone is held with the labels it can serve
+/// ([`ActiveLease::own_labels`]).
 pub(super) fn placed(
+    classes: &Classes,
     active: &[LeaseRow],
+
     withheld: &HashMap<String, Vec<Class>>,
     drones: &[DroneState],
     units: &[ActiveLease],
@@ -87,6 +92,23 @@ pub(super) fn placed(
         for i in waiting {
             if !disk.take(placed[i].disk_need_on(drone)) && placed[i].state == LeaseState::Pending {
                 placed[i].state = LeaseState::Held;
+            }
+        }
+    }
+    for (lease, row) in placed.iter_mut().zip(active) {
+        let general = classes.job_label(lease.class, Scope::Deploy);
+        if lease.state == LeaseState::Pending
+            && lease.scope == Scope::Deploy
+            && !row.labels.iter().any(|l| l.eq_ignore_ascii_case(&general))
+        {
+            lease.own_labels = row
+                .labels
+                .iter()
+                .filter(|l| classes.parse_label(l).is_some())
+                .cloned()
+                .collect();
+            if !lease.own_labels.is_empty() {
+                lease.state = LeaseState::Held;
             }
         }
     }
@@ -471,6 +493,7 @@ mod tests {
             disk_mib: None,
             mem_mib: None,
             mem_floor_mib: None,
+            own_labels: Vec::new(),
         });
         let promote = [Promotion {
             class: Class::Medium,
@@ -742,10 +765,16 @@ mod tests {
             row("delivered", Class::Light, LeaseStatus::Pending),
         ];
         let states = |free| {
-            placed(&active, &HashMap::new(), &[deploy_1_with_disk(free)], &[])
-                .into_iter()
-                .map(|l| l.state)
-                .collect::<Vec<_>>()
+            placed(
+                &Classes::default(),
+                &active,
+                &HashMap::new(),
+                &[deploy_1_with_disk(free)],
+                &[],
+            )
+            .into_iter()
+            .map(|l| l.state)
+            .collect::<Vec<_>>()
         };
         use LeaseState::{Held, Pending, Running};
         assert_eq!(states(40), [Running, Running, Pending, Pending, Pending]);
@@ -756,7 +785,13 @@ mod tests {
             state: Held,
             ..ActiveLease::running("borg-deploy-1".into(), Class::Light, Scope::Pr)
         };
-        let with_unit = placed(&active, &HashMap::new(), &[deploy_1_with_disk(35)], &[unit]);
+        let with_unit = placed(
+            &Classes::default(),
+            &active,
+            &HashMap::new(),
+            &[deploy_1_with_disk(35)],
+            &[unit],
+        );
         assert_eq!(with_unit.len(), 6);
         assert!(with_unit[2..4].iter().all(|l| l.state == Held));
     }

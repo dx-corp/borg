@@ -76,6 +76,7 @@ fn lease(drone: &str, class: Class, scope: Scope, state: LeaseState) -> ActiveLe
         disk_mib: None,
         mem_mib: None,
         mem_floor_mib: None,
+        own_labels: Vec::new(),
     }
 }
 

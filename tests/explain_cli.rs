@@ -227,3 +227,76 @@ async fn cli_rejects_missing_or_conflicting_sources() {
     assert!(conflict.stdout.is_empty());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with"));
 }
+
+#[tokio::test]
+async fn run_history_cli_renders_fixture_backed_placement_evidence() {
+    use axum::Json;
+    use axum::routing::get;
+
+    let fixture = json!({
+        "run_id": 42,
+        "queue_phases": [],
+        "queue_phases_truncated": false,
+        "placement_evidence": [{
+            "class": "light",
+            "scope": "pr",
+            "association": "class_scope_window_only",
+            "history_status": "retained",
+            "history_unknown_reason": null,
+            "job_specific_attribution": "unavailable_at_decision",
+            "window_start_at": 100,
+            "window_end_at": 110,
+            "decisions": [{
+                "history_id": 7,
+                "at": 105,
+                "outcome": "granted",
+                "compatible_runner": "winner_selected",
+                "requested": {"mem_mib": 4096, "vcpu": 2, "docker": true},
+                "candidate_search_complete": true,
+                "total_candidates": 1,
+                "retained_candidates": 1,
+                "winner": "runner-1"
+            }],
+            "decisions_truncated": false
+        }],
+        "jobs": [],
+        "resource_rows_truncated": false,
+        "queue_retention_days": 30,
+        "resource_retention_secs": 604800,
+        "limitations": []
+    });
+    let app = axum::Router::new().route(
+        "/runs/{run_id}",
+        get(move || {
+            let fixture = fixture.clone();
+            async move { Json(fixture) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let queen = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(
+        &["history", "--queen", &queen, "--run-id", "42"],
+        dir.path(),
+    )
+    .await;
+    server.abort();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("decision-time job attribution is unavailable"),
+        "{text}"
+    );
+    assert!(
+        text.contains("job_specific_attribution=UnavailableAtDecision"),
+        "{text}"
+    );
+    assert!(text.contains("compatible_runner=winner_selected"), "{text}");
+    assert!(text.contains("mem_mib: 4096"), "{text}");
+}
