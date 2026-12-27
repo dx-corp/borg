@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::Queen;
+use super::{Queen, pinned};
 use crate::allocator::{ClassIdle, DroneState, MintFits, MintMem, ScopeIdle};
 use crate::classes::{Class, is_resource_label, mem_labels_mib};
 use crate::github::{QueuedJob, WorkflowJob};
@@ -31,7 +31,8 @@ pub(super) struct MintSizes {
 /// GitHub hands a job only to a runner that carries every label it names,
 /// and only a runner minted for a `borg-disk-<N>g` or `borg-mem-<N>g` job
 /// carries one. So a plain runner is sized by the jobs without such a label;
-/// one that carries it may be handed those too and is sized by every job.
+/// labelled runners also cover plain jobs and jobs asking for a subset of
+/// their resource labels.
 /// Until 2026-12-21 both were sized by every job: two queued shards labelled
 /// `borg-disk-72g`, known to need 61,952 MiB, had every plain heavy
 /// pull-request runner sized at 60 GiB, which one shared drone could hold,
@@ -39,7 +40,6 @@ pub(super) struct MintSizes {
 #[derive(Debug, Default)]
 pub(super) struct PassMemory {
     plain: MintSizes,
-    labelled: MintSizes,
     /// Whether the sizes and the lease reservations are in force.
     applied: bool,
     pub(super) view: JobMemoryView,
@@ -61,16 +61,6 @@ impl PassMemory {
             self.plain.fit.clone()
         } else {
             MintFits::new()
-        }
-    }
-
-    /// The sizes of a runner that carries a disk or memory label: empty
-    /// unless applied.
-    pub(super) fn applied_labelled(&self) -> MintSizes {
-        if self.applied {
-            self.labelled.clone()
-        } else {
-            MintSizes::default()
         }
     }
 }
@@ -477,6 +467,7 @@ impl Queen {
         observed: &[(&str, WorkflowJob)],
         queued: &[QueuedJob],
         drones: &[DroneState],
+        groups: &mut BTreeMap<pinned::PinKey, pinned::PinnedGroup>,
     ) -> PassMemory {
         let settings = &self.cfg.job_memory;
         let Some(profiles) = self.job_memory(now, active, observed).await else {
@@ -490,7 +481,14 @@ impl Queen {
             return PassMemory::default();
         };
         let classes = &self.cfg.classes;
-        let queued: Vec<(bool, QueuedFit<'_>)> = queued
+        let resources = |labels: &[String]| -> BTreeSet<String> {
+            labels
+                .iter()
+                .filter(|l| is_resource_label(l))
+                .map(|l| l.to_ascii_lowercase())
+                .collect()
+        };
+        let queued: Vec<_> = queued
             .iter()
             .filter_map(|j| {
                 let (class, scope) = j.labels.iter().find_map(|l| classes.parse_label(l))?;
@@ -502,20 +500,19 @@ impl Queen {
                 };
                 let age = now.saturating_sub(j.created_at.unix_timestamp());
                 let age_secs = u64::try_from(age).unwrap_or(0);
-                let labelled = j.labels.iter().any(|l| is_resource_label(l));
                 let fit = QueuedFit {
                     scope,
                     job,
                     age_secs,
                 };
-                Some((labelled, fit))
+                Some((resources(&j.labels), fit))
             })
             .collect();
-        let sizes = |labelled: bool| {
+        let sizes = |carried: &BTreeSet<String>| {
             let takes = || {
                 queued
                     .iter()
-                    .filter(move |(l, _)| labelled || !l)
+                    .filter(|(required, _)| required.is_subset(carried))
                     .map(|&(_, q)| q)
             };
             MintSizes {
@@ -523,7 +520,24 @@ impl Queen {
                 fit: mint_fits(&profiles, classes, |class| self.limit_mib(class), takes()),
             }
         };
-        let (plain, labelled) = (sizes(false), sizes(true));
+        let plain = sizes(&BTreeSet::new());
+        // Compute both cover and fit once per distinct resource set, including
+        // pending runners whose original group may have left the queue.
+        let mut labelled = BTreeMap::new();
+        if settings.applies() {
+            // Class aliases also ride on grants. Conservatively include any
+            // that double as resource labels before excluding queued jobs.
+            let aliases: BTreeSet<_> = classes
+                .aliases
+                .keys()
+                .filter(|l| is_resource_label(l))
+                .map(|l| l.to_ascii_lowercase())
+                .collect();
+            pinned::size_labelled(groups, |mut carried| {
+                carried.extend(aliases.iter().cloned());
+                labelled.entry(carried).or_insert_with_key(sizes).clone()
+            });
+        }
         // Per runner, the job in progress on it: repository, workflow, name,
         // and the job's own labels when GitHub reports them.
         type OnRunner<'a> = (&'a str, Option<u64>, &'a str, Option<&'a [String]>);
@@ -561,10 +575,11 @@ impl Queen {
                 ),
                 (None, LeaseStatus::Pending) => {
                     let key = (lease.class, lease.scope);
-                    let sizes = if lease.labels.iter().any(|l| is_resource_label(l)) {
-                        &labelled
-                    } else {
+                    let carried = resources(&lease.labels);
+                    let sizes = if carried.is_empty() {
                         &plain
+                    } else {
+                        labelled.entry(carried).or_insert_with_key(sizes)
                     };
                     let cover = sizes.mint.get(&key).copied();
                     match sizes.fit.get(&key) {
@@ -622,7 +637,6 @@ impl Queen {
                 by_class.into_values().collect(),
             ),
             plain,
-            labelled,
             applied,
         }
     }

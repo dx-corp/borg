@@ -824,9 +824,15 @@ impl Queen {
         let schedulable_slots = self.class_slots(&drones);
         // Size leases by their jobs before anything counts their room.
         let job_memory = self
-            .size_leases(now_ts, &mut active, &observed, &jobs, &drones)
+            .size_leases(
+                now_ts,
+                &mut active,
+                &observed,
+                &jobs,
+                &drones,
+                &mut pinned_groups,
+            )
             .await;
-        pinned::size_labelled(&mut pinned_groups, &job_memory.applied_labelled());
         if let Err(e) = self.advance_units(now_ts, &fresh_names).await {
             tracing::warn!("unit pass failed: {e}");
         }

@@ -492,14 +492,14 @@ impl PinnedGroup {
     // formal: end borg_pinned_carrier/Carrier.Mint
 }
 
-/// Size the runners of each group with a disk or memory label by `sizes`.
+/// Size each labelled group by the resource labels its grants carry.
 pub(super) fn size_labelled(
     groups: &mut BTreeMap<PinKey, PinnedGroup>,
-    sizes: &super::job_memory::MintSizes,
+    mut sizes: impl FnMut(BTreeSet<String>) -> super::job_memory::MintSizes,
 ) {
     for group in groups.values_mut() {
         if group.disk_gib.is_some() || group.mem_gib.is_some() {
-            group.sizes = Some(sizes.clone());
+            group.sizes = Some(sizes(&group.disk_labels | &group.mem_labels));
         }
     }
 }

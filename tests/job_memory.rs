@@ -793,6 +793,63 @@ async fn a_job_only_a_labelled_runner_can_take_holds_no_drone_for_plain_runners(
 }
 
 #[tokio::test]
+async fn a_labelled_runner_is_sized_only_for_jobs_whose_resource_labels_it_carries() {
+    let (h, token) = fleet(json!({}), "lint").await;
+    ran_at(&h, Some(WORKFLOW), "shard", 6, 16_000).await;
+    // Two running class-sized jobs leave 4 GiB: enough for lint at its
+    // declared 3 GiB floor, not enough for the shard even with fit slack.
+    set_jobs(&h, vec![queued(11, "busy"), queued(12, "busy")]);
+    h.tick().await;
+    let busy = h.leases(&token, &[]).await;
+    assert_eq!(busy.len(), 2);
+    let mut ids: Vec<&str> = busy
+        .iter()
+        .map(|l| l["lease_id"].as_str().unwrap())
+        .collect();
+    beat(&h, &token, &ids).await;
+    let mut lint = queued(2, "lint");
+    lint["labels"] = json!(["borg-ci-medium", "borg-mem-3g", "borg-disk-20g"]);
+    let mut shard = queued(1, "shard");
+    for labels in [
+        json!(["borg-ci-medium"]),
+        json!(["borg-ci-medium", "BORG-DISK-20G"]),
+        lint["labels"].clone(),
+        json!(["borg-ci-medium", "borg-mem-3g", "borg-disk-21g"]),
+    ] {
+        shard["labels"] = labels;
+        set_jobs(
+            &h,
+            vec![
+                running(11, "busy", &busy[0], &h),
+                running(12, "busy", &busy[1], &h),
+                shard.clone(),
+                lint.clone(),
+            ],
+        );
+        h.tick().await;
+        if shard["labels"][2] != "borg-disk-21g" {
+            assert_eq!(h.state().mints.len(), 2, "eligible shard: {shard}");
+        }
+    }
+    let grants = h.leases(&token, &ids).await;
+    assert_eq!(grants.len(), 1, "only lint fits: {grants:?}");
+    let labels = grants[0]["labels"].as_array().unwrap();
+    assert!(labels.contains(&json!("borg-disk-20g")));
+    assert!(labels.contains(&json!("borg-mem-3g")));
+    assert!(!labels.contains(&json!("borg-disk-21g")));
+    assert_eq!(grants[0]["reserve_mem_mib"], 3 << 10);
+
+    // The incompatible shard cannot inflate the pending lease next tick.
+    let id = grants[0]["lease_id"].as_str().unwrap();
+    ids.push(id);
+    h.tick().await;
+    assert_eq!(
+        reserve_of(&beat(&h, &token, &ids).await, id),
+        Some(Some(3 << 10))
+    );
+}
+
+#[tokio::test]
 async fn a_labelled_runner_reserves_what_the_job_it_was_handed_needs() {
     // 2026-12-27: half the runners minted for a `borg-mem-32g` job were handed
     // a heavy job without that label, and held 32 GiB for jobs that need 10 to
