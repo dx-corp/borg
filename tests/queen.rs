@@ -2218,7 +2218,55 @@ async fn a_pinned_deploy_job_takes_its_only_carrier_before_unpinned_deploy_work(
     // on-prem deploy drone carries. The deploy pass gave that drone's free
     // slot to an unpinned deploy check every time one freed, while the GCE
     // deploy drones had room, so the gate queued 15 to 17 minutes at a time.
-    let h = Harness::start(json!({"units": {"enabled": true}})).await;
+    pinned_deploy_job_takes_its_only_carrier(json!({"units": {"enabled": true}})).await;
+}
+
+#[tokio::test]
+async fn a_pool_that_takes_no_deploy_work_leaves_a_pinned_deploy_job_its_first_claim() {
+    // 2026-12-26: the shared burst pool, for main and pull-request work, also
+    // enrolls with `cgroup-host-ns`. That made the label read as one any pool
+    // drone could serve, so release smoke tests lost their first claim on
+    // borg-deploy-pve50 and queued for 25 to 50 minutes.
+    pinned_deploy_job_takes_its_only_carrier(json!({
+        "units": {"enabled": true},
+        "burst": {
+            "enabled": true,
+            "dry_run": true,
+            "max_drones": 1,
+            "allowance": {
+                "approved_by": "founder", "approval": "test",
+                "expires_at": "2099-01-01T00:00:00Z",
+            },
+            "budget": {
+                "drone_hours_per_day": 24, "drone_hours_per_month": 700,
+                "max_estimated_usd_per_day": 60, "max_estimated_usd_per_month": 1500,
+            },
+            "gce": {
+                "project": "p", "network": "n", "subnet": "s",
+                "zones": ["us-central1-a"],
+            },
+            "pools": [{
+                "name": "shared",
+                "vm_prefix": "borg-gce-shared-",
+                "drone_prefix": "gcp-shared-",
+                "instance_template": "projects/p/global/instanceTemplates/t",
+                "machine_type": "n2d-standard-48",
+                "max_drones": 1,
+                "hourly_cost_usd": 2.14,
+                "trust": "shared",
+                "scale_up": {
+                    "classes": ["heavy", "medium"], "weights": {"main": 3, "pr": 1},
+                    "min_weighted_unmet": 6, "sustained_secs": 60,
+                },
+                "extra_labels": ["cgroup-host-ns"],
+            }],
+        },
+    }))
+    .await;
+}
+
+async fn pinned_deploy_job_takes_its_only_carrier(cfg: Value) {
+    let h = Harness::start(cfg).await;
     let pve = h.enroll("pve").await;
     let gce = h.enroll("gce").await;
     let pve_beat = json!({

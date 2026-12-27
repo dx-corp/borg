@@ -800,10 +800,16 @@ impl Queen {
         };
         // Pinned deploy jobs claim their few carriers before any other work,
         // deploy included; see [`pinned::split_scope`].
+        let deploy_pool_labels = self
+            .cfg
+            .burst
+            .as_ref()
+            .map(|b| b.pool_labels_for(Scope::Deploy))
+            .unwrap_or_default();
         let (deploy_pinned, pinned_groups) = pinned::split_scope(
             &pinned_groups,
             &self.cfg.classes,
-            &pool_labels,
+            &deploy_pool_labels,
             Scope::Deploy,
         );
         let (mut deploy_grants, mut deploy_decisions, mut pinned_unmet, mut pinned_promote) =

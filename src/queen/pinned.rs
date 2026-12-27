@@ -194,10 +194,10 @@ pub(super) const DEPLOY_HOLD_AFTER_SECS: i64 = 5 * 60;
 /// checks took every slot that freed there and three GCE deploy drones had
 /// room).
 ///
-/// A group pinned by a burst pool's own label (`pool_labels`) stays whole in
-/// the rest: every drone of that pool carries it, so it is not scarce, and
-/// the hundreds of publish jobs that ask for one would otherwise all go
-/// before the deploy work any deploy drone can take.
+/// A group pinned by the label of a burst pool that runs `scope` work
+/// (`pool_labels`) stays whole in the rest: every drone of that pool carries
+/// it, so it is not scarce, and the hundreds of publish jobs that ask for one
+/// would otherwise all go before the deploy work any deploy drone can take.
 pub(super) fn split_scope(
     groups: &BTreeMap<PinKey, PinnedGroup>,
     classes: &Classes,

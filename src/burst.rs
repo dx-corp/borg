@@ -1294,6 +1294,16 @@ impl BurstSettings {
         out
     }
 
+    /// The labels of the pools whose drones may run `scope` work. Another
+    /// pool's drones carry their labels too, but can never take these jobs.
+    pub(crate) fn pool_labels_for(&self, scope: Scope) -> Vec<String> {
+        self.pools()
+            .into_iter()
+            .filter(|p| p.trust.admits(scope))
+            .flat_map(|p| p.extra_labels)
+            .collect()
+    }
+
     /// Enabled and not dry-run: the queen creates and deletes real VMs.
     #[cfg(test)]
     fn live(&self) -> bool {
