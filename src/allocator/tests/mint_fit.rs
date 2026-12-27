@@ -329,6 +329,52 @@ fn pending_pr_input(fit_aware: bool) -> AllocatorInput {
 }
 
 #[test]
+fn pending_pr_only_keeps_a_larger_runner_for_ordinary_fit_after_pinned_count() {
+    let mut i = pending_pr_input(false);
+    i.demand.retain(|d| d.scope == Scope::Pr);
+    i.leases[0].mem_mib = Some(12 << 10);
+    i.leases.push(ActiveLease {
+        mem_mib: Some(6 << 10),
+        ..lease("idle", Class::Medium, Scope::Pr, LeaseState::Pending)
+    });
+    let (pinned, credits) = allocate_pinned(&i, &[]);
+    assert!(pinned.grants.is_empty());
+    assert_eq!(credits, [1]);
+    i.leases[credits[0]].state = LeaseState::Held;
+
+    let key = (Class::Medium, Scope::Pr);
+    i.mint_mem_mib.insert(key, 12 << 10);
+    i.mint_fit.insert(
+        key,
+        MintFit {
+            floor_mib: 10 << 10,
+            steps: vec![step("large", 12 << 10, 60)],
+        },
+    );
+    assert!(allocate(&i).grants.is_empty());
+}
+
+#[test]
+fn pending_pr_only_still_covers_pr_after_a_large_main_arrival() {
+    let mut i = pending_pr_input(true);
+    i.leases[0].mem_mib = Some(6144);
+    for scope in [Scope::Main, Scope::Pr] {
+        let key = (Class::Medium, scope);
+        i.mint_mem_mib.insert(key, 12_288);
+        let fit = i.mint_fit.get_mut(&key).unwrap();
+        fit.floor_mib = 10_240;
+        if scope == Scope::Main {
+            fit.steps[0].need_mib = 12_288;
+        }
+    }
+    let a = allocate(&i);
+    assert_eq!(count(&a, Class::Medium, Scope::Main), 1);
+    assert_eq!(count(&a, Class::Medium, Scope::Pr), 0);
+    i.drones[1].trust = Trust::Shared;
+    assert_eq!(count(&allocate(&i), Class::Medium, Scope::Pr), 1);
+}
+
+#[test]
 fn pending_pr_only_leaves_main_uncovered_by_count() {
     let a = allocate(&pending_pr_input(false));
     assert_eq!(a.grants.len(), 1, "{a:?}");

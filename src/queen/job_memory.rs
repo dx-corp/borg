@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::{Queen, pinned};
 use crate::allocator::{ClassIdle, DroneState, MintFits, MintMem, ScopeIdle};
-use crate::classes::{Class, is_resource_label, mem_labels_mib};
+use crate::classes::{Class, Scope, is_resource_label, mem_labels_mib};
 use crate::github::{QueuedJob, WorkflowJob};
 use crate::jobmem::{
     ClassReserved, JobMemoryProfiles, JobMemoryView, JobRef, QueuedFit, bound_reserve,
@@ -582,12 +582,30 @@ impl Queen {
                         labelled.entry(carried).or_insert_with_key(sizes)
                     };
                     let cover = sizes.mint.get(&key).copied();
+                    let pr_only = lease.scope == Scope::Pr
+                        && lease
+                            .labels
+                            .contains(&classes.job_label(lease.class, Scope::Pr))
+                        && !lease
+                            .labels
+                            .iter()
+                            .any(|l| matches!(classes.parse_label(l), Some((_, Scope::Main))));
                     match sizes.fit.get(&key) {
                         Some(f) => {
                             let held = lease.reserve_mib.unwrap_or(class_mem);
-                            let mib = held.max(f.floor_mib).min(cover.unwrap_or(class_mem));
+                            // Main arrivals cannot raise the floor beyond
+                            // the largest job this pending runner can take.
+                            let floor = if pr_only {
+                                f.pr_only_floor()
+                            } else {
+                                f.floor_mib
+                            };
+                            let mib = held.max(floor).min(cover.unwrap_or(class_mem));
                             (mib != class_mem).then_some(mib)
                         }
+                        // No PR queued: only a runner carrying a main label
+                        // can take the main work included in the PR mint.
+                        None if pr_only => None,
                         None => cover,
                     }
                 }

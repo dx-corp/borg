@@ -212,6 +212,62 @@ async fn a_run_the_listings_drop_keeps_its_workflow_and_its_learned_memory() {
 }
 
 #[tokio::test]
+async fn pr_only_pending_lease_does_not_grow_to_cover_main_when_pr_leaves() {
+    let h = Harness::start(json!({"classes": {
+        "medium": {"mem_mib": 8192, "vcpu": 2, "docker": true}
+    }}))
+    .await;
+    let token = h.enroll(DRONE).await;
+    h.heartbeat(&token, &[]).await;
+    ran_at(&h, Some(WORKFLOW), "pr", 6, 6800).await;
+    ran_at(&h, Some(WORKFLOW), "main", 6, 8000).await;
+    ran_at(&h, Some(WORKFLOW), "larger", 6, 9600).await;
+    let store = h.queen.store();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let classes = Classes::default();
+    for (id, trust) in [
+        ("pr", borg::classes::Trust::PrOnly),
+        ("shared", borg::classes::Trust::Shared),
+    ] {
+        let row = LeaseRow {
+            runner_id: if id == "pr" { 1 } else { 2 },
+            labels: classes.runner_labels_for(Class::Medium, Scope::Pr, trust),
+            created_at: now,
+            expires_at: now + 600,
+            reserve_mib: Some(8512),
+            ..LeaseRow::new(id, DRONE, Class::Medium, Scope::Pr)
+        };
+        store.insert_lease(&row).await.unwrap();
+    }
+    let mut pr = queued(1, "pr");
+    pr["labels"] = json!([classes.job_label(Class::Medium, Scope::Pr)]);
+    set_jobs(&h, vec![pr.clone(), queued(2, "main")]);
+    h.tick().await;
+    assert_eq!(
+        store.lease("pr").await.unwrap().unwrap().reserve_mib,
+        Some(8512)
+    );
+    set_jobs(&h, vec![pr, queued(3, "larger")]);
+    h.tick().await;
+    assert_eq!(
+        store.lease("pr").await.unwrap().unwrap().reserve_mib,
+        Some(8512)
+    );
+    assert_eq!(
+        store.lease("shared").await.unwrap().unwrap().reserve_mib,
+        Some(9984)
+    );
+    set_jobs(&h, vec![queued(2, "main")]);
+    h.tick().await;
+    assert_eq!(main_mint(&h.status().await), Some(10_048));
+    assert_eq!(store.lease("pr").await.unwrap().unwrap().reserve_mib, None);
+    assert_eq!(
+        store.lease("shared").await.unwrap().unwrap().reserve_mib,
+        Some(10_048)
+    );
+}
+
+#[tokio::test]
 async fn learned_jobs_pack_more_runners_and_each_lease_follows_its_job() {
     let (h, token) = fleet(json!({}), "lint").await;
     set_jobs(&h, (1..=4).map(|id| queued(id, "lint")).collect());

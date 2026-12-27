@@ -1236,6 +1236,41 @@ impl Free<'_> {
         }
     }
 
+    /// Charge the full mint unless only a main job explains its excess.
+    /// Use the original PR queue, not the steps left after pairing: GitHub
+    /// can still hand this runner any of those jobs.
+    fn backfill_spec(
+        &self,
+        input: &AllocatorInput,
+        class: Class,
+        scope: Scope,
+        requested: Option<&ClassSpec>,
+    ) -> ClassSpec {
+        let mut cover = input.mint_spec(class, scope);
+        if scope != Scope::Pr || self.drone.trust.pr_runner_carries_main_label() {
+            return self.drone.sized(&cover);
+        }
+        if let Some(requested) = requested
+            && requested.mem_mib < cover.mem_mib
+            && let Some(main) = input.mint_fit.get(&(class, Scope::Main))
+            && main.steps.iter().any(|s| s.need_mib == cover.mem_mib)
+            && let Some(pr) = input.mint_fit.get(&(class, scope))
+            && let Some(largest) = pr.steps.iter().map(|s| s.need_mib).max()
+        {
+            let queued = input
+                .demand
+                .iter()
+                .filter(|d| d.class == class && d.scope == scope)
+                .fold(0usize, |n, d| n.saturating_add(d.count as usize));
+            if pr.steps.len() == queued {
+                cover.mem_mib = largest.max(pr.floor_mib).max(requested.mem_mib);
+            }
+        }
+        // Even a below-class mint returns to class size if the PR queue empties.
+        cover.mem_mib = cover.mem_mib.max(input.classes.spec(class).mem_mib);
+        self.drone.sized(&cover)
+    }
+
     /// Backfill may share a reserved host only when it can never delay the
     /// reserved job. The reservation holds the reserved job's own memory,
     /// vCPU, lease and class slot, nothing more: whichever existing leases
@@ -1248,7 +1283,7 @@ impl Free<'_> {
         &self,
         input: &AllocatorInput,
         (reserved, reserved_scope): (Class, Scope),
-        (class, scope): (Class, Scope),
+        (class, scope, requested): (Class, Scope, &ClassSpec),
     ) -> bool {
         let running = &self.in_flight_leases;
         if running.is_empty() || running.len() > BACKFILL_SUBSET_LEASES {
@@ -1261,11 +1296,13 @@ impl Free<'_> {
             1,
         );
         let mut backfill = Load::default();
-        backfill.add(class, &self.drone.sized(&input.mint_spec(class, scope)), 1);
+        backfill.add(
+            class,
+            &self.backfill_spec(input, class, scope, Some(requested)),
+            1,
+        );
         for (&(granted_class, granted_scope), &count) in &self.granted {
-            let spec = self
-                .drone
-                .sized(&input.mint_spec(granted_class, granted_scope));
+            let spec = self.backfill_spec(input, granted_class, granted_scope, None);
             backfill.add(granted_class, &spec, count);
         }
         (0..1_u32 << running.len()).all(|still_running| {
@@ -1381,7 +1418,7 @@ impl Free<'_> {
             reasons.push(Rejection::ClassCap);
         }
         if reserved_for.is_some_and(|key| {
-            key != (class, scope) && !self.preserves_reservation(input, key, (class, scope))
+            key != (class, scope) && !self.preserves_reservation(input, key, (class, scope, &spec))
         }) {
             reasons.push(Rejection::Reserved);
         }
@@ -2271,13 +2308,22 @@ pub fn allocate(input: &AllocatorInput) -> Allocation {
 /// Coverage by pending/shared runners and standby deploy runners is calculated
 /// before restricting placement, just as in a complete allocation pass.
 pub fn allocate_scope(input: &AllocatorInput, scope: Scope) -> Allocation {
-    allocate_inner(input, &[], None, Some(scope))
+    allocate_inner(input, &[], None, Some(scope)).0
 }
 
 /// Apply reservations inherited from an earlier allocation pass. These are
 /// enforced at the same eligibility boundary as new starvation reservations,
 /// so their diagnostic reason is preserved instead of masquerading as drain.
 pub fn allocate_reserved(input: &AllocatorInput, inherited: &[Reservation]) -> Allocation {
+    allocate_inner(input, inherited, None, None).0
+}
+
+/// Also return the input lease indices covering this group's jobs.
+pub(crate) fn allocate_pinned(
+    input: &AllocatorInput,
+    inherited: &[Reservation],
+) -> (Allocation, Vec<usize>) {
+    debug_assert!(input.warm_floors.is_empty());
     allocate_inner(input, inherited, None, None)
 }
 
@@ -2290,7 +2336,7 @@ pub fn allocate_reserved_with_backlog(
     inherited: &[Reservation],
     uncovered_backlog: &[Demand],
 ) -> Allocation {
-    allocate_inner(input, inherited, Some(uncovered_backlog), None)
+    allocate_inner(input, inherited, Some(uncovered_backlog), None).0
 }
 
 /// Place up to `main_wanted` main runners one at a time through `place_one`,
@@ -2362,7 +2408,7 @@ fn runner_need(
         }
     }
     let standby = sum_counts(startable_standbys.iter().map(|l| (l.class, l.scope, 1)));
-    let coverage = PendingCoverage::new(input, free, &startable_standbys);
+    let mut coverage = PendingCoverage::new(input, free, &startable_standbys);
     let get = |m: &Counts, c, s| m.get(&(c, s)).copied().unwrap_or(0);
     let mut promote: Vec<Promotion> = Vec::new();
 
@@ -2383,6 +2429,7 @@ fn runner_need(
             (promoted, need)
         } else {
             let total = deploy_queue.max(deploy_floor);
+            coverage.credit_count(class, Scope::Deploy, deploy_queue);
             let promoted = deploy_queue
                 .saturating_sub(pending_deploy)
                 .min(standby_deploy);
@@ -2426,6 +2473,8 @@ fn runner_need(
             let main_need = after_main_pending - from_pr_pending;
             let pending_pr_left = pending_pr - from_pr_pending;
             let pr_total = get(&queued, class, Scope::Pr).max(get(&floors, class, Scope::Pr));
+            coverage.credit_count(class, Scope::Main, main_total);
+            coverage.credit_pr_count(class, from_pr_pending, pr_total);
             (main_need, pr_total.saturating_sub(pending_pr_left))
         };
 
@@ -2468,7 +2517,7 @@ fn allocate_inner(
     inherited: &[Reservation],
     backlog: Option<&[Demand]>,
     scope: Option<Scope>,
-) -> Allocation {
+) -> (Allocation, Vec<usize>) {
     let mut free = free_by_drone(
         &input.drones,
         &input.leases,
@@ -2477,7 +2526,8 @@ fn allocate_inner(
     );
 
     let (mut need, mut promote, queued, coverage) = runner_need(input, &free);
-    let mut fit = FitLadders::new(coverage.into_remaining());
+    let (remaining, credited) = coverage.into_parts();
+    let mut fit = FitLadders::new(remaining);
     let get = |m: &Counts, c, s| m.get(&(c, s)).copied().unwrap_or(0);
     let mut initial_need = need.clone();
     let pressure_backlog =
@@ -2786,7 +2836,7 @@ fn allocate_inner(
             }
         }
     }
-    out
+    (out, credited)
 }
 
 mod disk;

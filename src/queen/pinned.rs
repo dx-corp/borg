@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 
 use crate::allocator::{
     ActiveLease, AllocatorInput, Demand, Grant, LeaseState, PlacementDecision, QueueAge,
-    Reservation, allocate_reserved,
+    Reservation, allocate_pinned,
 };
 use crate::burst::PinnedUnmet;
 use crate::classes::{Class, Classes, Scope, is_resource_label, parse_disk_label, parse_mem_label};
@@ -86,6 +86,7 @@ pub(super) fn place<Q, F>(
     let mut decisions = Vec::new();
     let mut unmet = Vec::new();
     let mut promote = Vec::new();
+    let mut pending = BTreeSet::new();
     for group in groups.values() {
         let (_, demand, ages, _) = summarize(&group.jobs);
         let mut sub = input.clone();
@@ -155,7 +156,11 @@ pub(super) fn place<Q, F>(
         sub.demand = demand;
         sub.queue_ages = ages;
         sub.warm_floors = Vec::new();
-        let mut placed = allocate_reserved(&sub, reserved);
+        let (mut placed, credited) = allocate_pinned(&sub, reserved);
+        // Groups see the same pending runners as before. An earlier broad
+        // group must not take a narrower group's only carrier. Collect the
+        // union of their matches, without assigning jobs between groups.
+        pending.extend(credited);
         if !group.wants.is_empty() {
             unmet.extend(placed.unmet.iter().map(|u| PinnedUnmet {
                 labels: group.wants.clone(),
@@ -190,7 +195,15 @@ pub(super) fn place<Q, F>(
             promote: p,
         }));
     }
-    (grants, decisions, unmet, promote)
+    (grants, decisions, unmet, promote, pending)
+}
+
+/// Only for ordinary allocation. Group filtering never changes lease order,
+/// and placed() preserves the active prefix across the unit refresh.
+pub(super) fn hold_pending(input: &mut AllocatorInput, pending: &BTreeSet<usize>) {
+    for &index in pending {
+        input.leases[index].state = LeaseState::Held;
+    }
 }
 
 /// How long a main job pinned to labelled drones may wait before one of
@@ -352,12 +365,13 @@ fn describe_key(
     format!("[{}]", all.join(","))
 }
 
-/// What [`place`] grants, decides, leaves unmet and promotes.
+/// Grants, decisions, unmet work, promotions and credited pending leases.
 pub(super) type Placed = (
     Vec<Grant>,
     Vec<PlacementDecision>,
     Vec<PinnedUnmet>,
     Vec<PinnedPromotion>,
+    BTreeSet<usize>,
 );
 
 /// The labels a pinned group asks for (lower case, as GitHub compares them).
@@ -548,6 +562,7 @@ pub(super) fn describe(groups: &BTreeMap<PinKey, PinnedGroup>, now: OffsetDateTi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allocator::allocate_reserved;
 
     fn job(id: u64, labels: &[&str]) -> QueuedJob {
         QueuedJob {
@@ -703,7 +718,8 @@ mod tests {
             mint_mem_mib: mint,
             mint_fit: Default::default(),
         };
-        let (mut grants, _, unmet, _) = place(&groups, &mut input, &[], summarize);
+        let (mut grants, _, unmet, _, pending) = place(&groups, &mut input, &[], summarize);
+        hold_pending(&mut input, &pending);
         grants.extend(allocate_reserved(&input, &[]).grants);
         (grants, unmet)
     }
@@ -981,7 +997,7 @@ mod tests {
             mint_mem_mib: Default::default(),
             mint_fit: Default::default(),
         };
-        let (grants, _, unmet, promote) = place(&groups, &mut input, &[], summarize);
+        let (grants, _, unmet, promote, _) = place(&groups, &mut input, &[], summarize);
         assert!(grants.is_empty(), "{grants:?}");
         assert!(unmet.is_empty(), "{unmet:?}");
         assert_eq!(
@@ -1207,6 +1223,135 @@ mod tests {
             mem_floor_mib: crate::classes::mem_labels_mib(&labels),
             own_labels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn pending_runner_covers_pinned_or_plain_demand_once() {
+        use crate::allocator::{FitStep, MintFit};
+
+        let labels = ["borg-ci-heavy-pr", "borg-mem-32g"];
+        let jobs = [job(1, &labels), job(2, &labels[..1])];
+        let mut host = drone("host", 128);
+        host.mem_mib = 64 << 10;
+        host.vcpu = 32;
+        let mut pending = active("host", &labels, LeaseState::Pending);
+        pending.mem_mib = Some(32 << 10);
+        let mut input = hold_input(vec![host], vec![pending]);
+        let extra = HashMap::from([("host".into(), Vec::new())]);
+        let (plain, mut groups) = split(&jobs, &input.classes, &extra, &[]);
+        let key = (Class::Heavy, Scope::Pr);
+        let summarize = |jobs: &[QueuedJob]| {
+            let demand = Demand {
+                class: key.0,
+                scope: key.1,
+                count: jobs.len() as u32,
+            };
+            ((), vec![demand], Vec::new(), ())
+        };
+        input.demand = summarize(&plain).1;
+        input.mint_mem_mib.insert(key, 12 << 10);
+        let step = FitStep {
+            family: "heavy".into(),
+            need_mib: 12 << 10,
+            age_secs: 1,
+        };
+        let fit = MintFit {
+            floor_mib: 10 << 10,
+            steps: vec![step.clone()],
+        };
+        input.mint_fit.insert(key, fit.clone());
+        // A labelled ladder can include both jobs (count fallback) or
+        // just the pinned job (exact fit). Neither grants a second credit.
+        for steps in [vec![step.clone(), step.clone()], vec![step]] {
+            let mut pass = input.clone();
+            let mut labelled = fit.clone();
+            labelled.steps = steps;
+            size_labelled(&mut groups, |_| super::super::job_memory::MintSizes {
+                mint: input.mint_mem_mib.clone(),
+                fit: [(key, labelled.clone())].into(),
+            });
+            let (pinned, _, _, _, credits) = place(&groups, &mut pass, &[], summarize);
+            hold_pending(&mut pass, &credits);
+            assert!(pinned.is_empty());
+            let allocation = allocate_reserved(&pass, &[]);
+            assert_eq!(allocation.grants.len(), 1);
+            assert_eq!(allocation.grants[0].mem_mib, 12 << 10);
+            assert!(!allocation.grants[0].labels.contains(&labels[1].to_owned()));
+            assert_eq!(pass.leases.len(), 1);
+            assert_eq!(pass.leases[0].mem_mib, Some(32 << 10));
+
+            // A second, equivalent pending lease still covers the plain job.
+            let mut spare = input.clone();
+            spare.drones[0].mem_mib = 96 << 10;
+            spare.leases.push(input.leases[0].clone());
+            let (pinned, _, _, _, credits) = place(&groups, &mut spare, &[], summarize);
+            hold_pending(&mut spare, &credits);
+            assert!(pinned.is_empty());
+            assert!(allocate_reserved(&spare, &[]).grants.is_empty());
+        }
+
+        // Exact coverage must spend the actual match, not just the first
+        // lease of this key. Only the larger runner fits the pinned job.
+        let mut pass = input.clone();
+        pass.drones[0].mem_mib = 128 << 10;
+        let mut large = input.leases[0].clone();
+        large.mem_mib = Some(48 << 10);
+        pass.leases.push(large);
+        let mut large_fit = fit;
+        large_fit.steps[0].need_mib = 48 << 10;
+        size_labelled(&mut groups, |_| super::super::job_memory::MintSizes {
+            mint: [(key, 48 << 10)].into(),
+            fit: [(key, large_fit.clone())].into(),
+        });
+        let (pinned, _, _, _, credits) = place(&groups, &mut pass, &[], summarize);
+        hold_pending(&mut pass, &credits);
+        assert!(pinned.is_empty());
+        assert_eq!(pass.leases[0].state, LeaseState::Pending);
+        assert_eq!(pass.leases[1].state, LeaseState::Held);
+        assert!(allocate_reserved(&pass, &[]).grants.is_empty());
+    }
+
+    #[test]
+    fn pending_pr_only_credit_does_not_spend_a_shared_runner_for_main() {
+        let labels = ["borg-ci-medium-pr", "borg-mem-12g"];
+        let jobs = [job(1, &labels), job(2, &["borg-ci-medium"])];
+        let mut restricted = drone("pr", 128);
+        restricted.trust = crate::classes::Trust::PrOnly;
+        let mut leases = vec![active("pr", &labels, LeaseState::Pending)];
+        let drones = vec![restricted, drone("shared", 128)];
+        let grants = placed_with(&jobs, drones.clone(), leases.clone());
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].scope, Scope::Main);
+        leases.insert(0, active("shared", &labels, LeaseState::Pending));
+        assert!(placed_with(&jobs, drones, leases).is_empty());
+    }
+
+    #[test]
+    fn overlapping_pins_keep_their_carriers_and_leave_spares_for_plain_jobs() {
+        let class = "borg-ci-medium-pr";
+        let jobs = [
+            job(1, &[class, "highmem"]),
+            job(2, &[class, "highmem", "on-prem"]),
+            job(3, &[class]),
+        ];
+        let pending = |id| active(id, &[class], LeaseState::Pending);
+        let place_jobs = |jobs: &[QueuedJob], leases| {
+            let drones = vec![
+                drone("vm-2", 128),
+                drone("heavy-1", 128),
+                drone("plain", 128),
+            ];
+            placed_full(jobs, drones, leases, &fleet(), &[]).0
+        };
+        for ids in [["vm-2", "heavy-1"], ["heavy-1", "vm-2"]] {
+            let mut leases = ids.map(pending).to_vec();
+            assert!(place_jobs(&jobs[..2], leases.clone()).is_empty());
+            leases.push(pending("plain"));
+            assert!(place_jobs(&jobs, leases).is_empty());
+        }
+        // Both pinned groups can still count the same runner. The ordinary
+        // queue cannot count it a third time.
+        assert_eq!(place_jobs(&jobs, vec![pending("vm-2")]).len(), 1);
     }
 
     #[test]

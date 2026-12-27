@@ -10,7 +10,7 @@ fn assert_backfill_never_delays_heavy(i: &AllocatorInput, a: &Allocation, scope:
     let backfill: Vec<ActiveLease> = a
         .grants
         .iter()
-        .map(|g| lease(&g.drone_id, g.class, g.scope, LeaseState::Running))
+        .map(|g| ActiveLease::of_grant(g, LeaseState::Running))
         .collect();
     for still_running in 0..1_u32 << existing.len() {
         let mut next = i.clone();
@@ -32,6 +32,89 @@ fn assert_backfill_never_delays_heavy(i: &AllocatorInput, a: &Allocation, scope:
             "backfill delayed the reserved heavy with leases {still_running:b} still running"
         );
     }
+}
+
+#[test]
+fn pr_only_backfill_excludes_main_but_covers_every_eligible_job() {
+    let mut i = input(
+        &[
+            (Class::Heavy, Scope::Pr, 1),
+            (Class::Medium, Scope::Main, 1),
+            (Class::Medium, Scope::Pr, 1),
+        ],
+        vec![DroneState {
+            mem_mib: 29_696,
+            vcpu: 10,
+            trust: Trust::PrOnly,
+            ..host("a")
+        }],
+    );
+    i.classes.heavy = ClassSpec {
+        mem_mib: 20_480,
+        vcpu: 4,
+        docker: true,
+    };
+    i.classes.medium = ClassSpec {
+        mem_mib: 8192,
+        vcpu: 2,
+        docker: true,
+    };
+    let mut running = lease("a", Class::Heavy, Scope::Pr, LeaseState::Running);
+    running.mem_mib = Some(18_257);
+    i.leases.push(running);
+    aged(&mut i, Class::Heavy, Scope::Pr, 300);
+    let step = |need_mib| FitStep {
+        family: "medium".into(),
+        need_mib,
+        age_secs: 30,
+    };
+    for (scope, need) in [(Scope::Main, 10_000), (Scope::Pr, 8512)] {
+        let key = (Class::Medium, scope);
+        i.mint_mem_mib.insert(key, 10_000);
+        i.mint_fit.insert(
+            key,
+            MintFit {
+                floor_mib: 10_000 - crate::jobmem::MISPAIR_SLACK_MIB,
+                steps: vec![step(need)],
+            },
+        );
+    }
+    let a = allocate(&i);
+    assert_eq!(a.reserved_for.len(), 1);
+    assert_eq!(a.reserved_for[0].class, Class::Heavy);
+    assert_eq!(count(&a, Class::Medium, Scope::Pr), 1, "{a:?}");
+    assert_eq!(a.grants.len(), 1);
+    assert_eq!(a.grants[0].mem_mib, 8512);
+    assert!(
+        !a.grants[0]
+            .labels
+            .contains(&i.classes.job_label(Class::Medium, Scope::Main))
+    );
+    assert_backfill_never_delays_heavy(&i, &a, Scope::Pr);
+
+    // Only 9216 MiB can coexist with the heavy. A surviving lease can
+    // shrink that room even though the backfill would fit right now.
+    let mut other = lease("a", Class::Light, Scope::Pr, LeaseState::Running);
+    other.mem_mib = Some(800);
+    i.leases.push(other);
+    assert!(allocate(&i).grants.is_empty());
+    i.leases.pop();
+    i.drones[0].trust = Trust::Shared;
+    assert!(allocate(&i).grants.is_empty());
+    i.drones[0].trust = Trust::PrOnly;
+    // Neither the 10,000 MiB combined mint nor the 8512 MiB grant
+    // covers a pending runner's 12 GiB fallback if the PR leaves.
+    let mut below_class = i.clone();
+    below_class.classes.medium.mem_mib = 12 * 1024;
+    assert!(allocate(&below_class).grants.is_empty());
+    let key = (Class::Medium, Scope::Pr);
+    i.mint_fit.get_mut(&key).unwrap().floor_mib = 9500;
+    assert!(allocate(&i).grants.is_empty());
+    i.mint_fit.get_mut(&key).unwrap().floor_mib = 7952;
+    i.demand.last_mut().unwrap().count = 2;
+    assert!(allocate(&i).grants.is_empty(), "incomplete PR sizes");
+    i.mint_fit.get_mut(&key).unwrap().steps.push(step(10_000));
+    assert!(allocate(&i).grants.is_empty(), "larger eligible PR");
 }
 
 #[test]
