@@ -708,6 +708,7 @@ pub fn mint_fits<'a>(
                 .unwrap_or(0);
             let fit = MintFit {
                 floor_mib: most.saturating_sub(MISPAIR_SLACK_MIB),
+                disk_mib: None,
                 steps,
             };
             ((class, scope), fit)

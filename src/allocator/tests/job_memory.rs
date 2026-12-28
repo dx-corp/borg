@@ -16,6 +16,293 @@ fn medium_main(n: u32) -> AllocatorInput {
 }
 
 #[test]
+fn waiting_job_fit_keeps_simultaneous_resource_requests_distinct_without_allocating() {
+    let classes = Classes::default();
+    let mut drone = host("a");
+    drone.mem_mib = 40 * 1024;
+    drone.work_free_mib = Some(40 * 1024);
+    drone.disk_floor_mib.insert(Class::Heavy, 32 * 1024);
+    let input = input(&[(Class::Heavy, Scope::Main, 2)], vec![drone]);
+    let baseline = allocate(&input);
+    let request = |job_id, mem_mib, disk_mib, age_secs| JobFitRequest {
+        repo: "example-org/app".into(),
+        run_id: 700,
+        job_id,
+        class: Class::Heavy,
+        scope: Scope::Main,
+        requested: ClassSpec {
+            mem_mib,
+            ..*classes.spec(Class::Heavy)
+        },
+        requested_disk_mib: Some(disk_mib),
+        age_secs,
+    };
+
+    let small_request = request(81, 32 * 1024, 32 * 1024, 900);
+    let large_request = request(82, 48 * 1024, 48 * 1024, 600);
+    let large_memory_only_request = request(83, 48 * 1024, 32 * 1024, 300);
+    let small_report =
+        diagnose_job_fits(input.clone(), &[], Some(&small_request), 1_800_000_000, 2);
+    let large_report =
+        diagnose_job_fits(input.clone(), &[], Some(&large_request), 1_800_000_000, 2);
+    let large_memory_only_report = diagnose_job_fits(
+        input.clone(),
+        &[],
+        Some(&large_memory_only_request),
+        1_800_000_000,
+        2,
+    );
+    let small = &small_report.observations[0];
+    let large = &large_report.observations[0];
+    let large_memory_only = &large_memory_only_report.observations[0];
+    assert_eq!(small_report.allocator_probes, 1);
+    assert_eq!(large_report.allocator_probes, 1);
+    assert_eq!(large_memory_only_report.allocator_probes, 1);
+    assert_eq!(small.requested.mem_mib, 32 * 1024);
+    assert_eq!(small.requested_disk_mib, Some(32 * 1024));
+    assert_eq!(small.status, JobFitStatus::Compatible);
+    assert_eq!(large.requested.mem_mib, 48 * 1024);
+    assert_eq!(large.requested_disk_mib, Some(48 * 1024));
+    assert_eq!(large.status, JobFitStatus::Incompatible);
+    assert!(large.rejection_reasons.contains(&Rejection::Memory));
+    assert!(large.rejection_reasons.contains(&Rejection::Disk));
+    assert_eq!(large_memory_only.requested.mem_mib, 48 * 1024);
+    assert_eq!(large_memory_only.requested_disk_mib, Some(32 * 1024));
+    assert_eq!(large_memory_only.status, JobFitStatus::Incompatible);
+    assert!(
+        large_memory_only
+            .rejection_reasons
+            .contains(&Rejection::Memory)
+    );
+    assert!(
+        !large_memory_only
+            .rejection_reasons
+            .contains(&Rejection::Disk)
+    );
+    assert_eq!(
+        allocate(&input),
+        baseline,
+        "diagnostics do not change allocation"
+    );
+}
+
+#[test]
+fn waiting_light_fit_respects_uncovered_heavy_demand_on_a_draining_drone() {
+    let mut drone = host("a");
+    drone.mem_mib = 24 * 1024;
+    drone.vcpu = 64;
+    drone.work_free_mib = Some(64 * 1024);
+    drone
+        .disk_floor_mib
+        .extend([(Class::Heavy, 32 * 1024), (Class::Light, 10 * 1024)]);
+    let mut input = input(
+        &[
+            (Class::Heavy, Scope::Main, 1),
+            (Class::Light, Scope::Main, 1),
+        ],
+        vec![drone],
+    );
+    input.leases.push(sized(Class::Light, None));
+    let request = JobFitRequest {
+        repo: "example-org/app".into(),
+        run_id: 700,
+        job_id: 84,
+        class: Class::Light,
+        scope: Scope::Main,
+        requested: *input.classes.spec(Class::Light),
+        requested_disk_mib: None,
+        age_secs: 0,
+    };
+    let baseline = allocate(&input);
+
+    assert!(baseline.grants.is_empty());
+    let turn = JobFitTurn::before(&baseline, &request);
+    let report = diagnose_job_fits_at_turn(
+        input.clone(),
+        &[],
+        Some(&request),
+        1_800_000_000,
+        2,
+        None,
+        turn,
+    );
+    let observation = &report.observations[0];
+    assert_eq!(report.allocator_probes, MAX_JOB_FIT_PROBES_PER_PASS);
+    assert_eq!(observation.status, JobFitStatus::Incompatible);
+    assert!(
+        observation
+            .rejection_reasons
+            .contains(&Rejection::HeldForLarger)
+    );
+    assert_eq!(
+        allocate(&input),
+        baseline,
+        "diagnostics do not change allocation"
+    );
+}
+
+#[test]
+fn waiting_light_fit_replays_only_grants_before_its_turn() {
+    let mut drone = host("a");
+    drone.mem_mib = 48 * 1024;
+    drone.vcpu = 64;
+    drone.work_free_mib = Some(64 * 1024);
+    drone
+        .disk_floor_mib
+        .extend([(Class::Heavy, 32 * 1024), (Class::Light, 10 * 1024)]);
+    let input = input(
+        &[
+            (Class::Heavy, Scope::Main, 1),
+            (Class::Light, Scope::Main, 1),
+        ],
+        vec![drone],
+    );
+
+    let request = JobFitRequest {
+        repo: "example-org/app".into(),
+        run_id: 700,
+        job_id: 85,
+        class: Class::Light,
+        scope: Scope::Main,
+        requested: *input.classes.spec(Class::Light),
+        requested_disk_mib: None,
+        age_secs: 0,
+    };
+    let baseline = allocate(&input);
+    assert_eq!(count(&baseline, Class::Heavy, Scope::Main), 1);
+    assert_eq!(count(&baseline, Class::Light, Scope::Main), 1);
+    let probe = |request: &JobFitRequest, placed: &Allocation| {
+        diagnose_job_fits_at_turn(
+            input.clone(),
+            &[],
+            Some(request),
+            100,
+            2,
+            None,
+            JobFitTurn::before(placed, request),
+        )
+    };
+    let report = probe(&request, &baseline);
+    assert_eq!(report.allocator_probes, 1);
+    assert_eq!(report.observations[0].status, JobFitStatus::Compatible);
+
+    // The earlier grant must still consume its 24 GiB.
+    let mut larger = request.clone();
+    larger.requested.mem_mib = 25 * 1024;
+    assert_eq!(
+        probe(&larger, &baseline).observations[0].status,
+        JobFitStatus::Incompatible
+    );
+    let mut truncated = baseline.clone();
+    truncated.decisions.truncate(1);
+    truncated.omitted_decisions = 1;
+    assert_eq!(
+        probe(&request, &truncated).observations[0].status,
+        JobFitStatus::Unknown
+    );
+    assert_eq!(allocate(&input), baseline);
+}
+
+#[test]
+fn waiting_light_fit_preserves_larger_hold_after_partial_warm_floor_grant() {
+    let mut drone = host("a");
+    drone.mem_mib = 72 * 1024;
+    drone.vcpu = 64;
+    drone.work_free_mib = Some(128 * 1024);
+    drone
+        .disk_floor_mib
+        .extend([(Class::Heavy, 32 * 1024), (Class::Light, 10 * 1024)]);
+    let mut input = input(
+        &[
+            (Class::Heavy, Scope::Main, 2),
+            (Class::Light, Scope::Main, 1),
+        ],
+        vec![drone],
+    );
+    input.leases = vec![
+        lease("a", Class::Heavy, Scope::Main, LeaseState::Pending),
+        sized(Class::Light, None),
+    ];
+    input.warm_floors.push(WarmFloor {
+        class: Class::Heavy,
+        scope: Scope::Main,
+        count: 3,
+    });
+    let request = JobFitRequest {
+        repo: "example-org/app".into(),
+        run_id: 700,
+        job_id: 86,
+        class: Class::Light,
+        scope: Scope::Main,
+        requested: *input.classes.spec(Class::Light),
+        requested_disk_mib: None,
+        age_secs: 0,
+    };
+    let placed = allocate(&input);
+    assert_eq!(count(&placed, Class::Heavy, Scope::Main), 1);
+    assert_eq!(count(&placed, Class::Light, Scope::Main), 0);
+    let turn = JobFitTurn::before(&placed, &request);
+    let report = diagnose_job_fits_at_turn(input, &[], Some(&request), 100, 3, None, turn);
+    let observation = &report.observations[0];
+    assert_eq!(observation.status, JobFitStatus::Incompatible);
+    assert!(
+        observation
+            .rejection_reasons
+            .contains(&Rejection::HeldForLarger)
+    );
+}
+
+#[test]
+fn waiting_job_fit_work_and_output_stay_bounded_for_oversized_queues() {
+    let input = input(&[(Class::Heavy, Scope::Main, 1)], Vec::new());
+    let request = JobFitRequest {
+        repo: "example-org/app".into(),
+        run_id: 700,
+        job_id: 20_000,
+        class: Class::Heavy,
+        scope: Scope::Main,
+        requested: *input.classes.spec(Class::Heavy),
+        requested_disk_mib: None,
+        age_secs: 0,
+    };
+    let report = diagnose_job_fits(input, &[], Some(&request), 1_800_000_000, 20_000);
+    assert_eq!(report.allocator_probes, MAX_JOB_FIT_PROBES_PER_PASS);
+    assert_eq!(report.observations.len(), MAX_JOB_FIT_PROBES_PER_PASS);
+    assert_eq!(report.observations[0].job_id, 20_000);
+    assert_eq!(report.omitted_requests, 19_999);
+}
+
+#[test]
+fn waiting_job_fit_ignores_unrelated_warm_pool_demand() {
+    let mut input = input(&[(Class::Heavy, Scope::Main, 1)], vec![host("a")]);
+    let mut pending = ActiveLease::running("a".into(), Class::Heavy, Scope::Main);
+    pending.state = LeaseState::Pending;
+    input.leases.push(pending);
+    input.warm_floors = vec![WarmFloor {
+        class: Class::Heavy,
+        scope: Scope::Main,
+        count: 2,
+    }];
+    let request = JobFitRequest {
+        repo: "example-org/app".into(),
+        run_id: 700,
+        job_id: 90,
+        class: Class::Heavy,
+        scope: Scope::Main,
+        requested: *input.classes.spec(Class::Heavy),
+        requested_disk_mib: None,
+        age_secs: 30,
+    };
+
+    let report = diagnose_job_fits(input, &[], Some(&request), 1_800_000_000, 1);
+    assert_eq!(report.observations[0].status, JobFitStatus::Unknown);
+    assert_eq!(
+        report.observations[0].unknown_reason,
+        Some(JobFitUnknownReason::CoveredByExistingRunner)
+    );
+}
+
+#[test]
 fn learned_mint_sizes_fit_more_leases_on_the_same_drone() {
     // 28 GiB and 16 vCPU: two 12 GiB medium leases by class size.
     let by_class = medium_main(8);

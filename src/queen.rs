@@ -55,6 +55,75 @@ use crate::store::{DroneRow, LeaseRow, LeaseStatus, PreemptionRow, Store, StoreE
 use crate::telemetry::{Conclusion, FailureClass, MAX_REPORT_ROWS, TelemetryRow};
 use crate::units::{Unit, UnitState};
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct JobFitCursor {
+    pub(super) repo: String,
+    pub(super) run_id: u64,
+    pub(super) job_id: u64,
+}
+
+impl JobFitCursor {
+    fn key(&self) -> (&str, u64, u64) {
+        (&self.repo, self.run_id, self.job_id)
+    }
+
+    fn matches(&self, job: &QueuedJob) -> bool {
+        self.repo.as_str() == job.repo.as_str()
+            && self.run_id == job.run_id
+            && self.job_id == job.id
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobFitStart {
+    cursor: JobFitCursor,
+    started_at: i64,
+}
+
+fn next_started_job_after<'a>(
+    observed: &[(&'a str, WorkflowJob)],
+    cursor: Option<&JobFitCursor>,
+) -> Option<((&'a str, u64, u64), i64)> {
+    let mut next: Option<((&'a str, u64, u64), i64)> = None;
+    for (repo, job) in observed {
+        if repo.is_empty()
+            || repo.len() > 256
+            || job.run_id > i64::MAX as u64
+            || job.id > i64::MAX as u64
+        {
+            continue;
+        }
+        let Some((_, started_at)) = job.queue_timestamps() else {
+            continue;
+        };
+        let key = (*repo, job.run_id, job.id);
+        if cursor.is_some_and(|cursor| key <= cursor.key()) {
+            continue;
+        }
+        if next.is_none_or(|(best_key, _)| key < best_key) {
+            next = Some((key, started_at));
+        }
+    }
+    next
+}
+
+/// Select one direct GitHub start timestamp per fit-history write.
+fn next_started_job_fit(
+    observed: &[(&str, WorkflowJob)],
+    cursor: Option<&JobFitCursor>,
+) -> Option<JobFitStart> {
+    let ((repo, run_id, job_id), started_at) = next_started_job_after(observed, cursor)
+        .or_else(|| cursor.and_then(|_| next_started_job_after(observed, None)))?;
+    Some(JobFitStart {
+        cursor: JobFitCursor {
+            repo: repo.to_owned(),
+            run_id,
+            job_id,
+        },
+        started_at,
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum QueenError {
     #[error(transparent)]
@@ -252,11 +321,15 @@ pub struct Queen {
     unit_joins: AtomicU64,
     unit_receipts: AtomicU64,
     units_superseded: AtomicU64,
+    /// Stable, bounded cursor into queued jobs sampled by fit diagnostics.
+    job_fit_cursor: std::sync::Mutex<job_memory::JobFitSampleCursor>,
     /// Transient round-robin cursor; authoritative work stays in the store.
     unit_cursor: std::sync::Mutex<BTreeMap<Scope, String>>,
     tick_lock: tokio::sync::Mutex<()>,
     /// The running tick's `now` and start instant (see `tick_clock`).
     tick_started: std::sync::Mutex<Option<(i64, std::time::Instant)>>,
+    /// Stable, bounded cursor for recording one observed job start per pass.
+    job_fit_start_cursor: std::sync::Mutex<Option<JobFitCursor>>,
     watch: std::sync::Mutex<FleetWatch>,
     burst: std::sync::Mutex<BurstSim>,
     /// Creates and deletes burst VMs; present only when burst is live.
@@ -423,9 +496,11 @@ impl Queen {
             unit_joins: AtomicU64::new(0),
             unit_receipts: AtomicU64::new(0),
             units_superseded: AtomicU64::new(0),
+            job_fit_cursor: std::sync::Mutex::new(job_memory::JobFitSampleCursor::default()),
             unit_cursor: std::sync::Mutex::new(BTreeMap::new()),
             tick_lock: tokio::sync::Mutex::new(()),
             tick_started: std::sync::Mutex::new(None),
+            job_fit_start_cursor: std::sync::Mutex::new(None),
             watch: std::sync::Mutex::new(FleetWatch::default()),
             cpu_pressure: std::sync::Mutex::new(BTreeMap::new()),
             admission_prev: std::sync::Mutex::new(BTreeMap::new()),
@@ -849,12 +924,16 @@ impl Queen {
         );
         let schedulable_slots = self.class_slots(&drones);
         // Size leases by their jobs before anything counts their room.
+        let fit_cursor = {
+            let mut cursor = self.job_fit_cursor.lock().expect("job fit cursor poisoned");
+            job_memory::next_job_fit_cursor(&jobs, &self.cfg.classes, &mut cursor)
+        };
         let job_memory = self
             .size_leases(
                 now_ts,
                 &mut active,
                 &observed,
-                &jobs,
+                (&jobs, fit_cursor.as_ref()),
                 &drones,
                 &mut pinned_groups,
             )
@@ -899,13 +978,17 @@ impl Queen {
             &deploy_pool_labels,
             Scope::Deploy,
         );
+        let fit_job = job_memory.fit_request.as_ref();
         let (
-            mut deploy_grants,
-            mut deploy_decisions,
-            mut pinned_unmet,
-            mut pinned_promote,
-            deploy_credits,
-        ) = pinned::place(&deploy_pinned, &mut runner_input, &[], |j| {
+            (
+                mut deploy_grants,
+                mut deploy_decisions,
+                mut pinned_unmet,
+                mut pinned_promote,
+                deploy_credits,
+            ),
+            mut job_fit_seed,
+        ) = pinned::place_with_fit_seed(&deploy_pinned, &mut runner_input, &[], fit_job, |j| {
             self.summarize(j, now)
         });
         // Held, as `pinned::place` holds them: room taken, never cover for
@@ -967,10 +1050,19 @@ impl Queen {
                 .leases
                 .extend(pinned_deploy_held.iter().cloned());
         }
-        let (mut pinned_grants, mut pinned_decisions, more_unmet, more_promote, credits) =
-            pinned::place(&pinned_groups, &mut runner_input, &unit_reserved, |j| {
-                self.summarize(j, now)
-            });
+        let (
+            (mut pinned_grants, mut pinned_decisions, more_unmet, more_promote, credits),
+            main_fit_seed,
+        ) = pinned::place_with_fit_seed(
+            &pinned_groups,
+            &mut runner_input,
+            &unit_reserved,
+            fit_job,
+            |j| self.summarize(j, now),
+        );
+        if job_fit_seed.is_none() {
+            job_fit_seed = main_fit_seed;
+        }
         pinned_unmet.extend(more_unmet);
         pinned_promote.extend(more_promote);
         pinned_holds.extend(pinned::hold(
@@ -981,8 +1073,13 @@ impl Queen {
         ));
         pinned::hold_pending(&mut runner_input, &deploy_credits);
         pinned::hold_pending(&mut runner_input, &credits);
+        let job_fit_reservations = unit_reserved.clone();
         let mut allocation = allocate_reserved(&runner_input, &unit_reserved);
         let runner_grants = allocation.grants.clone();
+        let runner_turn = fit_job
+            .filter(|_| job_fit_seed.is_none())
+            .map(|request| crate::allocator::JobFitTurn::before(&allocation, request))
+            .unwrap_or_default();
         if let Some(f) = &self.cfg.pr_fairness {
             let mut w = self.watch.lock().expect("fleet watch lock");
             advance_pr_turns(
@@ -1490,15 +1587,63 @@ impl Queen {
         }
         // Grants and the snapshot are published before optional feedback. Bound
         // this pass so unavailable job history cannot stall subsequent ticks.
-        match tokio::time::timeout(
+        let fit_started_job = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.collect_job_telemetry(&observed, &jobs, now_ts),
         )
         .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("GitHub job telemetry collection failed: {e}"),
-            Err(_) => tracing::warn!("GitHub job telemetry collection exceeded its deadline"),
+            Ok(Ok(started)) => started,
+            Ok(Err(e)) => {
+                tracing::warn!("GitHub job telemetry collection failed: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("GitHub job telemetry collection exceeded its deadline");
+                None
+            }
+        };
+        let fit_report = match job_fit_seed {
+            Some(seed) => crate::allocator::diagnose_job_fits_at_turn(
+                seed.input,
+                &seed.reservations,
+                job_memory.fit_request.as_ref(),
+                now_ts,
+                jobs.len(),
+                Some(&seed.candidate_drone_ids),
+                seed.turn,
+            ),
+            None => crate::allocator::diagnose_job_fits_at_turn(
+                runner_input,
+                &job_fit_reservations,
+                job_memory.fit_request.as_ref(),
+                now_ts,
+                jobs.len(),
+                None,
+                runner_turn,
+            ),
+        };
+        let fit_retention_secs =
+            u64::from(self.cfg.telemetry_retention_days).saturating_mul(24 * 60 * 60);
+        if let Err(e) = self
+            .store
+            .record_job_fit_history_with_start(
+                &fit_report.observations,
+                fit_started_job.as_ref().map(|started| {
+                    (
+                        started.cursor.repo.as_str(),
+                        started.cursor.run_id,
+                        started.cursor.job_id,
+                        started.started_at,
+                    )
+                }),
+                now_ts,
+                fit_report.omitted_requests > 0,
+                fit_retention_secs,
+            )
+            .await
+        {
+            tracing::warn!("job fit history write failed: {e}");
         }
         self.write_health(&drone_rows, now_ts).await;
         Ok(())
@@ -2107,7 +2252,7 @@ impl Queen {
         observed: &[(&str, WorkflowJob)],
         queued: &[QueuedJob],
         now: i64,
-    ) -> Result<(), QueenError> {
+    ) -> Result<Option<JobFitStart>, QueenError> {
         let prefix = self.runner_prefix();
         if let Err(e) = self
             .store
@@ -2209,7 +2354,15 @@ impl Queen {
             }
         }
         self.resolve_killed_jobs(now).await;
-        Ok(())
+        let mut cursor = self
+            .job_fit_start_cursor
+            .lock()
+            .expect("job fit start cursor poisoned");
+        let started = next_started_job_fit(observed, cursor.as_ref());
+        if let Some(started) = &started {
+            *cursor = Some(started.cursor.clone());
+        }
+        Ok(started)
     }
 
     async fn note_job_queue(&self, lease: &LeaseRow, repo: &str, job: &WorkflowJob) {

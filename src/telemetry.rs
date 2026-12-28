@@ -286,6 +286,18 @@ pub struct RunQueueJob {
     pub phases: Option<QueuePhaseDurations>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobFitQueueEntry {
+    pub repo: String,
+    pub job_id: u64,
+    pub class: Option<Class>,
+    pub scope: Option<Scope>,
+    pub started_at: Option<i64>,
+}
+
+type JobQueueObservation<'a> = (&'a QueuedJob, i64, Option<String>, Option<String>);
+const MAX_JOB_QUEUE_INSERT_ROWS: usize = 128;
+
 /// How long one finished job of a class ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JobDuration {
@@ -318,25 +330,89 @@ impl Store {
         queued: &[QueuedJob],
         classes: &Classes,
     ) -> Result<(), StoreError> {
-        let queued: Vec<_> = queued
-            .iter()
-            .filter(|job| classes.labels_scope(&job.labels).is_some())
-            .collect();
-        for chunk in queued.chunks(200) {
-            // A variable number of observations are bound into each SQLite statement.
-            let mut query = QueryBuilder::<Sqlite>::new(
-                "INSERT OR IGNORE INTO github_job_queue (repo, job_id, created_at, first_seen_at) ",
-            );
-            query.push_values(chunk, |mut values, job| {
-                values
-                    .push_bind(&job.repo)
-                    .push_bind(to_i64(job.id))
-                    .push_bind(job.created_at.unix_timestamp())
-                    .push_bind(job.listed_at);
-            });
-            query.build().execute(&self.pool).await?;
+        let mut observations = Vec::with_capacity(MAX_JOB_QUEUE_INSERT_ROWS);
+        for job in queued {
+            let (class, scope) = if let Some((class, scope)) = classes.labels_scope(&job.labels) {
+                (Some(text(&class)?), Some(text(&scope)?))
+            } else {
+                (None, None)
+            };
+            observations.push((job, to_i64(job.run_id), class, scope));
+            if observations.len() == MAX_JOB_QUEUE_INSERT_ROWS {
+                self.insert_job_queue_batch(&observations).await?;
+                observations.clear();
+            }
+        }
+        if !observations.is_empty() {
+            self.insert_job_queue_batch(&observations).await?;
         }
         Ok(())
+    }
+
+    async fn insert_job_queue_batch(
+        &self,
+        observations: &[JobQueueObservation<'_>],
+    ) -> Result<(), StoreError> {
+        // Seven binds per row stay below SQLite's default 999 bind limit.
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO github_job_queue (repo, job_id, run_id, created_at, first_seen_at, class, scope) ",
+        );
+        query.push_values(observations, |mut values, row| {
+            values
+                .push_bind(&row.0.repo)
+                .push_bind(to_i64(row.0.id))
+                .push_bind(row.1)
+                .push_bind(row.0.created_at.unix_timestamp())
+                .push_bind(row.0.listed_at)
+                .push_bind(row.2.as_deref())
+                .push_bind(row.3.as_deref());
+        });
+        query.push(" ON CONFLICT(repo, job_id) DO NOTHING");
+        let query = query.build();
+        // sqlx-runtime-query: the VALUES row count is runtime-dependent, with no checked-in .sqlx metadata or build-time database
+        let _rows = query.fetch_all(&self.pool).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn job_fit_queue_for_run(
+        &self,
+        run_id: u64,
+        limit: i64,
+    ) -> Result<(Vec<JobFitQueueEntry>, bool), StoreError> {
+        let limit = limit.clamp(1, MAX_RUN_QUEUE_ROWS);
+        // sqlx-runtime-query: the standalone SQLite store has no build-time database metadata
+        let rows = sqlx::query(
+            "SELECT repo, job_id, class, scope, started_at \
+             FROM github_job_queue WHERE run_id = ? \
+             ORDER BY repo, job_id LIMIT ?",
+        )
+        .bind(to_i64(run_id))
+        .bind(limit.saturating_add(1))
+        .fetch_all(&self.pool)
+        .await?;
+        let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
+        let entries = rows
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|row| {
+                Ok(JobFitQueueEntry {
+                    repo: row.try_get("repo")?,
+                    job_id: to_u64(row.try_get("job_id")?),
+                    class: row
+                        .try_get::<Option<String>, _>("class")?
+                        .as_deref()
+                        .map(parse)
+                        .transpose()?,
+                    scope: row
+                        .try_get::<Option<String>, _>("scope")?
+                        .as_deref()
+                        .map(parse)
+                        .transpose()?,
+                    started_at: row.try_get("started_at")?,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok((entries, truncated))
     }
 
     pub(crate) async fn bind_job_queue(
@@ -352,17 +428,17 @@ impl Store {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         sqlx::query(
             "INSERT INTO github_job_queue
-                 (repo, job_id, created_at, lease_id, placement_at, started_at, vm_boot_secs, class, scope)
-             VALUES (?1, ?2, ?3, ?4, (SELECT minted_at FROM leases WHERE id=?4), ?5,
+                 (repo, job_id, run_id, created_at, lease_id, placement_at, started_at, vm_boot_secs, class, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, (SELECT minted_at FROM leases WHERE id=?5), ?6,
                      (SELECT d.first_heartbeat - b.created_at FROM burst_vms b
-                      JOIN drones d ON d.name=b.drone WHERE b.drone=?6
-                      AND b.created_at >= ?3 AND d.first_heartbeat BETWEEN b.created_at AND ?5), ?7, ?8)
+                      JOIN drones d ON d.name=b.drone WHERE b.drone=?7
+                      AND b.created_at >= ?4 AND d.first_heartbeat BETWEEN b.created_at AND ?6), ?8, ?9)
              ON CONFLICT(repo, job_id) DO UPDATE SET
-                lease_id=excluded.lease_id, placement_at=excluded.placement_at, started_at=excluded.started_at,
+                run_id=excluded.run_id, lease_id=excluded.lease_id, placement_at=excluded.placement_at, started_at=excluded.started_at,
                 vm_boot_secs=excluded.vm_boot_secs, class=excluded.class, scope=excluded.scope
              WHERE github_job_queue.created_at=excluded.created_at AND github_job_queue.lease_id IS NULL",
         )
-        .bind(repo).bind(to_i64(job.id)).bind(created).bind(&lease.id)
+        .bind(repo).bind(to_i64(job.id)).bind(to_i64(job.run_id)).bind(created).bind(&lease.id)
         .bind(started).bind(&lease.drone).bind(text(&class)?).bind(text(&scope)?)
         .execute(&self.pool).await?;
         Ok(())

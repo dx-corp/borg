@@ -303,12 +303,12 @@ for 7 days and at most 50,000 rows, oldest first. Two read endpoints are
 unauthenticated like `/status`:
 
 - `GET /jobs/{job_id}` returns the lease that ran the job, or 404.
-- `GET /runs/{run_id}` returns per-lease `jobs`, queue phases, and bounded
-  `placement_evidence`. Placement evidence is class/scope window history only;
-  it has no exact job decision link. Its direct fields and unknown cases are in
+- `GET /runs/{run_id}` returns per-lease `jobs`, queue phases, bounded
+  `placement_evidence`, and direct `job_fit_evidence`. Placement evidence is
+  class/scope window history only; job-fit rows are keyed by repository, run
+  ID and job ID, including waiting jobs that did not receive a runner. Their
+  bounds and unknown cases are in
   [placement diagnostics](placement-diagnostics.md#run-history-placement-evidence).
-  The run view includes completed jobs with retained Borg telemetry, not jobs
-  still queued or never assigned a Borg runner.
 
 ```json
 {

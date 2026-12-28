@@ -237,6 +237,24 @@ async fn run_history_cli_renders_fixture_backed_placement_evidence() {
         "run_id": 42,
         "queue_phases": [],
         "queue_phases_truncated": false,
+        "job_fit_evidence": [{
+            "repo": "example-org/app",
+            "job_id": 81,
+            "class": "light",
+            "scope": "pr",
+            "observed_at": 105,
+            "requested": {"mem_mib": 4096, "vcpu": 2, "docker": true},
+            "requested_disk_mib": 32768,
+            "status": "compatible",
+            "unknown_reason": null,
+            "candidate_search_complete": true,
+            "total_candidates": 1,
+            "retained_candidates": 1,
+            "rejection_reasons": []
+        }],
+        "job_fit_evidence_truncated": false,
+        "job_fit_pass_at": 105,
+        "job_fit_pass_truncated": true,
         "placement_evidence": [{
             "class": "light",
             "scope": "pr",
@@ -290,7 +308,7 @@ async fn run_history_cli_renders_fixture_backed_placement_evidence() {
     );
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
-        text.contains("decision-time job attribution is unavailable"),
+        text.contains("job fit rows above use direct job identity"),
         "{text}"
     );
     assert!(
@@ -299,4 +317,12 @@ async fn run_history_cli_renders_fixture_backed_placement_evidence() {
     );
     assert!(text.contains("compatible_runner=winner_selected"), "{text}");
     assert!(text.contains("mem_mib: 4096"), "{text}");
+    assert!(text.contains("job 81"), "{text}");
+    assert!(text.contains("status=Compatible"), "{text}");
+    assert!(text.contains("requested_disk=32768MiB"), "{text}");
+    assert!(text.contains("latest shadow probe pass at=105"), "{text}");
+    assert!(
+        text.contains("latest pass did not probe every queued job"),
+        "{text}"
+    );
 }

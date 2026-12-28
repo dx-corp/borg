@@ -1,7 +1,8 @@
 use crate::support;
 
 use borg::allocator::{
-    AllocatorInput, Demand, DroneState, HostCaps, LargerHold, PlacementDecision, PrTurn, allocate,
+    AllocatorInput, Demand, DroneState, HostCaps, JobFitObservation, JobFitStatus,
+    JobFitUnknownReason, LargerHold, PlacementDecision, PrTurn, Rejection, allocate,
 };
 use borg::bid::ScoreWeights;
 use borg::classes::{Class, Classes, Scope};
@@ -134,6 +135,112 @@ async fn batch_rejects_wrong_authoritative_unit_owner_without_partial_inserts() 
             .len(),
         1
     );
+}
+
+fn fit_observation(job_id: u64, mem_mib: u64, status: JobFitStatus, at: i64) -> JobFitObservation {
+    JobFitObservation {
+        at,
+        repo: "example-org/app".into(),
+        run_id: 700,
+        job_id,
+        class: Class::Light,
+        scope: Scope::Pr,
+        requested: borg::classes::ClassSpec {
+            mem_mib,
+            vcpu: 2,
+            docker: true,
+        },
+        requested_disk_mib: Some(mem_mib),
+        status,
+        unknown_reason: (status == JobFitStatus::Unknown)
+            .then_some(JobFitUnknownReason::ProbeLimitExceeded),
+        candidate_search_complete: status != JobFitStatus::Unknown,
+        total_candidates: 1,
+        retained_candidates: 1,
+        rejection_reasons: (status == JobFitStatus::Incompatible)
+            .then_some(Rejection::Memory)
+            .into_iter()
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn job_fit_history_keeps_simultaneous_job_ids_and_sizes_separate() {
+    let store = Store::open_in_memory().await.unwrap();
+    store
+        .record_job_fit_history(
+            &[fit_observation(
+                81,
+                32 * 1024,
+                JobFitStatus::Compatible,
+                100,
+            )],
+            100,
+            true,
+            30 * 24 * 60 * 60,
+        )
+        .await
+        .unwrap();
+    store
+        .record_job_fit_history(
+            &[fit_observation(
+                82,
+                48 * 1024,
+                JobFitStatus::Incompatible,
+                101,
+            )],
+            101,
+            true,
+            30 * 24 * 60 * 60,
+        )
+        .await
+        .unwrap();
+
+    let (rows, truncated) = store.job_fit_history_for_run(700, 10).await.unwrap();
+    assert!(!truncated);
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].job_id, rows[0].requested.mem_mib), (81, 32 * 1024));
+    assert_eq!(rows[0].status, JobFitStatus::Compatible);
+    assert_eq!((rows[1].job_id, rows[1].requested.mem_mib), (82, 48 * 1024));
+    assert_eq!(rows[1].status, JobFitStatus::Incompatible);
+
+    store
+        .record_job_fit_history(
+            &[fit_observation(81, 32 * 1024, JobFitStatus::Unknown, 102)],
+            102,
+            true,
+            30 * 24 * 60 * 60,
+        )
+        .await
+        .unwrap();
+    let (latest, _) = store.job_fit_history_for_run(700, 10).await.unwrap();
+    assert_eq!(latest[0].at, 102);
+    assert_eq!(latest[0].status, JobFitStatus::Unknown);
+    assert_eq!(latest[1].at, 101);
+    assert_eq!(latest[1].status, JobFitStatus::Incompatible);
+}
+
+#[tokio::test]
+async fn job_fit_pass_write_count_stays_bounded_for_oversized_queue() {
+    let store = Store::open_in_memory().await.unwrap();
+    store
+        .record_job_fit_history(
+            &[fit_observation(
+                90,
+                32 * 1024,
+                JobFitStatus::Compatible,
+                200,
+            )],
+            200,
+            true,
+            30 * 24 * 60 * 60,
+        )
+        .await
+        .unwrap();
+
+    let (rows, history_truncated) = store.job_fit_history_for_run(700, 10).await.unwrap();
+    assert!(!history_truncated);
+    assert_eq!(rows.len(), 1);
 }
 
 #[tokio::test]

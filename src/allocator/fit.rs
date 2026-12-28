@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{ActiveLease, AllocatorInput, LeaseState};
+use super::{ActiveLease, AllocatorInput, Demand, LeaseState};
 use crate::classes::{Class, Scope};
 
 /// How long a queued job may be passed over for smaller ones before a drone
@@ -57,6 +57,10 @@ pub struct MintFit {
     /// runner handed a larger job than it was sized for so overshoots its
     /// reservation by at most that, until its lease is resized.
     pub floor_mib: u64,
+    /// Per-job disk size used by the read-only fit probe; normal scheduling
+    /// leaves this unset and keeps the configured class floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_mib: Option<u64>,
     pub steps: Vec<FitStep>,
 }
 
@@ -104,10 +108,11 @@ pub(super) struct PendingCoverage {
 impl PendingCoverage {
     pub(super) fn new(
         input: &AllocatorInput,
+        demand: &[Demand],
         free: &BTreeMap<&str, super::Free<'_>>,
         standbys: &[&ActiveLease],
     ) -> Self {
-        let queued = super::sum_counts(input.demand.iter().map(|d| (d.class, d.scope, d.count)));
+        let queued = super::sum_counts(demand.iter().map(|d| (d.class, d.scope, d.count)));
         let mut exact_classes = BTreeSet::new();
         let mut jobs = BTreeMap::new();
         for class in Class::ALL {

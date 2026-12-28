@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::{Queen, pinned};
-use crate::allocator::{ClassIdle, DroneState, MintFits, MintMem, ScopeIdle};
-use crate::classes::{Class, Scope, is_resource_label, mem_labels_mib};
+use super::{JobFitCursor, Queen, pinned};
+use crate::allocator::{ClassIdle, DroneState, JobFitRequest, MintFits, MintMem, ScopeIdle};
+use crate::classes::{Class, ClassSpec, Scope, disk_labels_mib, is_resource_label, mem_labels_mib};
 use crate::github::{QueuedJob, WorkflowJob};
 use crate::jobmem::{
     ClassReserved, JobMemoryProfiles, JobMemoryView, JobRef, QueuedFit, bound_reserve,
@@ -16,6 +16,95 @@ use crate::jobmem::{
 use crate::store::{LeaseRow, LeaseStatus};
 use crate::telemetry::MAX_REPORT_ROWS;
 use crate::units::{Unit, UnitState};
+
+fn job_key(job: &QueuedJob) -> (&str, u64, u64) {
+    (&job.repo, job.run_id, job.id)
+}
+
+fn fit_identity_is_valid(job: &QueuedJob, classes: &crate::classes::Classes) -> bool {
+    !job.repo.is_empty()
+        && job.repo.len() <= 256
+        && job.run_id <= i64::MAX as u64
+        && job.id <= i64::MAX as u64
+        && job
+            .labels
+            .iter()
+            .any(|label| classes.parse_label(label).is_some())
+}
+
+fn next_queued_job_after<'a>(
+    queued: &'a [QueuedJob],
+    classes: &crate::classes::Classes,
+    cursor: Option<&JobFitCursor>,
+) -> Option<&'a QueuedJob> {
+    let mut next = None;
+    for job in queued {
+        if !fit_identity_is_valid(job, classes)
+            || cursor.is_some_and(|cursor| job_key(job) <= cursor.key())
+        {
+            continue;
+        }
+        if next.is_none_or(|current| job_key(job) < job_key(current)) {
+            next = Some(job);
+        }
+    }
+    next
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct JobFitSampleCursor {
+    /// The last selected job in the current sweep.
+    pub(super) after: Option<JobFitCursor>,
+    /// A snapshot bound, so later monotone arrivals cannot extend this sweep.
+    pub(super) through: Option<JobFitCursor>,
+}
+
+fn job_fit_cursor(job: &QueuedJob) -> JobFitCursor {
+    JobFitCursor {
+        repo: job.repo.clone(),
+        run_id: job.run_id,
+        job_id: job.id,
+    }
+}
+
+fn max_queued_job_fit_cursor(
+    queued: &[QueuedJob],
+    classes: &crate::classes::Classes,
+) -> Option<JobFitCursor> {
+    queued
+        .iter()
+        .filter(|job| fit_identity_is_valid(job, classes))
+        .max_by_key(|job| job_key(job))
+        .map(job_fit_cursor)
+}
+
+/// Select by stable identity within a bounded sweep. The high-water mark keeps
+/// monotone arrivals from extending a sweep forever and starving older jobs.
+pub(super) fn next_job_fit_cursor(
+    queued: &[QueuedJob],
+    classes: &crate::classes::Classes,
+    cursor: &mut JobFitSampleCursor,
+) -> Option<JobFitCursor> {
+    if cursor.through.is_none() {
+        cursor.through = max_queued_job_fit_cursor(queued, classes);
+    }
+
+    let in_sweep = |job: &QueuedJob, through: Option<&JobFitCursor>| {
+        through.is_none_or(|through| job_key(job) <= through.key())
+    };
+    let next = next_queued_job_after(queued, classes, cursor.after.as_ref())
+        .filter(|job| in_sweep(job, cursor.through.as_ref()));
+    let next = next.or_else(|| {
+        cursor.after = None;
+        cursor.through = max_queued_job_fit_cursor(queued, classes);
+        next_queued_job_after(queued, classes, None)
+            .filter(|job| in_sweep(job, cursor.through.as_ref()))
+    })?;
+
+    let selected = job_fit_cursor(next);
+    cursor.after = Some(selected.clone());
+    Some(selected)
+}
 
 /// What the runners minted in one pass are sized by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,7 +131,54 @@ pub(super) struct PassMemory {
     plain: MintSizes,
     /// Whether the sizes and the lease reservations are in force.
     applied: bool,
+    pub(super) fit_request: Option<JobFitRequest>,
     pub(super) view: JobMemoryView,
+}
+
+fn queued_job_fit_request(
+    queued: &[QueuedJob],
+    classes: &crate::classes::Classes,
+    profiles: Option<&JobMemoryProfiles>,
+    apply_learned: bool,
+    now: i64,
+    cursor: Option<&JobFitCursor>,
+) -> Option<JobFitRequest> {
+    let job = queued
+        .iter()
+        .find(|job| cursor.is_some_and(|cursor| cursor.matches(job)))?;
+    let (class, scope) = job
+        .labels
+        .iter()
+        .find_map(|label| classes.parse_label(label))?;
+    let base = *classes.spec(class);
+    let job_ref = JobRef {
+        repo: &job.repo,
+        workflow_id: job.workflow_id,
+        job_name: &job.name,
+        class,
+    };
+    let learned = if apply_learned {
+        profiles
+            .and_then(|profiles| profiles.reserve_for(job_ref))
+            .unwrap_or(base.mem_mib)
+    } else {
+        base.mem_mib
+    };
+    let label_floor = mem_labels_mib(&job.labels).unwrap_or(base.mem_mib);
+    let age = now.saturating_sub(job.created_at.unix_timestamp());
+    Some(JobFitRequest {
+        repo: job.repo.clone(),
+        run_id: job.run_id,
+        job_id: job.id,
+        class,
+        scope,
+        requested: ClassSpec {
+            mem_mib: learned.max(base.mem_mib).max(label_floor),
+            ..base
+        },
+        requested_disk_mib: disk_labels_mib(&job.labels),
+        age_secs: u64::try_from(age).unwrap_or(0),
+    })
 }
 
 impl PassMemory {
@@ -465,7 +601,7 @@ impl Queen {
         now: i64,
         active: &mut Vec<LeaseRow>,
         observed: &[(&str, WorkflowJob)],
-        queued: &[QueuedJob],
+        (queued, fit_cursor): (&[QueuedJob], Option<&JobFitCursor>),
         drones: &[DroneState],
         groups: &mut BTreeMap<pinned::PinKey, pinned::PinnedGroup>,
     ) -> Result<PassMemory, crate::store::StoreError> {
@@ -482,9 +618,22 @@ impl Queen {
                 let held = floored_reserve(None, class_mem, mem_labels_mib(&lease.labels));
                 self.reserve(lease, held, None).await;
             }
-            return Ok(PassMemory::default());
+            return Ok(PassMemory {
+                fit_request: queued_job_fit_request(
+                    queued,
+                    &self.cfg.classes,
+                    None,
+                    false,
+                    now,
+                    fit_cursor,
+                ),
+                ..PassMemory::default()
+            });
         };
         let classes = &self.cfg.classes;
+        let applied = settings.applies();
+        let fit_request =
+            queued_job_fit_request(queued, classes, Some(&profiles), applied, now, fit_cursor);
         let resources = |labels: &[String]| -> BTreeSet<String> {
             labels
                 .iter()
@@ -555,7 +704,6 @@ impl Queen {
             .collect();
         let budgets: HashMap<&str, u64> =
             drones.iter().map(|d| (d.id.as_str(), d.mem_mib)).collect();
-        let applied = settings.applies();
         let mut by_class: BTreeMap<Class, ClassReserved> = BTreeMap::new();
         for lease in active.iter_mut() {
             let class_mem = classes.spec(lease.class).mem_mib;
@@ -660,6 +808,142 @@ impl Queen {
             ),
             plain,
             applied,
+            fit_request,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queued_job(id: u64, label: String) -> QueuedJob {
+        QueuedJob {
+            listed_at: None,
+            id,
+            repo: "example-org/app".to_owned(),
+            run_id: 700,
+            name: format!("job {id}"),
+            workflow_id: Some(9),
+            labels: vec![label],
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn queued_job_fit_request_rotates_one_job_per_pass() {
+        let classes = crate::classes::Classes::default();
+        let label = classes.job_label(Class::Heavy, crate::classes::Scope::Main);
+        let queued = vec![queued_job(81, label.clone()), queued_job(82, label)];
+
+        let mut cursor = JobFitSampleCursor::default();
+        let first_cursor = next_job_fit_cursor(&queued, &classes, &mut cursor).unwrap();
+        let first =
+            queued_job_fit_request(&queued, &classes, None, false, 100, Some(&first_cursor))
+                .unwrap();
+        let second_cursor = next_job_fit_cursor(&queued, &classes, &mut cursor).unwrap();
+        let second =
+            queued_job_fit_request(&queued, &classes, None, false, 100, Some(&second_cursor))
+                .unwrap();
+
+        assert_eq!((first.job_id, second.job_id), (81, 82));
+    }
+
+    #[test]
+    fn stable_fit_cursor_covers_persistent_jobs_during_new_run_churn() {
+        let classes = crate::classes::Classes::default();
+        let label = classes.job_label(Class::Heavy, crate::classes::Scope::Main);
+        let persistent: Vec<_> = (1..=12).map(|id| queued_job(id, label.clone())).collect();
+        let mut newer = queued_job(13, label);
+        newer.run_id = 701;
+        let persistent_ids: BTreeSet<_> = persistent.iter().map(|job| job.id).collect();
+
+        let replay = |mut cursor: JobFitSampleCursor, phase: usize| {
+            let mut sampled = Vec::with_capacity(54);
+            for pass in 0..54 {
+                let mut queue = persistent.clone();
+                if ((pass + phase) / 6).is_multiple_of(2) {
+                    queue.push(newer.clone());
+                }
+                let selected = next_job_fit_cursor(&queue, &classes, &mut cursor).unwrap();
+                sampled.push(selected.job_id);
+            }
+            sampled
+        };
+
+        // Cursor 27 on a stable 12-job queue next selects job 4 (27 % 12).
+        // Its stable-identity predecessor is job 3.
+        let cursor_27 = JobFitSampleCursor {
+            after: Some(JobFitCursor {
+                repo: "example-org/app".into(),
+                run_id: 700,
+                job_id: 3,
+            }),
+            through: Some(JobFitCursor {
+                repo: "example-org/app".into(),
+                run_id: 700,
+                job_id: 12,
+            }),
+        };
+        let mut next_after_cursor_27 = cursor_27.clone();
+        assert_eq!(
+            next_job_fit_cursor(&persistent, &classes, &mut next_after_cursor_27)
+                .unwrap()
+                .job_id,
+            4
+        );
+        let sampled = replay(cursor_27, 0);
+        let sampled: BTreeSet<_> = sampled.into_iter().collect();
+        assert!(persistent_ids.is_subset(&sampled));
+
+        // Cover the 12 cursor positions across 13 churn phases (156 offsets).
+        for offset in 0..156 {
+            let cursor = JobFitSampleCursor {
+                after: Some(JobFitCursor {
+                    repo: "example-org/app".into(),
+                    run_id: 700,
+                    job_id: u64::try_from(offset % 12 + 1).unwrap(),
+                }),
+                through: Some(JobFitCursor {
+                    repo: "example-org/app".into(),
+                    run_id: 700,
+                    job_id: 12,
+                }),
+            };
+            let sampled = replay(cursor, offset / 12);
+            let sampled: BTreeSet<_> = sampled.into_iter().collect();
+            assert!(
+                persistent_ids.is_subset(&sampled),
+                "persistent jobs missed at offset {offset}: {:?}",
+                persistent_ids.difference(&sampled).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn stable_fit_cursor_wraps_while_newer_monotone_jobs_arrive_every_pass() {
+        let classes = crate::classes::Classes::default();
+        let label = classes.job_label(Class::Heavy, crate::classes::Scope::Main);
+        let persistent: Vec<_> = (1..=12).map(|id| queued_job(id, label.clone())).collect();
+        let persistent_ids: BTreeSet<_> = persistent.iter().map(|job| job.id).collect();
+        let mut queue = persistent;
+        let mut cursor = JobFitSampleCursor::default();
+        let mut sampled = BTreeSet::new();
+
+        for pass in 0..54 {
+            let mut newer = queued_job(13, label.clone());
+            newer.run_id = 701 + u64::try_from(pass).unwrap();
+            queue.push(newer);
+            let selected = next_job_fit_cursor(&queue, &classes, &mut cursor).unwrap();
+            if selected.run_id == 700 {
+                sampled.insert(selected.job_id);
+            }
+        }
+
+        assert!(
+            persistent_ids.is_subset(&sampled),
+            "persistent jobs missed under monotone arrivals: {:?}",
+            persistent_ids.difference(&sampled).collect::<Vec<_>>(),
+        );
     }
 }

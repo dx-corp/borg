@@ -56,16 +56,16 @@ for an existing installation. A queen database backup preserves this history.
 ## Run-history placement evidence
 
 `borg history --queen https://queen.internal --run-id 123` and
-`GET /runs/{run_id}` include bounded `placement_evidence` for run jobs with
-retained queue timing. Each group uses the class/scope captured from the
-queued job's GitHub labels; those labels can differ from the class/scope of the
-lease that later ran the job (for example, a main-scope job on a PR-scope
-runner). If queue labels are unavailable, only unknown evidence is reported
-under the lease coordinates. Decisions are selected only when their timestamps
-fall inside at least one GitHub queue-created-to-runner-minted window; gaps
-between separated windows are excluded. The reported window bounds are the
-outer bounds, not one continuous query interval. The group is not a job-specific
-assignment.
+`GET /runs/{run_id}` include two different evidence sets. `placement_evidence`
+is bounded class/scope history for retained queue windows. Each group uses the
+class/scope captured from queued job labels when available; labels can differ
+from the lease coordinates that later ran the job. Without queue labels, only
+unknown evidence is reported under the lease coordinates. Decisions are
+selected only within the GitHub queue-created-to-runner-minted windows; gaps
+between separated windows are excluded, and the reported bounds are outer
+bounds rather than one continuous interval. This evidence is not assigned to
+individual jobs. `job_fit_evidence` is captured separately by exact repository,
+run ID, and job ID.
 
 Within each retained decision, `at`, `outcome`, `total_candidates`,
 `requested`, `retained_candidates`, `candidate_search_complete`, and `winner`
@@ -78,19 +78,38 @@ candidate set has no eligible candidate, and `unknown` otherwise. A selected
 winner means the allocator found a candidate; `outcome` separately records
 whether the owning mint operation succeeded.
 
-The decision-time record has no GitHub `run_id` or `job_id`, and the placement
-row does not retain a lease ID. Although later telemetry binds a job to its
-minted lease, there is no identity link from that lease back to the placement
-row. The private read path therefore reports no per-job compatibility verdict;
-it does not assign class/scope evidence to the job IDs shown separately in
-`queue_phases`. Recording a decision/grant/lease identity through later job
-binding could identify which job used a minted runner, but it would not
-identify an unassigned waiter. A per-job answer for a future wait requires the
-queued job's stable ID and resource request to be paired with the exact
-decision/candidate facts before demand is aggregated by class/scope. This
-endpoint does not infer that link from time, class, scope, or requested size.
+After normal placement and mint work, Borg evaluates at most one rotating
+queued job per queen tick against a clone of the allocator input. It runs one
+shadow allocation after real grants, so diagnostic work does not delay or
+change the real allocation. Requested memory is the maximum of the class
+memory size, the active learned reservation, and an explicit
+`borg-mem-<N>g` label. An explicit `borg-disk-<N>g` request is also tested
+against the same disk ledger. The existing 32 GiB heavy disk floor remains in
+force and is never lowered.
 
-Controlled fixture example (not production data):
+Each retained row is keyed by `(repo, run_id, job_id)`, records the direct
+request and observation time, and replaces that job's previous snapshot. A
+compatible result means the allocator found a runner that could fit that job
+at the recorded input snapshot; it does not mean GitHub assigned the job to
+that runner. An incompatible result requires a complete candidate search.
+Rows follow queue-history retention and the table is capped at 20,000 jobs.
+Only the selected job produces a direct row; the latest pass marker records its
+timestamp and whether queued jobs were omitted by the one-probe budget.
+Incomplete candidate searches, a job covered by an existing runner, absent
+direct rows, and unmapped coordinates remain distinct unknown reasons; omitted
+jobs are not written as per-job overflow rows.
+
+The run endpoint matches these rows by exact repository and job ID. It never
+uses class/scope windows or time overlap to attach a fit result. A queue job
+without a direct row is unknown; missing coordinates and identity have explicit
+reasons. A prior fit for a job that is still unstarted becomes
+`stale_snapshot` after a newer allocator pass, while a fit captured before the
+job started remains a historical fact. `job_fit_evidence_truncated` marks a
+run query that hit its row cap; `job_fit_pass_truncated` says the latest pass
+did not probe every queued job. The class/scope `placement_evidence` above
+remains useful context but is not used to fill a missing job fit.
+
+Controlled class/scope fixture example (not production data):
 
 ```json
 {
@@ -128,10 +147,9 @@ truncated history query, or pruned history is unknown, never proof that no
 compatible runner existed. When a history query is truncated, the response
 keeps its retained direct facts but sets `history_status` to `unknown` and
 reports `decision_history_truncated`.
-A query returns at most 20 decisions per class/scope group across all of its
-queue windows and marks omitted retained rows with `decisions_truncated`. The
-queen keeps 1,000 placement rows globally, so old decisions may have been
-pruned without a per-run tombstone.
-Run history only has queue rows for jobs with retained Borg telemetry; jobs
-still waiting or never assigned a Borg runner are unavailable through this
-run-specific view.
+A query returns at most 20 decisions per class/scope group across all queue
+windows and marks omitted retained rows with `decisions_truncated`. The queen
+keeps 1,000 placement rows globally, so old decisions may have been pruned
+without a per-run tombstone. The queue table retains observed GitHub jobs
+within telemetry retention, including jobs that have not received a runner;
+direct fit rows remain limited to the rotating probe budget.

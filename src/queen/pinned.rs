@@ -76,16 +76,36 @@ pub(super) fn split_demand<Q, F>(
 /// not wake demand, and is burst demand only for a burst pool whose drones
 /// enroll with every label the group asks for (returned as `PinnedUnmet`):
 /// no other new drone would carry them.
+pub(super) struct JobFitSeed {
+    pub(super) input: AllocatorInput,
+    pub(super) reservations: Vec<Reservation>,
+    /// Only these drones may be fit candidates; all others remain for shared memory accounting.
+    pub(super) candidate_drone_ids: BTreeSet<String>,
+    pub(super) turn: crate::allocator::JobFitTurn,
+}
+
+#[cfg(test)]
 pub(super) fn place<Q, F>(
     groups: &BTreeMap<PinKey, PinnedGroup>,
     input: &mut AllocatorInput,
     reserved: &[Reservation],
     summarize: impl Fn(&[QueuedJob]) -> Summary<Q, F>,
 ) -> Placed {
+    place_with_fit_seed(groups, input, reserved, None, summarize).0
+}
+
+pub(super) fn place_with_fit_seed<Q, F>(
+    groups: &BTreeMap<PinKey, PinnedGroup>,
+    input: &mut AllocatorInput,
+    reserved: &[Reservation],
+    fit_job: Option<&crate::allocator::JobFitRequest>,
+    summarize: impl Fn(&[QueuedJob]) -> Summary<Q, F>,
+) -> (Placed, Option<JobFitSeed>) {
     let mut grants = Vec::new();
     let mut decisions = Vec::new();
     let mut unmet = Vec::new();
     let mut promote = Vec::new();
+    let mut fit_seed = None;
     let mut pending = BTreeSet::new();
     for group in groups.values() {
         let (_, demand, ages, _) = summarize(&group.jobs);
@@ -161,6 +181,32 @@ pub(super) fn place<Q, F>(
         // group must not take a narrower group's only carrier. Collect the
         // union of their matches, without assigning jobs between groups.
         pending.extend(credited);
+        if fit_seed.is_none()
+            && let Some(request) = fit_job.filter(|request| {
+                group.jobs.iter().any(|job| {
+                    job.repo == request.repo
+                        && job.run_id == request.run_id
+                        && job.id == request.job_id
+                })
+            })
+        {
+            let candidate_drone_ids = sub.drones.iter().map(|drone| drone.id.clone()).collect();
+            let mut fit_input = sub.clone();
+            fit_input.drones = input.drones.clone();
+            for drone in &mut fit_input.drones {
+                if let Some(candidate) =
+                    sub.drones.iter().find(|candidate| candidate.id == drone.id)
+                {
+                    *drone = candidate.clone();
+                }
+            }
+            fit_seed = Some(JobFitSeed {
+                input: fit_input,
+                reservations: reserved.to_vec(),
+                candidate_drone_ids,
+                turn: crate::allocator::JobFitTurn::before(&placed, request),
+            });
+        }
         if !group.wants.is_empty() {
             unmet.extend(placed.unmet.iter().map(|u| PinnedUnmet {
                 labels: group.wants.clone(),
@@ -195,7 +241,7 @@ pub(super) fn place<Q, F>(
             promote: p,
         }));
     }
-    (grants, decisions, unmet, promote, pending)
+    ((grants, decisions, unmet, promote, pending), fit_seed)
 }
 
 /// Only for ordinary allocation. Group filtering never changes lease order,
@@ -651,6 +697,315 @@ mod tests {
         .into_iter()
         .collect();
         d
+    }
+
+    fn fit_job(id: u64, class: Class, scope: Scope, extra_labels: &[&str]) -> QueuedJob {
+        let mut job = job(id, &[]);
+        job.labels.push(Classes::default().job_label(class, scope));
+        job.labels
+            .extend(extra_labels.iter().map(|label| (*label).to_owned()));
+        job
+    }
+
+    fn fit_request(job: &QueuedJob) -> crate::allocator::JobFitRequest {
+        let classes = Classes::default();
+        let (class, scope) = job
+            .labels
+            .iter()
+            .find_map(|label| classes.parse_label(label))
+            .unwrap();
+        crate::allocator::JobFitRequest {
+            repo: job.repo.clone(),
+            run_id: job.run_id,
+            job_id: job.id,
+            class,
+            scope,
+            requested: *classes.spec(class),
+            requested_disk_mib: job
+                .labels
+                .iter()
+                .filter_map(|label| parse_disk_label(label))
+                .max()
+                .map(|gib| gib << 10),
+            age_secs: 1,
+        }
+    }
+
+    fn fit_summary(jobs: &[QueuedJob]) -> ((), Vec<Demand>, Vec<QueueAge>, ()) {
+        let classes = Classes::default();
+        let demand = jobs
+            .iter()
+            .filter_map(|job| {
+                job.labels
+                    .iter()
+                    .find_map(|label| classes.parse_label(label))
+            })
+            .map(|(class, scope)| Demand {
+                class,
+                scope,
+                count: 1,
+            })
+            .collect();
+        ((), demand, Vec::new(), ())
+    }
+
+    fn place_for_fit_job(
+        job: &QueuedJob,
+        input: &mut AllocatorInput,
+        extra: &HashMap<String, Vec<String>>,
+    ) -> (Placed, Option<JobFitSeed>) {
+        let classes = Classes::default();
+        let (unpinned, groups) = split(std::slice::from_ref(job), &classes, extra, &[]);
+        input.demand = fit_summary(&unpinned).1;
+        place_with_fit_seed(&groups, input, &[], Some(&fit_request(job)), fit_summary)
+    }
+
+    #[test]
+    fn fit_probe_uses_capacity_before_its_pinned_grant() {
+        let job = fit_job(101, Class::Heavy, Scope::Main, &["borg-disk-32g"]);
+        let extra = HashMap::from([("only".to_owned(), Vec::new())]);
+        let mut input = hold_input(vec![drone("only", 32)], Vec::new());
+        let request = fit_request(&job);
+
+        let (placed, seed) = place_for_fit_job(&job, &mut input, &extra);
+        assert_eq!(placed.0.len(), 1, "the queued job received the last slot");
+        let after_grant = crate::allocator::diagnose_job_fits(input, &[], Some(&request), 100, 1);
+        assert_eq!(
+            after_grant.observations[0].status,
+            crate::allocator::JobFitStatus::Incompatible
+        );
+
+        let seed = seed.expect("the sampled job belongs to this pinned group");
+        let report = crate::allocator::diagnose_job_fits_at_turn(
+            seed.input,
+            &seed.reservations,
+            Some(&request),
+            100,
+            1,
+            Some(&seed.candidate_drone_ids),
+            seed.turn,
+        );
+        assert_eq!(
+            report.observations[0].status,
+            crate::allocator::JobFitStatus::Compatible
+        );
+    }
+
+    #[test]
+    fn fit_probe_ignores_larger_pinned_demand_already_covered_by_pending_runner() {
+        let larger = fit_job(105, Class::Heavy, Scope::Main, &["highmem"]);
+        let smaller = fit_job(106, Class::Light, Scope::Main, &["highmem"]);
+        let jobs = [larger, smaller.clone()];
+        let extra = HashMap::from([("only".to_owned(), vec!["highmem".to_owned()])]);
+        let mut pending = ActiveLease::running("only".into(), Class::Heavy, Scope::Main);
+        pending.state = LeaseState::Pending;
+        let mut only = drone("only", 64);
+        only.mem_mib = 64 * 1024;
+        only.vcpu = 64;
+        let mut input = hold_input(vec![only], vec![pending]);
+        let classes = Classes::default();
+        let (_, groups) = split(&jobs, &classes, &extra, &[]);
+        let ((placed, ..), seed) = place_with_fit_seed(
+            &groups,
+            &mut input,
+            &[],
+            Some(&fit_request(&smaller)),
+            fit_summary,
+        );
+        assert!(placed.iter().any(|grant| grant.class == Class::Light));
+
+        let seed = seed.expect("the smaller sampled job belongs to this pinned group");
+        assert_eq!(
+            seed.input
+                .demand
+                .iter()
+                .map(|demand| demand.class)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([Class::Heavy, Class::Light])
+        );
+        let request = fit_request(&smaller);
+        let report = crate::allocator::diagnose_job_fits_at_turn(
+            seed.input,
+            &seed.reservations,
+            Some(&request),
+            100,
+            2,
+            Some(&seed.candidate_drone_ids),
+            seed.turn,
+        );
+        assert_eq!(
+            report.observations[0].status,
+            crate::allocator::JobFitStatus::Compatible
+        );
+    }
+
+    #[test]
+    fn fit_probe_accounts_for_larger_pinned_grant_made_before_light_job() {
+        let larger = fit_job(107, Class::Heavy, Scope::Main, &["highmem"]);
+        let smaller = fit_job(108, Class::Light, Scope::Main, &["highmem"]);
+        let jobs = [larger, smaller.clone()];
+        let extra = HashMap::from([("only".to_owned(), vec!["highmem".to_owned()])]);
+        let mut only = drone("only", 64);
+        only.mem_mib = 48 * 1024;
+        only.vcpu = 64;
+        let mut input = hold_input(vec![only], Vec::new());
+        let classes = Classes::default();
+        let (_, groups) = split(&jobs, &classes, &extra, &[]);
+        let ((placed, ..), seed) = place_with_fit_seed(
+            &groups,
+            &mut input,
+            &[],
+            Some(&fit_request(&smaller)),
+            fit_summary,
+        );
+        assert!(placed.iter().any(|grant| grant.class == Class::Heavy));
+        assert!(placed.iter().any(|grant| grant.class == Class::Light));
+
+        let seed = seed.expect("the sampled Light job belongs to this pinned group");
+        let request = fit_request(&smaller);
+        let report = crate::allocator::diagnose_job_fits_at_turn(
+            seed.input,
+            &seed.reservations,
+            Some(&request),
+            100,
+            2,
+            Some(&seed.candidate_drone_ids),
+            seed.turn,
+        );
+        assert_eq!(
+            report.observations[0].status,
+            crate::allocator::JobFitStatus::Compatible
+        );
+        assert_eq!(report.allocator_probes, 1);
+    }
+
+    #[test]
+    fn fit_probe_restricts_host_pinned_jobs_to_labelled_drones() {
+        let job = fit_job(102, Class::Heavy, Scope::Main, &["highmem"]);
+        let extra = HashMap::from([
+            ("labelled".to_owned(), vec!["highmem".to_owned()]),
+            ("plain".to_owned(), Vec::new()),
+        ]);
+        let mut labelled = drone("labelled", 200);
+        labelled.accepting = false;
+        let mut plain = drone("plain", 200);
+        plain.mem_mib = 120 * 1024;
+        plain.vcpu = 64;
+        let mut input = hold_input(vec![plain, labelled], Vec::new());
+        let request = fit_request(&job);
+        let unrestricted =
+            crate::allocator::diagnose_job_fits(input.clone(), &[], Some(&request), 100, 1);
+        assert_eq!(
+            unrestricted.observations[0].status,
+            crate::allocator::JobFitStatus::Compatible
+        );
+
+        let (_, seed) = place_for_fit_job(&job, &mut input, &extra);
+        let seed = seed.expect("the sampled job belongs to this pinned group");
+        let report = crate::allocator::diagnose_job_fits_at_turn(
+            seed.input,
+            &seed.reservations,
+            Some(&request),
+            100,
+            1,
+            Some(&seed.candidate_drone_ids),
+            seed.turn,
+        );
+        assert_eq!(
+            report.observations[0].status,
+            crate::allocator::JobFitStatus::Incompatible
+        );
+    }
+
+    #[test]
+    fn fit_probe_keeps_shared_memory_commitments_from_other_drones() {
+        let job = fit_job(104, Class::Heavy, Scope::Main, &["highmem"]);
+        let extra = HashMap::from([
+            ("labelled".to_owned(), vec!["highmem".to_owned()]),
+            ("plain".to_owned(), Vec::new()),
+        ]);
+        let mut labelled = drone("labelled", 64);
+        labelled.mem_mib = 64 * 1024;
+        labelled.vcpu = 64;
+        let mut plain = drone("plain", 64);
+        plain.mem_mib = 64 * 1024;
+        plain.vcpu = 64;
+        for host in [&mut labelled, &mut plain] {
+            host.live.mem_used_mib = Some(0);
+            host.live.host = Some(crate::allocator::HostMemory {
+                key: "node-1".into(),
+                available_mib: 64 * 1024,
+                reserve_mib: 4 * 1024,
+            });
+        }
+        let mut lease = ActiveLease::running("plain".into(), Class::Heavy, Scope::Main);
+        lease.mem_mib = Some(48 * 1024);
+        let mut input = hold_input(vec![plain, labelled], vec![lease]);
+        let request = fit_request(&job);
+
+        let (_, seed) = place_for_fit_job(&job, &mut input, &extra);
+        let seed = seed.expect("the sampled job belongs to this pinned group");
+        assert_eq!(seed.input.drones.len(), 2);
+        assert_eq!(
+            seed.candidate_drone_ids,
+            BTreeSet::from(["labelled".to_owned()])
+        );
+        let report = crate::allocator::diagnose_job_fits_at_turn(
+            seed.input,
+            &seed.reservations,
+            Some(&request),
+            100,
+            1,
+            Some(&seed.candidate_drone_ids),
+            seed.turn,
+        );
+        assert_eq!(
+            report.observations[0].status,
+            crate::allocator::JobFitStatus::Incompatible
+        );
+        assert!(
+            report.observations[0]
+                .rejection_reasons
+                .contains(&crate::allocator::Rejection::HostMemory)
+        );
+    }
+
+    #[test]
+    fn fit_probe_does_not_count_pending_runner_without_requested_disk_label() {
+        let job = fit_job(103, Class::Heavy, Scope::Main, &["borg-disk-32g"]);
+        let extra = HashMap::from([("only".to_owned(), Vec::new())]);
+        let mut pending = ActiveLease::running("only".into(), Class::Heavy, Scope::Main);
+        pending.state = LeaseState::Pending;
+        let mut input = hold_input(vec![drone("only", 32)], vec![pending]);
+        let request = fit_request(&job);
+        let unrestricted =
+            crate::allocator::diagnose_job_fits(input.clone(), &[], Some(&request), 100, 1);
+        assert_eq!(
+            unrestricted.observations[0].unknown_reason,
+            Some(crate::allocator::JobFitUnknownReason::CoveredByExistingRunner)
+        );
+
+        let (_, seed) = place_for_fit_job(&job, &mut input, &extra);
+        let seed = seed.expect("the sampled job belongs to this pinned group");
+        assert_eq!(seed.input.leases[0].state, LeaseState::Held);
+        let report = crate::allocator::diagnose_job_fits_at_turn(
+            seed.input,
+            &seed.reservations,
+            Some(&request),
+            100,
+            1,
+            Some(&seed.candidate_drone_ids),
+            seed.turn,
+        );
+        assert_eq!(
+            report.observations[0].status,
+            crate::allocator::JobFitStatus::Incompatible
+        );
+        assert!(
+            report.observations[0]
+                .rejection_reasons
+                .contains(&crate::allocator::Rejection::Disk)
+        );
     }
 
     fn placed(jobs: &[QueuedJob], drones: Vec<crate::allocator::DroneState>) -> Vec<Grant> {
@@ -1257,6 +1612,7 @@ mod tests {
         };
         let fit = MintFit {
             floor_mib: 10 << 10,
+            disk_mib: None,
             steps: vec![step.clone()],
         };
         input.mint_fit.insert(key, fit.clone());

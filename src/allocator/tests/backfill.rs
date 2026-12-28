@@ -75,6 +75,7 @@ fn pr_only_backfill_excludes_main_but_covers_every_eligible_job() {
             key,
             MintFit {
                 floor_mib: 10_000 - crate::jobmem::MISPAIR_SLACK_MIB,
+                disk_mib: None,
                 steps: vec![step(need)],
             },
         );

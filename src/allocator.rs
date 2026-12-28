@@ -1405,7 +1405,14 @@ impl Free<'_> {
         } else if self.mem_room() < spec.mem_mib && !whole_idle_drone {
             reasons.push(Rejection::HostMemory);
         }
-        if !self.disk.admits(self.drone.disk_need(class)) {
+        let disk_need = self.drone.disk_need(class).max(
+            input
+                .mint_fit
+                .get(&(class, scope))
+                .and_then(|fit| fit.disk_mib)
+                .unwrap_or(0),
+        );
+        if !self.disk.admits(disk_need) {
             reasons.push(Rejection::Disk);
         }
         if self.vcpu < spec.vcpu {
@@ -2308,14 +2315,14 @@ pub fn allocate(input: &AllocatorInput) -> Allocation {
 /// Coverage by pending/shared runners and standby deploy runners is calculated
 /// before restricting placement, just as in a complete allocation pass.
 pub fn allocate_scope(input: &AllocatorInput, scope: Scope) -> Allocation {
-    allocate_inner(input, &[], None, Some(scope)).0
+    allocate_inner(input, &[], None, Some(scope), None, None).0
 }
 
 /// Apply reservations inherited from an earlier allocation pass. These are
 /// enforced at the same eligibility boundary as new starvation reservations,
 /// so their diagnostic reason is preserved instead of masquerading as drain.
 pub fn allocate_reserved(input: &AllocatorInput, inherited: &[Reservation]) -> Allocation {
-    allocate_inner(input, inherited, None, None).0
+    allocate_inner(input, inherited, None, None, None, None).0
 }
 
 /// Also return the input lease indices covering this group's jobs.
@@ -2324,7 +2331,7 @@ pub(crate) fn allocate_pinned(
     inherited: &[Reservation],
 ) -> (Allocation, Vec<usize>) {
     debug_assert!(input.warm_floors.is_empty());
-    allocate_inner(input, inherited, None, None)
+    allocate_inner(input, inherited, None, None, None, None)
 }
 
 /// Select only `input.demand`, but judge pressure and the larger hold by the
@@ -2336,7 +2343,27 @@ pub fn allocate_reserved_with_backlog(
     inherited: &[Reservation],
     uncovered_backlog: &[Demand],
 ) -> Allocation {
-    allocate_inner(input, inherited, Some(uncovered_backlog), None).0
+    allocate_inner(input, inherited, Some(uncovered_backlog), None, None, None).0
+}
+
+/// Allocate a fit probe using eligible runners and original queue demand for
+/// holds; pending coverage is recomputed within this allocator pass.
+pub(crate) fn allocate_job_fit_probe(
+    input: &AllocatorInput,
+    inherited: &[Reservation],
+    queue_demand: &[Demand],
+    candidate_drone_ids: Option<&BTreeSet<String>>,
+    prior: &[Grant],
+) -> Allocation {
+    allocate_inner(
+        input,
+        inherited,
+        None,
+        None,
+        candidate_drone_ids,
+        Some((queue_demand, prior)),
+    )
+    .0
 }
 
 /// Place up to `main_wanted` main runners one at a time through `place_one`,
@@ -2378,13 +2405,17 @@ fn runner_need(
     input: &AllocatorInput,
     free: &BTreeMap<&str, Free<'_>>,
 ) -> (ScopeClassCounts, Vec<Promotion>, Counts, PendingCoverage) {
-    let queued = sum_counts(input.demand.iter().map(|d| (d.class, d.scope, d.count)));
-    let floors = sum_counts(
-        input
-            .warm_floors
-            .iter()
-            .map(|w| (w.class, w.scope, w.count)),
-    );
+    runner_need_with_demand(input, &input.demand, &input.warm_floors, free)
+}
+
+fn runner_need_with_demand(
+    input: &AllocatorInput,
+    demand: &[Demand],
+    warm_floors: &[WarmFloor],
+    free: &BTreeMap<&str, Free<'_>>,
+) -> (ScopeClassCounts, Vec<Promotion>, Counts, PendingCoverage) {
+    let queued = sum_counts(demand.iter().map(|d| (d.class, d.scope, d.count)));
+    let floors = sum_counts(warm_floors.iter().map(|w| (w.class, w.scope, w.count)));
     let pending = sum_counts(
         input
             .leases
@@ -2408,7 +2439,7 @@ fn runner_need(
         }
     }
     let standby = sum_counts(startable_standbys.iter().map(|l| (l.class, l.scope, 1)));
-    let mut coverage = PendingCoverage::new(input, free, &startable_standbys);
+    let mut coverage = PendingCoverage::new(input, demand, free, &startable_standbys);
     let get = |m: &Counts, c, s| m.get(&(c, s)).copied().unwrap_or(0);
     let mut promote: Vec<Promotion> = Vec::new();
 
@@ -2512,11 +2543,22 @@ pub(crate) fn uncovered_demand(input: &AllocatorInput, granted: &[ActiveLease]) 
         .collect()
 }
 
+fn uncovered_counts(need: ScopeClassCounts, queued: &Counts) -> Counts {
+    need.into_iter()
+        .filter_map(|((scope, class), n)| {
+            let count = n.min(queued.get(&(class, scope)).copied().unwrap_or(0));
+            (count > 0).then_some(((class, scope), count))
+        })
+        .collect()
+}
+
 fn allocate_inner(
     input: &AllocatorInput,
     inherited: &[Reservation],
     backlog: Option<&[Demand]>,
     scope: Option<Scope>,
+    candidate_drone_ids: Option<&BTreeSet<String>>,
+    probe: Option<(&[Demand], &[Grant])>,
 ) -> (Allocation, Vec<usize>) {
     let mut free = free_by_drone(
         &input.drones,
@@ -2524,14 +2566,41 @@ fn allocate_inner(
         &input.classes,
         input.admission,
     );
+    if let Some(candidate_drone_ids) = candidate_drone_ids {
+        free.retain(|id, _| candidate_drone_ids.contains(*id));
+    }
 
-    let (mut need, mut promote, queued, coverage) = runner_need(input, &free);
+    // Floors affect the real queue's holds, never the single sampled job.
+    let (mut need, mut promote, queued, coverage) = if probe.is_some() {
+        runner_need_with_demand(input, &input.demand, &[], &free)
+    } else {
+        runner_need(input, &free)
+    };
     let (remaining, credited) = coverage.into_parts();
     let mut fit = FitLadders::new(remaining);
     let get = |m: &Counts, c, s| m.get(&(c, s)).copied().unwrap_or(0);
     let mut initial_need = need.clone();
-    let pressure_backlog =
-        backlog.map(|demand| sum_counts(demand.iter().map(|d| (d.class, d.scope, d.count))));
+    let pressure_backlog = if let Some((queue_demand, prior)) = probe {
+        let (backlog_need, _, backlog_queued, _) =
+            runner_need_with_demand(input, queue_demand, &input.warm_floors, &free);
+        let mut remaining = uncovered_counts(backlog_need, &backlog_queued);
+        // These are same-pass grants, not pending runners: charge the exact
+        // resources and reduce only their own key after pending coverage.
+        for grant in prior {
+            let key = (grant.class, grant.scope);
+            if let Some(f) = free.get_mut(grant.drone_id.as_str()) {
+                f.take(grant.mem_mib, grant.vcpu);
+                f.charge_disk(grant.class);
+                *f.granted.entry(key).or_default() += 1;
+            }
+            if let Some(n) = remaining.get_mut(&key) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        Some(remaining)
+    } else {
+        backlog.map(|demand| sum_counts(demand.iter().map(|d| (d.class, d.scope, d.count))))
+    };
     let waited = |class, scope, after: Option<u64>| {
         after.is_some_and(|after| {
             input
@@ -2844,6 +2913,12 @@ pub(crate) use disk::{DiskLedger, admissible_slots};
 mod fit;
 use fit::{FitLadders, PendingCoverage};
 pub use fit::{FitSkip, FitStep, MintFit, MintFits, SKIP_BOUND_SECS};
+mod job_fit;
+pub use job_fit::{
+    JobFitObservation, JobFitReport, JobFitRequest, JobFitStatus, JobFitUnknownReason,
+    MAX_JOB_FIT_PROBES_PER_PASS, diagnose_job_fits,
+};
+pub(crate) use job_fit::{JobFitTurn, diagnose_job_fits_at_turn};
 
 #[cfg(test)]
 mod tests;

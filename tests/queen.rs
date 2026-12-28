@@ -107,6 +107,8 @@ async fn queue_stages_use_github_identity_and_preserve_drone_telemetry() {
     let h = Harness::start(json!({})).await;
     let token = h.enroll("d1").await;
     h.heartbeat(&token, &[]).await;
+    // Capture fit evidence under the same run ID queried below.
+    h.state().queued_runs = vec![9001];
     let id = lease_for(&h, &token, "borg-ci-light-pr", 81).await;
     let lease = h.queen.store().lease(&id).await.unwrap().unwrap();
     let repo = &h.queen.config().repos[0];
@@ -193,12 +195,26 @@ async fn queue_stages_use_github_identity_and_preserve_drone_telemetry() {
     assert_eq!(history["resource_retention_secs"], 7 * 24 * 60 * 60);
     assert_eq!(history["queue_phases_truncated"], false);
     assert_eq!(history["resource_rows_truncated"], false);
+    assert_eq!(history["job_fit_evidence_truncated"], false);
+    assert!(history["job_fit_pass_at"].is_number());
+    assert_eq!(history["job_fit_pass_truncated"], false);
     assert_eq!(history["queue_phases"][0]["job_id"], 81);
     assert_eq!(
         history["queue_phases"][0]["repo"].as_str(),
         Some(repo.as_str())
     );
     assert!(history["queue_phases"][0]["phases"]["total_secs"].is_number());
+    assert_eq!(
+        history["job_fit_evidence"][0]["repo"].as_str(),
+        Some(repo.as_str())
+    );
+    assert_eq!(history["job_fit_evidence"][0]["job_id"], 81);
+    assert_eq!(history["job_fit_evidence"][0]["class"], "light");
+    assert_eq!(history["job_fit_evidence"][0]["scope"], "pr");
+    assert_eq!(history["job_fit_evidence"][0]["status"], "compatible");
+    assert!(history["job_fit_evidence"][0]["requested"]["mem_mib"].is_number());
+    assert!(history["job_fit_evidence"][0]["observed_at"].is_number());
+    assert!(history["job_fit_evidence"][0]["unknown_reason"].is_null());
     assert!(history["limitations"].as_array().unwrap().len() >= 4);
     let placement = &history["placement_evidence"][0];
     assert_eq!(placement["class"], "light");

@@ -25,6 +25,19 @@ async fn store_with(drone: &str) -> Store {
 }
 
 #[tokio::test]
+async fn latest_job_fit_pass_preserves_timestamp_and_truncation() {
+    let store = Store::open_in_memory().await.unwrap();
+    store
+        .record_job_fit_history(&[], 200, true, 30 * 24 * 60 * 60)
+        .await
+        .unwrap();
+
+    let pass = store.latest_job_fit_pass().await.unwrap().unwrap();
+    assert_eq!(pass.at, 200);
+    assert!(pass.truncated);
+}
+
+#[tokio::test]
 async fn concurrent_open_enables_wal_for_a_new_database() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("borg.db");
