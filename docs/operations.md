@@ -2321,9 +2321,9 @@ job:
    hold their room, so the first deploy job of each class starts at once and
    main CI can only use what is left.
 3. [Preemption](#preemption) limited to deploy demand, `"preemption":
-   {"after_secs": 60, "max_per_pass": 1, "min_victim_age_secs": 60,
+   {"after_secs": 600, "max_per_pass": 1, "min_victim_age_secs": 60,
    "for_scopes": ["deploy"]}`, cancels one main lease on the deploy drone when
-   a further deploy job has waited a minute and the standby is taken; the
+   a further deploy job has waited ten minutes and the standby is taken; the
    cancelled job is re-run by the requeuer. Main demand itself still never
    preempts pull requests.
 
