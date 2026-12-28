@@ -272,8 +272,8 @@ pub struct DockerReclaimSettings {
     pub(crate) prune_dangling_volumes: bool,
     /// Dangling volumes created this long ago.
     pub(crate) volume_max_age_secs: u64,
-    /// Running CI service containers (GitHub Actions job services, CI
-    /// postgres) started this long ago were leaked by a job that ended
+    /// Running CI service containers (GitHub Actions job services, CI and
+    /// throwaway postgres) started this long ago were leaked by a job that ended
     /// without its cleanup and are force-removed; 0 = never. Containers
     /// without CI provenance are never touched by this rule.
     pub(crate) ci_container_max_age_secs: u64,

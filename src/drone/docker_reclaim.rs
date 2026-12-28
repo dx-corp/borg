@@ -33,6 +33,7 @@ const KEEP_LABEL: &str = "borg.keep";
 #[serde(rename_all = "PascalCase", default)]
 struct ConfigJson {
     labels: Option<BTreeMap<String, String>>,
+    cmd: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -65,6 +66,7 @@ struct StateJson {
 #[serde(rename_all = "PascalCase", default)]
 struct HostConfigJson {
     network_mode: String,
+    auto_remove: bool,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -119,6 +121,10 @@ pub struct Container {
     running_secs: u64,
     /// `HostConfig.NetworkMode`.
     network: String,
+    /// `HostConfig.AutoRemove` (`docker run --rm`).
+    auto_remove: bool,
+    /// `Config.Cmd`.
+    cmd: Vec<String>,
     labels: BTreeMap<String, String>,
 }
 
@@ -132,11 +138,17 @@ impl Container {
     ///   `<32 hex>_<image>_<suffix>`, carrying the runner's instance label
     ///   (six hex digits, empty value), on a `github_network_*` network;
     /// * a CI postgres from `.github/actions/postgres-bootstrap`: named
-    ///   `ci-postgres-*` with its `ci.postgres.owner` label.
+    ///   `ci-postgres-*` with its `ci.postgres.owner` label;
+    /// * a throwaway postgres: started with `fsync=off`, so its data was
+    ///   never meant to last, and either `docker run --rm`
+    ///   (`scripts/ci/run-with-postgres`) or named `mono-sqlx-<12 hex>`
+    ///   (`scripts/dev/sqlx-query-data.py`, which recreates it on demand).
     ///
-    /// Both have a post-job cleanup that a cancelled or crashed job skips;
-    /// on 2026-11-01 internal-runner-burst-01 ran six such postgres
-    /// containers, 1-3 days old.
+    /// Each has a cleanup that a cancelled or crashed job skips; on
+    /// 2026-11-01 internal-runner-burst-01 ran six such postgres containers,
+    /// 1-3 days old. On 2026-12-28 hetzner-ci-1 ran 156 throwaway ones, up to
+    /// 8 days old: they held every inotify instance root may have, systemd
+    /// dropped `borg-update.path`, and the box sat idle waiting to update.
     fn ci_provenance(&self) -> Option<&'static str> {
         let hex = |s: &str, n: usize| {
             s.len() == n
@@ -145,6 +157,13 @@ impl Container {
         };
         if self.name.starts_with("ci-postgres-") && self.labels.contains_key("ci.postgres.owner") {
             return Some("CI postgres");
+        }
+        let sqlx_named = self
+            .name
+            .strip_prefix("mono-sqlx-")
+            .is_some_and(|digest| hex(digest, 12));
+        if (self.auto_remove || sqlx_named) && self.cmd.iter().any(|arg| arg == "fsync=off") {
+            return Some("throwaway postgres");
         }
         let job_named = self
             .name
@@ -448,6 +467,8 @@ fn parse_container(j: ContainerJson, now: i64) -> Option<Container> {
         .and_then(unix)
         .or_else(|| j.created.as_deref().and_then(unix));
     let started = state.started_at.as_deref().and_then(unix);
+    let host_config = j.host_config.unwrap_or_default();
+    let mut config = j.config.unwrap_or_default();
     Some(Container {
         id: j.id,
         name: j.name.trim_start_matches('/').to_owned(),
@@ -455,8 +476,10 @@ fn parse_container(j: ContainerJson, now: i64) -> Option<Container> {
         state: status,
         idle_secs: since(now, at),
         running_secs: started.map_or(0, |t| since(now, Some(t))),
-        network: j.host_config.map(|h| h.network_mode).unwrap_or_default(),
-        labels: config_labels(j.config),
+        network: host_config.network_mode,
+        auto_remove: host_config.auto_remove,
+        cmd: config.cmd.take().unwrap_or_default(),
+        labels: config_labels(Some(config)),
     })
 }
 
@@ -964,6 +987,8 @@ mod tests {
             idle_secs: idle_h * H,
             running_secs: 0,
             network: "bridge".to_owned(),
+            auto_remove: false,
+            cmd: Vec::new(),
             labels: BTreeMap::new(),
         }
     }
@@ -977,6 +1002,8 @@ mod tests {
             idle_secs: 0,
             running_secs: running_h * H,
             network: network.to_owned(),
+            auto_remove: false,
+            cmd: Vec::new(),
             labels: BTreeMap::from([(label.0.to_owned(), label.1.to_owned())]),
         }
     }
@@ -1069,6 +1096,76 @@ mod tests {
             .len(),
             3
         );
+    }
+
+    #[test]
+    fn throwaway_postgres_left_by_a_job_is_planned_and_a_durable_one_is_not() {
+        const FAST: &str = "postgres -c fsync=off -c synchronous_commit=off";
+        const OLD: &str = "2026-12-20T03:00:00Z";
+        // hetzner-ci-1, 2026-12-28: `run-with-postgres` and `mono-sqlx-*`
+        // servers of finished jobs, neither labelled.
+        let parse = |name: &str, auto_remove: bool, cmd: &str, started: &str| {
+            let j = serde_json::json!({
+                "Id": format!("id-{name}"), "Name": format!("/{name}"), "Image": "sha256:pg",
+                "Created": started,
+                "State": {"Status": "running", "StartedAt": started,
+                          "FinishedAt": "0001-01-01T00:00:00Z"},
+                "Config": {"Labels": {}, "Cmd": cmd.split(' ').collect::<Vec<_>>()},
+                "HostConfig": {"NetworkMode": "bridge", "AutoRemove": auto_remove}
+            });
+            let now = unix("2026-12-28T12:00:00Z").unwrap();
+            parse_container(serde_json::from_value(j).unwrap(), now).unwrap()
+        };
+        let containers = vec![
+            parse("goofy_burnell", true, FAST, OLD),
+            parse("mono-sqlx-d37ad7f3615d", false, FAST, OLD),
+            // A job may still be using these.
+            parse("reverent_zhukovsky", true, FAST, "2026-12-28T08:00:00Z"),
+            parse(
+                "mono-sqlx-c55fe9fc20b7",
+                false,
+                FAST,
+                "2026-12-28T08:05:00Z",
+            ),
+            // Durable, or started by someone who did not ask for --rm.
+            parse("durable_rm", true, "postgres -c max_connections=1000", OLD),
+            parse("mono-sqlx-0dd20410150b", false, "postgres", OLD),
+            parse("someones_fast_db", false, FAST, OLD),
+            parse("mono-sqlx-notes", false, FAST, OLD),
+        ];
+        let p = plan(
+            &ReclaimSettings::default(),
+            Mode::Hygiene,
+            0,
+            &[],
+            &containers,
+            &[],
+            &HashSet::new(),
+        );
+        let names: Vec<&str> = p
+            .ci_containers
+            .iter()
+            .map(|(c, _)| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["goofy_burnell", "mono-sqlx-d37ad7f3615d"]);
+        assert_eq!(p.kept["CI container running briefly"], 2);
+        // One a running lease owns stays, however old.
+        let mut owned = parse("goofy_burnell", true, FAST, OLD);
+        owned
+            .labels
+            .insert("borg.lease".to_owned(), "0123456789ab".to_owned());
+        let held = HashSet::from(["0123456789ab".to_owned()]);
+        let p = plan(
+            &ReclaimSettings::default(),
+            Mode::Critical,
+            0,
+            &[],
+            &[owned],
+            &[],
+            &held,
+        );
+        assert!(p.ci_containers.is_empty());
+        assert_eq!(p.kept["container of a running lease"], 1);
     }
 
     #[test]
