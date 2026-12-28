@@ -472,11 +472,14 @@ impl CredWiper {
     }
 
     /// Wipe the drone job user's home. Call only when no lease is running.
-    pub(super) fn wipe_job_home(&self) {
-        let Some(home) = &self.job_home else { return };
+    pub(super) fn wipe_job_home(&self) -> bool {
+        let Some(home) = &self.job_home else {
+            return true;
+        };
         let host = LiveWipeHost { cmd: &self.cmd };
         let r = wipe_home(&host, &self.settings, home, None, Self::now());
         log(home, &r);
+        r.errors.is_empty() && r.skipped.is_none()
     }
 
     /// Wipe every idle static runner home.

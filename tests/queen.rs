@@ -716,6 +716,95 @@ async fn post_result(h: &Harness, token: &str, lease: &str, body: Value) -> reqw
 }
 
 #[tokio::test]
+async fn runner_result_during_poll_returns_capacity_in_same_tick() {
+    during_poll(PollEnd::Result(Some(true))).await;
+}
+
+#[tokio::test]
+async fn runner_result_during_poll_requires_confirmed_cleanup() {
+    during_poll(PollEnd::Result(Some(false))).await;
+    during_poll(PollEnd::Result(None)).await;
+    during_poll(PollEnd::QueenOnly).await;
+}
+
+#[tokio::test]
+async fn runner_result_during_poll_preserves_new_reservations() {
+    during_poll(PollEnd::NewLease).await;
+}
+
+#[derive(Clone, Copy)]
+enum PollEnd {
+    Result(Option<bool>),
+    QueenOnly,
+    NewLease,
+}
+
+async fn during_poll(end: PollEnd) {
+    use borg::store::LeaseStatus;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let h = Harness::start(json!({})).await;
+    let token = h.enroll("d1").await;
+    h.heartbeat_with(&token, json!({"caps": {"max_leases": 1}}))
+        .await;
+    h.queue_job(1, "borg-ci-light-pr", 5);
+    h.tick().await;
+    let store = h.queen.store();
+    let first = store.active_leases().await.unwrap().remove(0);
+    h.set_runner(&first.runner_name, "online", true);
+    h.state().jobs.clear();
+    h.queue_job(2, "borg-ci-light-pr", 5);
+
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    h.state().hold_jobs = Some((entered.clone(), resume.clone()));
+    let finish = async {
+        entered.notified().await;
+        let running = store.lease(&first.id).await.unwrap().unwrap();
+        assert_eq!(running.state, LeaseStatus::Running);
+        if matches!(end, PollEnd::QueenOnly) {
+            store
+                .set_state(&first.id, LeaseStatus::Done, first.created_at)
+                .await
+                .unwrap();
+        } else {
+            let mut body = json!({"exit_code": 0, "duration_secs": 12});
+            if let PollEnd::Result(Some(clean)) = end {
+                body["cleanup_complete"] = json!(clean);
+            } else if matches!(end, PollEnd::NewLease) {
+                body["cleanup_complete"] = json!(true);
+                let mut new = running;
+                new.id = "another".into();
+                new.runner_name = "borg-d1-another".into();
+                new.runner_id += 1;
+                new.jit_config = None;
+                store.insert_lease(&new).await.unwrap();
+            }
+            assert_eq!(post_result(&h, &token, &first.id, body).await, 204);
+        }
+        resume.notify_one();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(h.tick(), finish);
+    })
+    .await
+    .unwrap();
+    let active = store.active_leases().await.unwrap();
+    match end {
+        PollEnd::Result(Some(true)) => {
+            assert_eq!(active.len(), 1, "replace the finished runner this tick");
+            assert_ne!(active[0].id, first.id);
+        }
+        PollEnd::NewLease => {
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].id, "another");
+        }
+        _ => assert!(active.is_empty(), "no early reuse without cleanup"),
+    }
+}
+
+#[tokio::test]
 async fn telemetry_is_stored_and_reported_per_job_class_and_drone() {
     let h = Harness::start(json!({})).await;
     let token = h.enroll("d1").await;
@@ -2424,4 +2513,164 @@ async fn a_runner_for_a_pinned_deploy_job_takes_no_other_deploy_work() {
     h.queue_job(3, &light, 60);
     h.tick().await;
     assert_eq!(h.state().mints.len(), minted + 1);
+}
+
+#[tokio::test]
+async fn heartbeat_update_outcomes_survive_ack_reopen_and_retry() {
+    use sqlx::Connection;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queen.sqlite");
+    let h = Harness::start_file(json!({}), &path).await;
+    let token = h.enroll("update-host").await;
+    let other = h.enroll("other-host").await;
+    assert!(h.heartbeat(&other, &[]).await.status().is_success());
+
+    let installed = json!({
+        "capacity": support::capacity(),
+        "version": "2.0.0",
+        "update_report": {
+            "target": "2.0.0",
+            "state": "installed",
+            "detail": "private-updater-output-marker"
+        }
+    });
+    let started = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let response = h
+        .http
+        .post(format!("{}/v1/heartbeat", h.url))
+        .bearer_auth(&token)
+        .json(&installed)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let status = h.status().await;
+    let host = |status: &Value, name: &str| {
+        status["drones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let first = host(&status, "update-host")["last_update_outcome"].clone();
+    assert_eq!(first["source"], "drone_heartbeat");
+    assert_eq!(first["target"], "2.0.0");
+    assert_eq!(first["state"], "installed");
+    assert_eq!(first["running_version"], "2.0.0");
+    assert!(i128::from(first["received_at_unix_ms"].as_i64().unwrap()) >= started);
+    assert!(!status.to_string().contains("private-updater-output-marker"));
+    assert!(host(&status, "other-host")["last_update_outcome"].is_null());
+
+    // After the successful heartbeat the drone acknowledges/deletes its
+    // report; subsequent ordinary heartbeats must not erase the observation.
+    assert!(
+        h.heartbeat_version(&token, "2.0.0")
+            .await
+            .status()
+            .is_success()
+    );
+    let restarted = Harness::start_file(json!({}), &path).await;
+    assert_eq!(
+        host(&restarted.status().await, "update-host")["last_update_outcome"],
+        first
+    );
+
+    // Reject malformed report data without affecting regular heartbeats.
+    for invalid in [
+        json!({"target": "3.0.0", "state": "arbitrary output", "detail": "ignored"}),
+        json!({"target": "not/a/version", "state": "failed", "detail": "ignored"}),
+    ] {
+        restarted
+            .heartbeat_with(
+                &token,
+                json!({"version": "2.0.0", "update_report": invalid}),
+            )
+            .await;
+        assert_eq!(
+            host(&restarted.status().await, "update-host")["last_update_outcome"],
+            first
+        );
+    }
+
+    // Inject a real SQLite write failure into the shared atomic heartbeat
+    // UPDATE. No successful response can acknowledge this valid report, and
+    // neither the old observation nor the recorded running version changes.
+    let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    // Isolated SQLite integration-test fault injection (DDL).
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject_update_outcome BEFORE UPDATE OF last_update_outcome ON drones
+         WHEN NEW.last_update_outcome IS NOT OLD.last_update_outcome
+         BEGIN SELECT RAISE(ABORT, 'fixture update outcome write failure'); END;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let failed = json!({
+        "capacity": support::capacity(),
+        "version": "2.0.0",
+        "update_report": {
+            "target": "3.0.0",
+            "state": "failed",
+            "detail": "private-updater-failure-marker"
+        }
+    });
+    let response = restarted
+        .http
+        .post(format!("{}/v1/heartbeat", restarted.url))
+        .bearer_auth(&token)
+        .json(&failed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        host(&restarted.status().await, "update-host")["last_update_outcome"],
+        first
+    );
+
+    // Remove only this test's injected SQLite trigger.
+    sqlx::raw_sql("DROP TRIGGER reject_update_outcome;")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let response = restarted
+        .http
+        .post(format!("{}/v1/heartbeat", restarted.url))
+        .bearer_auth(&token)
+        .json(&failed)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let status = restarted.status().await;
+    let last = host(&status, "update-host")["last_update_outcome"].clone();
+    assert_eq!(last["state"], "failed");
+    assert_eq!(last["target"], "3.0.0");
+    assert_eq!(last["running_version"], "2.0.0");
+    assert!(
+        !status
+            .to_string()
+            .contains("private-updater-failure-marker")
+    );
+    assert!(
+        restarted
+            .heartbeat_version(&token, "2.0.0")
+            .await
+            .status()
+            .is_success()
+    );
+    let reopened = Harness::start_file(json!({}), &path).await;
+    assert_eq!(
+        host(&reopened.status().await, "update-host")["last_update_outcome"],
+        last
+    );
 }

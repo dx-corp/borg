@@ -65,3 +65,39 @@ pub(super) fn facts(f: &EnvFacts, now: i64) -> EnvFacts {
 pub(super) fn version(v: Option<&str>) -> Option<&str> {
     v.filter(|v| !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_graphic()))
 }
+
+/// Bound version names and accept only updater outcome states from the wire
+/// contract. Never retain the updater's free-text detail.
+pub(super) fn update_outcome(
+    report: &super::UpdateReport,
+    running_version: Option<&str>,
+    received_at_unix_ms: i64,
+) -> Option<super::UpdateOutcome> {
+    use super::{UpdateOutcome, UpdateOutcomeSource, UpdateOutcomeState};
+    fn release_name(v: Option<&str>) -> Option<String> {
+        version(v)
+            .filter(|v| {
+                v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+            })
+            .map(str::to_owned)
+    }
+    let state = match report.state.as_str() {
+        "installed" => UpdateOutcomeState::Installed,
+        "runner_updated" => UpdateOutcomeState::RunnerUpdated,
+        "up_to_date" => UpdateOutcomeState::UpToDate,
+        "rolled_back" => UpdateOutcomeState::RolledBack,
+        "failed" => UpdateOutcomeState::Failed,
+        _ => return None,
+    };
+    Some(UpdateOutcome {
+        source: UpdateOutcomeSource::DroneHeartbeat,
+        target: release_name(Some(&report.target))?,
+        state,
+        running_version: match running_version {
+            Some(v) => Some(release_name(Some(v))?),
+            None => None,
+        },
+        received_at_unix_ms,
+    })
+}

@@ -667,3 +667,54 @@ async fn heartbeat_round_trips_capacity() {
     assert_eq!(d.extra_labels, ["on-prem"]);
     assert_eq!(d.capacity.as_ref(), Some(&cap));
 }
+
+#[tokio::test]
+async fn update_outcome_older_receipt_cannot_replace_the_latest() {
+    use crate::api::{UpdateOutcomeSource, UpdateOutcomeState};
+    let s = store_with("d1").await;
+    let cap = Capacity {
+        hostname: "h".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        kind: crate::probe::HostKind::Vm,
+        vcpu: 4,
+        mem_mib: 8192,
+        free_disk_mib: Some(100_000),
+        docker_usable: true,
+        mise_version: None,
+        git_version: None,
+    };
+    let latest = UpdateOutcome {
+        source: UpdateOutcomeSource::DroneHeartbeat,
+        target: "2.0.0".into(),
+        state: UpdateOutcomeState::Installed,
+        running_version: Some("2.0.0".into()),
+        received_at_unix_ms: 200_001,
+    };
+    let older = UpdateOutcome {
+        target: "1.0.0".into(),
+        state: UpdateOutcomeState::Failed,
+        received_at_unix_ms: 200_000,
+        ..latest.clone()
+    };
+    let tied = UpdateOutcome {
+        received_at_unix_ms: latest.received_at_unix_ms,
+        ..older.clone()
+    };
+    for report in [&latest, &older, &tied] {
+        s.record_heartbeat_with_update(
+            "d1",
+            &cap,
+            &HostCaps::default(),
+            true,
+            &[],
+            (200, Some(report)),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        s.drones().await.unwrap()[0].last_update_outcome,
+        Some(latest)
+    );
+}

@@ -47,6 +47,9 @@ pub struct LeaseReserve {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ResultRequest {
+    /// Older drones cannot confirm cleanup for reuse during the current tick.
+    #[serde(default)]
+    pub cleanup_complete: bool,
     pub exit_code: i32,
     pub duration_secs: u64,
     #[serde(default)]

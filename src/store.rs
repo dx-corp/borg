@@ -20,7 +20,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePoolOptions};
 use sqlx::{ConnectOptions, Connection, QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::allocator::{DroneState, HostCaps};
-use crate::api::CacheStat;
+use crate::api::{CacheStat, UpdateOutcome};
 use crate::classes::{Class, Scope, Trust};
 use crate::envcontract::EnvFacts;
 use crate::health::{Action, Hold};
@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS drones (
     quarantined    INTEGER NOT NULL DEFAULT 0,
     quarantine_reason TEXT,
     version        TEXT,
+    last_update_outcome TEXT,
+    last_update_received_at_ms INTEGER,
     extra_labels   TEXT,
     bids           TEXT, -- unused: drones no longer bid
     quarantine_source TEXT,
@@ -420,6 +422,7 @@ pub struct DroneRow {
     pub quarantine_reason: Option<String>,
     /// The borg version the drone last reported, if it reports one.
     pub version: Option<String>,
+    pub last_update_outcome: Option<UpdateOutcome>,
     pub extra_labels: Vec<String>,
     /// The trust the drone last reported.
     pub trust: Trust,
@@ -1076,6 +1079,8 @@ impl Store {
             "ALTER TABLE drones ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE drones ADD COLUMN quarantine_reason TEXT",
             "ALTER TABLE drones ADD COLUMN version TEXT",
+            "ALTER TABLE drones ADD COLUMN last_update_outcome TEXT",
+            "ALTER TABLE drones ADD COLUMN last_update_received_at_ms INTEGER",
             "ALTER TABLE drones ADD COLUMN extra_labels TEXT",
             "ALTER TABLE drones ADD COLUMN bids TEXT",
             "ALTER TABLE drones ADD COLUMN quarantine_source TEXT",
@@ -1400,6 +1405,21 @@ impl Store {
         cache_stats: &[CacheStat],
         now: i64,
     ) -> Result<(), StoreError> {
+        self.record_heartbeat_with_update(name, capacity, caps, accepting, cache_stats, (now, None))
+            .await
+    }
+
+    /// Store the validated update outcome atomically with the heartbeat. A
+    /// slower older request cannot overwrite a newer received observation.
+    pub(crate) async fn record_heartbeat_with_update(
+        &self,
+        name: &str,
+        capacity: &Capacity,
+        caps: &HostCaps,
+        accepting: bool,
+        cache_stats: &[CacheStat],
+        (now, update): (i64, Option<&UpdateOutcome>),
+    ) -> Result<(), StoreError> {
         // A fresh Queen rebuilds operational drone rows from authenticated
         // heartbeats; the token mapping itself was already loaded from GCS.
         // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
@@ -1411,10 +1431,17 @@ impl Store {
         .execute(&self.pool)
         .await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE drones SET last_heartbeat = ?1,
             first_heartbeat = CASE WHEN last_heartbeat IS NULL THEN ?1 ELSE first_heartbeat END,
-            capacity = ?2, caps = ?3, accepting = ?4, cache_stats = ?5 WHERE name = ?6",
+            capacity = ?2, caps = ?3, accepting = ?4, cache_stats = ?5,
+            last_update_outcome = CASE WHEN ?8 IS NOT NULL AND
+                (last_update_received_at_ms IS NULL OR ?8 > last_update_received_at_ms)
+                THEN ?7 ELSE last_update_outcome END,
+            last_update_received_at_ms = CASE WHEN ?8 IS NOT NULL AND
+                (last_update_received_at_ms IS NULL OR ?8 > last_update_received_at_ms)
+                THEN ?8 ELSE last_update_received_at_ms END
+            WHERE name = ?6",
         )
         .bind(now)
         .bind(to_text(capacity)?)
@@ -1422,8 +1449,13 @@ impl Store {
         .bind(i64::from(accepting))
         .bind(to_text(&cache_stats)?)
         .bind(name)
+        .bind(update.map(to_text).transpose()?)
+        .bind(update.map(|r| r.received_at_unix_ms))
         .execute(&self.pool)
         .await?;
+        if update.is_some() && written.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
         Ok(())
     }
 
@@ -1508,7 +1540,7 @@ impl Store {
     pub async fn drones(&self) -> Result<Vec<DroneRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT name, enrolled_at, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, extra_labels, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
+            "SELECT name, enrolled_at, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, last_update_outcome, extra_labels, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1538,6 +1570,11 @@ impl Store {
                     quarantined: r.get::<i64, _>("quarantined") != 0,
                     quarantine_reason: r.get("quarantine_reason"),
                     version: r.get("version"),
+                    last_update_outcome: r
+                        .get::<Option<String>, _>("last_update_outcome")
+                        .as_deref()
+                        .map(from_text)
+                        .transpose()?,
                     extra_labels: labels
                         .as_deref()
                         .map(from_text)

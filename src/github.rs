@@ -573,7 +573,10 @@ impl GithubClient {
             if m.len() >= ETAG_CACHE_MAX {
                 m.retain(|_, c| now - c.used_at < ETAG_IDLE_SECS);
             }
-            if m.len() < ETAG_CACHE_MAX {
+            // Replacing an existing path never grows the cache. Otherwise a
+            // changed jobs page keeps sending its old validator until eviction,
+            // charging every poll even after the new response stops changing.
+            if m.len() < ETAG_CACHE_MAX || m.contains_key(path) {
                 m.insert(
                     path.to_owned(),
                     CachedGet {
@@ -1055,15 +1058,85 @@ mod job_tests {
         );
     }
 
-    #[tokio::test]
-    async fn repository_scans_overlap_without_exceeding_the_request_bound() {
+    fn test_pem() -> String {
         use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
         use aws_lc_rs::rsa::{KeyPair, KeySize};
+        use base64::Engine as _;
+        let key_pair = KeyPair::generate(KeySize::Rsa2048).unwrap();
+        let der = AsDer::<Pkcs8V1Der>::as_der(&key_pair).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            encoded
+                .as_bytes()
+                .chunks(64)
+                .map(std::str::from_utf8)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n")
+        )
+    }
+
+    #[tokio::test]
+    async fn full_cache_refreshes_a_changed_resolver_before_the_next_poll() {
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        // Synthetic resolver moves from pending to queued. Every later poll
+        // must revalidate the queued representation and reuse its body.
+        let server = Router::new()
+            .route("/orgs/example-org/installation", get(|| async { Json(json!({"id": 1})) }))
+            .route("/app/installations/1/access_tokens", post(|| async {
+                Json(json!({"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"}))
+            }))
+            .route("/repos/example-org/app/actions/runs/7/jobs", get(|headers: HeaderMap| async move {
+                if headers.get("if-none-match").is_some_and(|tag| tag == "\"queued\"") {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                ([("etag", "\"queued\"")], Json(json!({"jobs": [{
+                    "id": 8, "name": "resolve-lane-contract", "status": "queued",
+                    "labels": ["example-light-deploy"], "created_at": "2026-12-27T06:26:10Z"
+                }]}))).into_response()
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let client = GithubClient::new(&base, "example-org", "1", test_pem().as_bytes()).unwrap();
+        {
+            let mut cache = client.etags.lock().unwrap();
+            let entry = || CachedGet {
+                etag: "\"pending\"".into(),
+                body:
+                    br#"{"jobs":[{"id":8,"status":"pending","created_at":"2026-12-27T06:26:10Z"}]}"#
+                        .to_vec(),
+                used_at: unix_now(),
+            };
+            for i in 0..ETAG_CACHE_MAX {
+                cache.insert(format!("/repos/example-org/app/actions/runs/{i}/jobs?filter=latest&per_page=100&page=1"), entry());
+            }
+        }
+        let before = client.rate_limit().view().gets_not_modified;
+        for _ in 0..3 {
+            let jobs = client
+                .run_jobs("example-org/app", 7, Some(9), "latest")
+                .await
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert!(jobs[0].queued("example-org/app").unwrap().is_some());
+        }
+        let after = client.rate_limit().view();
+        assert_eq!(after.gets_not_modified - before, 2);
+        assert_eq!(client.etags.lock().unwrap().len(), ETAG_CACHE_MAX);
+    }
+
+    #[tokio::test]
+    async fn repository_scans_overlap_without_exceeding_the_request_bound() {
         use axum::extract::{Path, State};
         use axum::http::{HeaderMap, HeaderValue};
         use axum::routing::{get, post};
         use axum::{Json, Router};
-        use base64::Engine as _;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::time::Instant;
@@ -1202,19 +1275,7 @@ mod job_tests {
             samples[samples.len() / 2] as f64 / 1_000_000.0
         }
 
-        let key_pair = KeyPair::generate(KeySize::Rsa2048).unwrap();
-        let der = AsDer::<Pkcs8V1Der>::as_der(&key_pair).unwrap();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
-        let pem = format!(
-            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            encoded
-                .as_bytes()
-                .chunks(64)
-                .map(std::str::from_utf8)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-                .join("\n")
-        );
+        let pem = test_pem();
         let probe = Arc::new(ScanProbe {
             runs_per_repo: AtomicUsize::new(66),
             remaining_quota: AtomicUsize::new(5_000),

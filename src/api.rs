@@ -101,8 +101,8 @@ pub struct HeartbeatRequest {
     /// configs. Leases the drone started are in `active_leases` instead.
     #[serde(default)]
     pub held_standby: Vec<String>,
-    /// Outcome of an update this drone just ran. The queen may use it as
-    /// rollout evidence or ignore it.
+    /// Outcome of an update this drone just ran. Retained for diagnostics,
+    /// never used as rollout proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_report: Option<UpdateReport>,
     /// The borg version the drone runs (reported for rollout tracking).
@@ -190,6 +190,34 @@ pub struct UpdateReport {
     /// `installed`, `runner_updated`, `up_to_date`, `rolled_back` or `failed`.
     pub state: String,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UpdateOutcomeState {
+    Installed,
+    RunnerUpdated,
+    UpToDate,
+    RolledBack,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UpdateOutcomeSource {
+    DroneHeartbeat,
+}
+
+/// The latest validated update outcome received from a drone. The free-text
+/// updater detail is deliberately not retained or exposed (it can contain
+/// command output). This observation is not a rollout success receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOutcome {
+    pub(crate) source: UpdateOutcomeSource,
+    pub(crate) target: String,
+    pub(crate) state: UpdateOutcomeState,
+    pub(crate) running_version: Option<String>,
+    pub(crate) received_at_unix_ms: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -535,7 +563,16 @@ async fn heartbeat(
         return Err(ApiError::Unavailable);
     }
     let drone = authenticate(&queen, &headers).await?;
-    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let received_at = OffsetDateTime::now_utc();
+    let now = received_at.unix_timestamp();
+    let update_outcome = req.update_report.as_ref().and_then(|report| {
+        sanitize::update_outcome(
+            report,
+            req.version.as_deref(),
+            i64::try_from(received_at.unix_timestamp_nanos() / 1_000_000)
+                .unwrap_or(now.saturating_mul(1000)),
+        )
+    });
     let store = queen.store();
     let stored_facts = if req.env_facts.is_none() {
         store.env_facts(&drone).await?
@@ -558,13 +595,13 @@ async fn heartbeat(
         )
         .await?;
     store
-        .record_heartbeat(
+        .record_heartbeat_with_update(
             &drone,
             &req.capacity,
             &req.caps,
             accepting,
             &req.cache_stats,
-            now,
+            (now, update_outcome.as_ref()),
         )
         .await?;
     store
@@ -789,6 +826,9 @@ async fn lease_result(
         .finish_lease(&id, &drone, &result, now)
         .await?;
     if finish.owned() {
+        if req.cleanup_complete && finish == Finish::Ended {
+            queen.record_cleanup(&id);
+        }
         // Only the result that ended the lease records the kill: a drone
         // retries a result whose response it lost.
         if result.oom_killed && finish == Finish::Ended {
@@ -961,6 +1001,9 @@ pub struct DroneStatus {
     pub quarantined: bool,
     pub quarantine_reason: Option<String>,
     pub version: Option<String>,
+    /// Latest validated updater response, not rollout evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_update_outcome: Option<UpdateOutcome>,
     /// Evidence-based host health; absent until the first assessment.
     pub health: Option<DroneHealth>,
     /// Build-box reclaim stats, when the drone reports them.
@@ -1388,6 +1431,7 @@ async fn build_status_with_unit_client(
             quarantined: d.quarantined,
             quarantine_reason: d.quarantine_reason.clone(),
             version: d.version.clone(),
+            last_update_outcome: d.last_update_outcome.clone(),
             health: snap.health.get(&d.name).cloned(),
             reclaim: d.reclaim.clone(),
             host_invariant_failures: d

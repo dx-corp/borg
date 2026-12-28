@@ -81,6 +81,7 @@ pub struct MockState {
     pub job_requests: u32,
     pub hide_completed_jobs: bool,
     pub job_gate: Option<Arc<tokio::sync::Notify>>,
+    pub hold_jobs: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// Queued `pull_request` runs as the janitor lists them.
     pub pr_runs: Vec<Value>,
     /// Current head sha per pull request number.
@@ -341,6 +342,11 @@ async fn jobs(
     let janitor = check_janitor(&h).is_ok();
     if !janitor {
         check_token(&h)?;
+        let hold = lock(&s).hold_jobs.take();
+        if let Some((entered, resume)) = hold {
+            entered.notify_one();
+            resume.notified().await;
+        }
     }
     let delay = {
         let mut state = lock(&s);

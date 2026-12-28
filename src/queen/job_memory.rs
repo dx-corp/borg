@@ -463,14 +463,18 @@ impl Queen {
     pub(super) async fn size_leases(
         &self,
         now: i64,
-        active: &mut [LeaseRow],
+        active: &mut Vec<LeaseRow>,
         observed: &[(&str, WorkflowJob)],
         queued: &[QueuedJob],
         drones: &[DroneState],
         groups: &mut BTreeMap<pinned::PinKey, pinned::PinnedGroup>,
-    ) -> PassMemory {
+    ) -> Result<PassMemory, crate::store::StoreError> {
         let settings = &self.cfg.job_memory;
-        let Some(profiles) = self.job_memory(now, active, observed).await else {
+        // Bind observed jobs against the original runners before dropping any
+        // that finished during GitHub polling. Size the refreshed set only.
+        let profiles = self.job_memory(now, active, observed).await;
+        self.refresh_for_placement(active).await?;
+        let Some(profiles) = profiles else {
             // Off: a lease sized while it was on goes back to its class, or
             // to the memory its labels declare when that is more.
             for lease in active.iter_mut() {
@@ -478,7 +482,7 @@ impl Queen {
                 let held = floored_reserve(None, class_mem, mem_labels_mib(&lease.labels));
                 self.reserve(lease, held, None).await;
             }
-            return PassMemory::default();
+            return Ok(PassMemory::default());
         };
         let classes = &self.cfg.classes;
         let resources = |labels: &[String]| -> BTreeSet<String> {
@@ -647,7 +651,7 @@ impl Queen {
             let reserved = if applied { lease.reserve_mib } else { wanted };
             e.learned_mib = e.learned_mib.saturating_add(reserved.unwrap_or(class_mem));
         }
-        PassMemory {
+        Ok(PassMemory {
             view: JobMemoryView::of(
                 settings,
                 &profiles,
@@ -656,6 +660,6 @@ impl Queen {
             ),
             plain,
             applied,
-        }
+        })
     }
 }

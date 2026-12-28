@@ -1364,7 +1364,7 @@ impl FouledRetry {
 /// credentials. The result is reported after this, so it does only what the
 /// job user can do quickly: a slot it cannot remove is fouled, and the retry
 /// beside the next heartbeat removes it as root.
-async fn cleanup_slot(ctx: &LeaseContext, id: &str) {
+async fn cleanup_slot(ctx: &LeaseContext, id: &str) -> bool {
     let index = ctx.slot.index();
     let slots = Arc::clone(ctx.slot.slots());
     let (work_root, owned_id, slot_name, docker, exec, fs_ops) = (
@@ -1382,14 +1382,14 @@ async fn cleanup_slot(ctx: &LeaseContext, id: &str) {
     let cleaned = tokio::task::spawn_blocking(move || {
         let docker = cleanup_docker(exec.as_ref(), &docker, Scope::Lease(&owned_id));
         let dir = remove_lease_dir(fs_ops.as_ref(), None, &work_root, &slot_name);
-        if let Some(w) = wiper {
-            w.wipe_job_home();
-        }
-        (dir, docker)
+        let wiped = wiper.is_none_or(|w| w.wipe_job_home());
+        (dir, docker, wiped)
     })
     .await;
     match cleaned {
-        Ok((dir, docker)) => {
+        Ok((dir, docker, wiped)) => {
+            let complete =
+                dir.is_ok() && docker.errors.is_empty() && docker.skipped.is_empty() && wiped;
             match dir {
                 Ok(_) => slots.clear(index),
                 Err(e) => {
@@ -1402,8 +1402,12 @@ async fn cleanup_slot(ctx: &LeaseContext, id: &str) {
             for err in docker.errors {
                 tracing::warn!("lease {id} docker cleanup: {err}");
             }
+            complete
         }
-        Err(e) => tracing::warn!("lease {id} cleanup task failed: {e}"),
+        Err(e) => {
+            tracing::warn!("lease {id} cleanup task failed: {e}");
+            false
+        }
     }
 }
 
@@ -1599,12 +1603,15 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
     // Runs whether the job passed, failed, timed out, was aborted or never
     // started. The endpoint stops first so the job cannot add containers
     // meanwhile; the cgroup goes last, after the containers under it.
-    if let Some(endpoint) = endpoint {
-        endpoint.stop().await;
-    }
-    cleanup_slot(&ctx, &grant.lease_id).await;
+    let mut cleanup_complete = match endpoint {
+        Some(endpoint) => endpoint.stop().await,
+        None => true,
+    };
+    cleanup_complete &= cleanup_slot(&ctx, &grant.lease_id).await;
     if let Some(cgroup) = cgroup {
-        let _ = tokio::task::spawn_blocking(move || cgroup.remove()).await;
+        cleanup_complete &= tokio::task::spawn_blocking(move || cgroup.remove())
+            .await
+            .unwrap_or(false);
     }
 
     // Between leases: let the caches re-measure and, if nothing else is
@@ -1616,6 +1623,7 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
 
     let result = match outcome {
         Ok(o) => ResultRequest {
+            cleanup_complete,
             exit_code: o.exit_code,
             duration_secs: o.duration_secs,
             peak_rss_mib: o.peak_rss_mib,
@@ -1630,6 +1638,7 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
         Err(e) => {
             tracing::warn!("lease {} could not run: {e}", grant.lease_id);
             ResultRequest {
+                cleanup_complete,
                 exit_code: -1,
                 duration_secs: 0,
                 peak_rss_mib: None,
@@ -1920,8 +1929,16 @@ mod network_probe_tests {
     /// `Some(stdout)` is the container's output, `None` panics the probe.
     struct ScriptedProbe(Mutex<std::collections::VecDeque<Option<&'static str>>>);
     impl Exec for ScriptedProbe {
-        fn run(&self, program: &str, _: &[&str]) -> std::io::Result<Output> {
-            assert_eq!(program, "timeout", "only the probe container runs");
+        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<Output> {
+            assert_eq!(program, "timeout", "only the probe and its host check run");
+            // A failed probe also asks whether the host reaches the target.
+            // That is not a probe, so it takes no scripted outcome.
+            if args.get(1) == Some(&"bash") {
+                return Ok(Output {
+                    success: true,
+                    stdout: String::new(),
+                });
+            }
             let next = self
                 .0
                 .lock()
@@ -2106,6 +2123,24 @@ mod fouled_slot_tests {
     }
 
     #[tokio::test]
+    async fn slot_cleanup_confirms_removal_only_after_successful_docker_listing() {
+        let work = tempfile::tempdir().unwrap();
+        let mut drone = drone(work.path(), false);
+        let exec = Arc::new(cleanup::testing::FakeExec::default());
+        drone.exec = Arc::clone(&exec) as Arc<dyn Exec>;
+        let id = "0123456789ab";
+        let ctx = drone.claim(id, Class::Heavy, false).unwrap();
+        std::fs::create_dir_all(slot_dir(work.path(), 0)).unwrap();
+        assert!(cleanup_slot(&ctx, id).await);
+        assert!(!slot_dir(work.path(), 0).exists());
+        exec.fail(&format!(
+            "{} ps -aq --filter label=borg.lease={id}",
+            ctx.cfg.docker_bin
+        ));
+        assert!(!cleanup_slot(&ctx, id).await);
+    }
+
+    #[tokio::test]
     async fn a_lease_cleanup_fouls_the_slot_and_leaves_root_removal_to_the_retry() {
         // A unit's result is reported after its cleanup, and the queen
         // fails a unit whose result is overdue: no container in the cleanup.
@@ -2116,7 +2151,7 @@ mod fouled_slot_tests {
         drone.slots.foul(1);
         let ctx = drone.claim("0123456789ab", Class::Heavy, false).unwrap();
         assert_eq!(ctx.slot.index(), 0);
-        cleanup_slot(&ctx, "0123456789ab").await;
+        assert!(!cleanup_slot(&ctx, "0123456789ab").await);
         assert!(host.runs().is_empty(), "no container in a lease's cleanup");
         assert!(slot_dir(work.path(), 1).exists());
         drop(ctx);

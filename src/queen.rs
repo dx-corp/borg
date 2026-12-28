@@ -120,6 +120,8 @@ pub struct Snapshot {
 /// What the fleet watch remembers between passes.
 #[derive(Debug, Default)]
 struct FleetWatch {
+    /// First, owned results confirming cleanup since this tick began.
+    cleaned: HashSet<String>,
     /// Fresh drones at the previous pass; `None` before the first.
     prev_fresh: Option<BTreeSet<String>>,
     starved_since: BTreeMap<Class, i64>,
@@ -631,6 +633,29 @@ impl Queen {
         Ok(())
     }
 
+    pub(crate) fn record_cleanup(&self, id: &str) {
+        self.watch
+            .lock()
+            .expect("fleet watch lock")
+            .cleaned
+            .insert(id.to_owned());
+    }
+
+    async fn refresh_for_placement(&self, active: &mut Vec<LeaseRow>) -> Result<(), StoreError> {
+        let cleaned = std::mem::take(&mut self.watch.lock().expect("fleet watch lock").cleaned);
+        let mut current = self.store.active_leases().await?;
+        // A queen-only end, missing row or old drone is not cleanup evidence.
+        // Fresh rows win, including new leases and standby promotions.
+        let live: HashSet<_> = current.iter().map(|l| l.id.as_str()).collect();
+        active.retain(|l| !live.contains(l.id.as_str()) && !cleaned.contains(&l.id));
+        if !active.is_empty() {
+            current.append(active);
+            current.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        }
+        *active = current;
+        Ok(())
+    }
+
     /// One reconciliation pass.
     pub async fn tick(&self, now: OffsetDateTime) -> Result<(), QueenError> {
         let epoch = self.leadership_epoch();
@@ -666,6 +691,7 @@ impl Queen {
         let statics = static_runners(&runners, &prefix);
         let static_offline = {
             let mut w = self.watch.lock().expect("fleet watch lock");
+            w.cleaned.clear();
             offline_static_runners(&runners, &prefix, now_ts, &mut w.offline_since)
         };
         let mut active = self.reconcile(&ours, now_ts, epoch).await?;
@@ -832,7 +858,7 @@ impl Queen {
                 &drones,
                 &mut pinned_groups,
             )
-            .await;
+            .await?;
         if let Err(e) = self.advance_units(now_ts, &fresh_names).await {
             tracing::warn!("unit pass failed: {e}");
         }
