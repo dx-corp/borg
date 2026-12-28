@@ -152,6 +152,27 @@ async fn oversized_posts_are_refused() {
 }
 
 #[tokio::test]
+async fn a_post_far_past_the_limit_is_never_kept() {
+    let mut r = Rig::new().await;
+    let sent =
+        r.h.http
+            .post(format!("{}/v1/board/posts", r.h.url))
+            .bearer_auth(&r.a)
+            .json(&json!({"kind": "note", "text": "x".repeat(4 * 1024 * 1024)}))
+            .send()
+            .await;
+    // The queen may close the connection before the sender finishes, so the
+    // sender sees either the refusal or a broken connection. Never a success.
+    if let Ok(answer) = sent {
+        assert_eq!(answer.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    r.h.http = reqwest::Client::new();
+    let (status, all) = r.post(&r.a, "/v1/board/about", &json!({"all": true})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(all["posts"], json!([]));
+}
+
+#[tokio::test]
 async fn a_lane_is_told_that_another_tests_the_same_code_and_what_main_fails() {
     let r = Rig::new().await;
     let (first, alone) = r
