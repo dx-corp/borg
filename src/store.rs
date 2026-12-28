@@ -635,6 +635,8 @@ pub struct LeaseResult {
     pub duration_secs: u64,
     /// The runner's existing per-lease memory peak, MiB.
     pub peak_rss_mib: Option<u64>,
+    /// The part of that peak the kernel could not simply drop, MiB.
+    pub peak_held_mib: Option<u64>,
     /// Sampled allocation in the lease's work directories, MiB.
     pub peak_work_disk_mib: Option<u64>,
     /// Sampled allocation in the lease slot's retained caches, MiB.
@@ -1322,6 +1324,9 @@ impl Store {
             "ALTER TABLE leases ADD COLUMN job_workflow TEXT",
             "ALTER TABLE leases ADD COLUMN job_name TEXT",
             "ALTER TABLE github_job_queue ADD COLUMN run_id INTEGER",
+            // The job's peak outside the droppable page cache; NULL from a
+            // drone that does not report it.
+            "ALTER TABLE leases ADD COLUMN peak_held_mib INTEGER",
         ] {
             // sqlx-runtime-query: DDL is selected from a runtime migration list, not a query macro literal
             if let Err(e) = sqlx::query(ddl).execute(&mut *tx).await
@@ -2655,8 +2660,8 @@ impl Store {
                finished_at = CASE WHEN state = 'done' THEN COALESCE(finished_at, ?1) ELSE ?1 END,
                jit_config = NULL, exit_code = ?2, duration_secs = ?3, peak_rss_mib = ?4,
                peak_work_disk_mib = ?5, peak_cache_slot_disk_mib = ?6, outcome = ?7,
-               oom_killed = ?8, oom_killed_reported = ?9
-             WHERE id = ?10 AND (state IN ('standby', 'pending', 'running', 'expired')
+               oom_killed = ?8, oom_killed_reported = ?9, peak_held_mib = ?10
+             WHERE id = ?11 AND (state IN ('standby', 'pending', 'running', 'expired')
                OR (state = 'done' AND exit_code IS NULL))",
         )
         .bind(now)
@@ -2680,6 +2685,11 @@ impl Store {
         .bind(result.outcome.as_str())
         .bind(result.oom_killed)
         .bind(result.oom_killed_reported)
+        .bind(
+            result
+                .peak_held_mib
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+        )
         .bind(id)
         .execute(&self.pool)
         .await?

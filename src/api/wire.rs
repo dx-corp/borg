@@ -54,6 +54,9 @@ pub struct ResultRequest {
     pub duration_secs: u64,
     #[serde(default)]
     pub peak_rss_mib: Option<u64>,
+    /// Peak memory outside the droppable page cache; older drones send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_held_mib: Option<u64>,
     /// Allocated space in this lease's private runner work directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_work_disk_mib: Option<u64>,

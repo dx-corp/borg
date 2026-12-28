@@ -61,6 +61,7 @@ async fn ran_at(h: &Harness, workflow: Option<u64>, job: &str, n: u64, peak_mib:
             exit_code: 0,
             duration_secs: 300,
             peak_rss_mib: Some(peak_mib),
+            peak_held_mib: None,
             peak_work_disk_mib: None,
             peak_cache_slot_disk_mib: None,
             outcome: JobOutcome::Success,
@@ -557,7 +558,7 @@ async fn a_finished_lease_teaches_the_job_of_its_runs_workflow() {
             .http
             .post(format!("{}/v1/leases/{id}/result", h.url))
             .bearer_auth(&token)
-            .json(&json!({"exit_code": 0, "duration_secs": 60, "peak_rss_mib": 3000}))
+            .json(&json!({"exit_code": 0, "duration_secs": 60, "peak_rss_mib": 3000, "peak_held_mib": 1200}))
             .send()
             .await
             .unwrap();
@@ -574,6 +575,7 @@ async fn a_finished_lease_teaches_the_job_of_its_runs_workflow() {
         assert_eq!(build.workflow_id, Some(WORKFLOW + 1));
         assert_eq!(build.workflow.as_deref(), Some("CI"));
         assert_eq!(build.peak_rss_mib, Some(3000));
+        assert_eq!(build.peak_held_mib, Some(1200));
     }
 }
 

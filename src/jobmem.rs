@@ -52,6 +52,14 @@
 //! (`lease_memory`) and which drones may host the job: a drone hosts a class
 //! only if its budget fits the class size, whatever the queued jobs need.
 //!
+//! A lease's peak is read two ways. `peak_rss_mib` counts the active page
+//! cache, which grows to whatever limit the lease has: a job given more room
+//! caches more, is learned as needing more, and is given more again. On
+//! 2026-12-28 the PR test shards reserved 36 to 64 GiB this way, and few
+//! drones could host one. `peak_held_mib` leaves that cache out. The first
+//! lease to report it stops the older readings raising the job above its
+//! class size; once `min_samples` do, only those teach the job.
+//!
 //! `enabled = false` restores class-sized reservations. `dry_run = true`
 //! learns and reports ([`JobMemoryView`]) without changing a reservation.
 
@@ -205,8 +213,12 @@ pub struct JobSample {
     pub workflow: Option<String>,
     pub job_name: Option<String>,
     pub class: Class,
-    /// The most memory the job held, MiB; `None` when not measured.
+    /// The most memory the job used, with the active page cache, MiB; `None`
+    /// when not measured.
     pub peak_rss_mib: Option<u64>,
+    /// The most it held outside the droppable page cache, MiB; `None` from a
+    /// drone that does not report it, or a lease without a cgroup.
+    pub peak_held_mib: Option<u64>,
     pub oom_killed: bool,
     /// What the lease reserved when it ended, if not its class size.
     pub reserve_mib: Option<u64>,
@@ -215,6 +227,11 @@ pub struct JobSample {
 }
 
 impl JobSample {
+    /// The job's peak, MiB: without the droppable page cache where known.
+    fn peak_mib(&self) -> Option<u64> {
+        self.peak_held_mib.or(self.peak_rss_mib)
+    }
+
     /// The job this lease ran; `None` for a lease recorded without its
     /// workflow, which is evidence for no job.
     pub fn key(&self) -> Option<JobKey> {
@@ -330,6 +347,8 @@ pub fn build_job_memory(
 ) -> JobMemoryProfiles {
     struct Acc {
         peaks: Vec<u64>,
+        /// The peaks outside the droppable page cache, where reported.
+        held: Vec<u64>,
         /// Of `peaks`, those that may raise the job above its class size,
         /// where some may not ([`summed_rss`]).
         unsummed: Vec<u64>,
@@ -368,7 +387,7 @@ pub fn build_job_memory(
                 .saturating_add(class_mem.saturating_mul(secs));
             u.used_mib_secs = u
                 .used_mib_secs
-                .saturating_add(sample.peak_rss_mib.unwrap_or(0).saturating_mul(secs));
+                .saturating_add(sample.peak_mib().unwrap_or(0).saturating_mul(secs));
         }
         // Without its workflow a lease cannot be told from another
         // workflow's job of the same name: it is evidence for neither. Its
@@ -390,6 +409,7 @@ pub fn build_job_memory(
         let summed = summed_rss(&key, sample);
         let acc = by.entry(key).or_insert(Acc {
             peaks: Vec::new(),
+            held: Vec::new(),
             unsummed: Vec::new(),
             summed: false,
             oom_kills: 0,
@@ -404,6 +424,7 @@ pub fn build_job_memory(
         {
             acc.workflow = Some((sample.finished_at, name.clone()));
         }
+        acc.held.extend(sample.peak_held_mib);
         if let Some(peak) = sample.peak_rss_mib {
             acc.peaks.push(peak);
             if summed {
@@ -414,13 +435,17 @@ pub fn build_job_memory(
         }
         if sample.oom_killed {
             acc.oom_kills += 1;
-            let need = scaled(sample.peak_rss_mib.unwrap_or(0), s.oom_factor_pct).max(class_mem);
+            let need = scaled(sample.peak_mib().unwrap_or(0), s.oom_factor_pct).max(class_mem);
             acc.oom_need = acc.oom_need.max(need);
         }
     }
     let min = usize::try_from(s.min_samples).unwrap_or(usize::MAX);
     let mut jobs = BTreeMap::new();
     for (key, mut acc) in by {
+        if acc.held.len() >= min.max(1) {
+            acc.peaks = std::mem::take(&mut acc.held);
+            acc.summed = false;
+        }
         acc.peaks.sort_unstable();
         let peak_max = acc.peaks.last().copied().unwrap_or(0);
         let learn = |peaks: &[u64]| {
@@ -436,6 +461,16 @@ pub fn build_job_memory(
         let reserve = match (learned, acc.oom_kills > 0) {
             (None, false) => continue,
             (learned, _) => learned.unwrap_or(0).max(acc.oom_need).max(peak_max),
+        };
+        // From the first reading without cache, the older ones cannot raise
+        // the job above its class size: what it was seen to hold can.
+        let reserve = match acc.held.iter().max() {
+            Some(&held) => reserve.min(
+                scaled(held, s.margin_pct)
+                    .max(acc.oom_need)
+                    .max(classes.spec(key.class).mem_mib),
+            ),
+            None => reserve,
         };
         // Above its class size only on later readings or an OOM kill.
         let reserve = if acc.summed {
@@ -848,6 +883,7 @@ mod tests {
             job_name: Some(job.into()),
             class,
             peak_rss_mib: Some(peak),
+            peak_held_mib: None,
             oom_killed: false,
             reserve_mib: None,
             duration_secs: 100,
@@ -869,6 +905,50 @@ mod tests {
             &JobMemorySettings::default(),
             1_000,
         )
+    }
+
+    #[test]
+    fn page_cache_stops_teaching_a_job_once_its_runs_report_without_it() {
+        let shard = "merge-gate-tests (rest-1-of-4)";
+        let class = Class::Heavy;
+        // Every run fills its limit with cache and holds a few GiB.
+        let cached = |n: usize| vec![sample(shard, class, 37_447); n];
+        let held = |n: usize, peak| {
+            vec![
+                JobSample {
+                    peak_held_mib: Some(peak),
+                    ..sample(shard, class, 37_447)
+                };
+                n
+            ]
+        };
+        let reserve = |samples: &[JobSample]| learn(samples).reserve_for(job(shard, class));
+        let inflated = reserve(&cached(12));
+        assert_eq!(inflated, Some(rounded(scaled(37_447, 125))));
+        // One reading brings the job back to its class size, or to what it
+        // was seen to hold where that is more.
+        let class_mem = Classes::default().spec(class).mem_mib;
+        assert_eq!(
+            reserve(&[cached(12), held(1, 6_000)].concat()),
+            Some(rounded(class_mem))
+        );
+        let above = [cached(12), held(1, class_mem)].concat();
+        assert_eq!(reserve(&above), Some(rounded(scaled(class_mem, 125))));
+        // The fifth replaces the twelve inflated ones.
+        assert_eq!(
+            reserve(&[cached(12), held(5, 6_000)].concat()),
+            Some(rounded(7_500))
+        );
+        // One larger run still sets the floor.
+        let mixed = [cached(12), held(40, 6_000), held(1, 14_000)].concat();
+        assert_eq!(reserve(&mixed), Some(rounded(14_000)));
+        // A kill keeps the class size, or twice what the run held.
+        let mut killed = [cached(12), held(5, 6_000)].concat();
+        killed.push(JobSample {
+            oom_killed: true,
+            ..held(1, 15_000).remove(0)
+        });
+        assert_eq!(reserve(&killed), Some(rounded(30_000)));
     }
 
     #[test]

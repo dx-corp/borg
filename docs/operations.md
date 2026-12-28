@@ -2739,8 +2739,12 @@ budget, so an owner can say "this PC gives at most 8 vCPUs and 24 GiB".
    to its home (`~/.netrc`, `~/.docker/config.json`, `~/.kube`, `~/.config/gh`,
    gcloud or git credential files) is deleted with the lease directory, so it
    never reaches a later job or a concurrent lease's `HOME`.
-5. The exit code, duration and peak RSS of the runner's process group (Linux)
-   are reported to the queen.
+5. The exit code, duration and peak memory of the job are reported to the
+   queen. A lease with a cgroup reports two peaks: `peak_rss_mib`, its working
+   set, which counts the active page cache, and `peak_held_mib`, which leaves
+   out cached files no process maps. The first lease to report the second
+   brings its job back to the class size, or to what it held where that is
+   more; `job_memory.min_samples` of them size the job by it alone.
 
 ### Host caches
 

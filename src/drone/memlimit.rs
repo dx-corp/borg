@@ -406,11 +406,9 @@ impl LeaseCgroup {
         self.oom_score_adj
     }
 
-    /// The memory the lease (its processes and any containers under it)
-    /// holds that the kernel cannot simply drop: `memory.current` less the
-    /// inactive page cache, the "working set" `docker stats` reports.
-    pub fn working_set_bytes(&self) -> Option<u64> {
-        working_set(&self.dir)
+    /// What the lease (its processes and any containers under it) uses now.
+    pub fn memory_use(&self) -> Option<MemoryUse> {
+        memory_use(&self.dir)
     }
 
     /// Whether the kernel OOM-killed a process of this lease.
@@ -443,22 +441,48 @@ impl LeaseCgroup {
     }
 }
 
-/// `memory.current` less `inactive_file` from `memory.stat` in `dir`.
-pub(crate) fn working_set(dir: &Path) -> Option<u64> {
+/// A cgroup's memory, read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// `memory.current` less the inactive page cache, the "working set"
+    /// `docker stats` reports. It still counts the active page cache, which
+    /// grows until the cgroup reaches its limit: a build that reads its
+    /// target directory twice looks as large as whatever it was allowed.
+    pub working_set_bytes: u64,
+    /// The working set less the rest of the page cache, except files mapped
+    /// now (running binaries, a linker's inputs). This is what the job needs
+    /// room for; the kernel drops the other cached files when asked.
+    pub held_bytes: u64,
+}
+
+/// `memory.current` and `memory.stat` of the cgroup `dir`. Nothing when either
+/// cannot be read: without the breakdown the whole page cache would count as
+/// the job's (a shard holding 4 GiB read as 26 while its cgroup went away).
+pub(crate) fn memory_use(dir: &Path) -> Option<MemoryUse> {
     let current: u64 = fs::read_to_string(dir.join("memory.current"))
         .ok()?
         .trim()
         .parse()
         .ok()?;
-    let inactive = fs::read_to_string(dir.join("memory.stat"))
-        .ok()
-        .and_then(|stat| {
-            stat.lines()
-                .find_map(|l| l.strip_prefix("inactive_file "))
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        })
-        .unwrap_or(0);
-    Some(current.saturating_sub(inactive))
+    let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
+    if stat.trim().is_empty() {
+        return None;
+    }
+    let field = |name: &str| {
+        stat.lines()
+            .filter_map(|l| l.split_once(' '))
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let (active, inactive) = (field("active_file"), field("inactive_file"));
+    // `file_mapped` also counts mapped shared memory, which is on neither
+    // file list, so it can exceed them.
+    let unmapped = (active + inactive).saturating_sub(field("file_mapped"));
+    Some(MemoryUse {
+        working_set_bytes: current.saturating_sub(inactive),
+        held_bytes: current.saturating_sub(unmapped),
+    })
 }
 
 /// Remove the cgroup directory `dir` after its child cgroups (cgroupfs
@@ -669,15 +693,27 @@ mod tests {
             lease.rel_path(),
             "/system.slice/borg-drone.service/lease-l1"
         );
-        // The working set leaves out the inactive page cache.
-        assert_eq!(lease.working_set_bytes(), None);
+        // The working set leaves out the inactive page cache; what the job
+        // holds leaves out every cached file no process maps.
+        assert_eq!(lease.memory_use(), None);
         fs::write(lease.dir().join("memory.current"), "5000\n").unwrap();
+        assert_eq!(lease.memory_use(), None, "no breakdown, no reading");
+        fs::write(lease.dir().join("memory.stat"), "").unwrap();
+        assert_eq!(lease.memory_use(), None);
         fs::write(
             lease.dir().join("memory.stat"),
-            "anon 3000\nactive_file 800\ninactive_file 1200\n",
+            "anon 3000\nfile_mapped 300\nactive_file 800\ninactive_file 1200\n",
         )
         .unwrap();
-        assert_eq!(lease.working_set_bytes(), Some(3800));
+        let used = lease.memory_use().unwrap();
+        assert_eq!((used.working_set_bytes, used.held_bytes), (3800, 3300));
+        // Mapped shared memory can exceed the file lists.
+        fs::write(
+            lease.dir().join("memory.stat"),
+            "file_mapped 900\nactive_file 100\ninactive_file 200\n",
+        )
+        .unwrap();
+        assert_eq!(lease.memory_use().unwrap().held_bytes, 5000);
     }
 
     #[test]
