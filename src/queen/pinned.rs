@@ -1715,24 +1715,28 @@ mod tests {
         // A 32g runner minted on an earlier tick and not yet running holds 32
         // GiB, not medium's 10: of 69 GiB, 37 are left, room for one more.
         let job32 = |id| job(id, &["borg-ci-medium-pr", "borg-disk-32g"]);
-        // Running: its writes are in the reading already, so both new jobs
-        // fit in 69 GiB.
         // Memory and vCPU for four medium leases, so disk is what binds.
         let mut big = drone("big", 69);
         big.mem_mib = 48 * 1024;
         big.vcpu = 16;
+        let placed = |lease| placed_with(&[job32(1), job32(2)], vec![big.clone()], vec![lease]);
         let held = |state| {
-            placed_with(
-                &[job32(1), job32(2)],
-                vec![big.clone()],
-                vec![active(
-                    "big",
-                    &["borg-ci-medium-pr", "borg-disk-32g"],
-                    state,
-                )],
-            )
+            placed(active(
+                "big",
+                &["borg-ci-medium-pr", "borg-disk-32g"],
+                state,
+            ))
         };
-        assert_eq!(held(LeaseState::Running).len(), 2);
+        // Running: what it wrote is in the reading already. Once it wrote all
+        // 32 GiB, both new jobs fit in 69; before it wrote any, only one does.
+        let mut written = active(
+            "big",
+            &["borg-ci-medium-pr", "borg-disk-32g"],
+            LeaseState::Running,
+        );
+        written.disk_mib = Some(0);
+        assert_eq!(placed(written).len(), 2);
+        assert_eq!(held(LeaseState::Running).len(), 1);
         // Pending (an earlier tick's grant, read back from its labels): it
         // still holds 32 GiB, so only one more fits.
         assert_eq!(held(LeaseState::Held).len(), 1);

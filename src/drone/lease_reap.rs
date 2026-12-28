@@ -93,8 +93,7 @@ mod linux {
         }
         // A procfs mounted for another PID namespace can present PIDs that
         // this process cannot safely interpret. Never substitute fake roots.
-        if fs::read_link("/proc/self")? != std::path::PathBuf::from(std::process::id().to_string())
-        {
+        if fs::read_link("/proc/self")? != std::path::Path::new(&std::process::id().to_string()) {
             return Err(io::Error::other("procfs PID namespace mismatch"));
         }
         let self_pid = rustix::process::getpid();
@@ -187,6 +186,19 @@ mod linux {
             let mut replacement = child(&format!("{mark}-adjacent"));
             assert_eq!(signal_marked_handle(handle), Err(rustix::io::Errno::SRCH));
             assert!(replacement.0.try_wait().unwrap().is_none());
+        }
+
+        #[test]
+        fn reap_kills_only_its_own_mark_and_repeats_safely() {
+            let dir = tempfile::tempdir().unwrap();
+            let mark = format!("test:{}", dir.path().display());
+            let mut marked = child(&mark);
+            let mut other = child(&format!("{mark}-adjacent"));
+            // A later scan in the same call can still see the exiting process.
+            assert!(reap(&mark).unwrap() >= 1);
+            assert!(!marked.0.wait().unwrap().success());
+            assert!(other.0.try_wait().unwrap().is_none());
+            assert_eq!(reap(&mark).unwrap(), 0);
         }
     }
 }

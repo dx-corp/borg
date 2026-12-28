@@ -88,6 +88,7 @@ impl Rig {
             created_at: 0,
             expires_at: 0,
             reserve_mib: None,
+            work_disk_mib: None,
         };
         let t = JobTelemetry {
             job_name: "job".into(),
@@ -281,6 +282,7 @@ async fn a_rollout_gives_the_canary_its_full_update_window_after_the_lease_drain
             created_at: r.base,
             expires_at: r.base + 900,
             reserve_mib: None,
+            work_disk_mib: None,
         })
         .await
         .unwrap();
@@ -314,6 +316,7 @@ async fn a_rollout_gives_the_canary_its_full_update_window_after_the_lease_drain
             created_at: r.base + 302,
             expires_at: r.base + 900,
             reserve_mib: None,
+            work_disk_mib: None,
         })
         .await
         .unwrap();
@@ -650,6 +653,7 @@ async fn a_told_drone_still_busy_after_the_drain_timeout_is_granted_nothing_new(
         created_at: at,
         expires_at: at + 900,
         reserve_mib: None,
+        work_disk_mib: None,
     };
     let mut running = lease("busy", "l1", LeaseStatus::Running, None, r.base);
     running.runner_name = runner.into();
