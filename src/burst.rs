@@ -2290,11 +2290,24 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             {
                 let at = (day_end - 86_400, now);
                 let own_rate = count_f64(pool_live[i]) * p.hourly_cost_usd;
+                // `planned_rate` runs every live drone for the whole span, but
+                // the cloud ends a retiring one sooner: take that part back.
+                let span = pacing.span(at);
+                let past_end: f64 = live_vms
+                    .iter()
+                    .filter(|v| now - v.created_at >= max_run - down.retire_margin_secs)
+                    .map(|v| {
+                        let left =
+                            f64::from(u32::try_from(v.created_at + max_run - now).unwrap_or(0))
+                                / HOUR;
+                        cost(&v.drone) * (span - left).max(0.0)
+                    })
+                    .sum();
                 let paced = |n: usize| {
                     let new = count_f64(n) * p.hourly_cost_usd;
                     let own = pool_spent[i] + (own_rate + new) * to_day_end;
                     own <= p.reserve_usd_per_day
-                        || pacing.covers(line, spent_usd.day, planned_rate + new, at)
+                        || pacing.covers(line, spent_usd.day - past_end, planned_rate + new, at)
                 };
                 while n > 0 && !paced(n) {
                     n -= 1;

@@ -93,6 +93,35 @@ fn the_whole_line_is_released_before_the_day_ends() {
     assert_eq!((creates(&p), p.pools[0].outcome), (0, "over_budget"));
 }
 
+/// 2026-12-28: heavy main jobs queued while drones in retirement quarantine
+/// were charged for the whole four hours, beside their own replacements.
+#[test]
+fn a_retiring_drone_is_covered_only_until_the_cloud_ends_it() {
+    let c = paced();
+    let now = T0 - T0.rem_euclid(DAY) + 10 * 3600;
+    // Half an hour before its maximum run time, finishing a job. It has spent
+    // 10 USD today, and 22 are out by 14:00.
+    let plan = |earlier_hours: i64| {
+        let start = now - (c.gce.max_run_secs - 1800);
+        let mut old = vm("gcp-burst-old", "us-central1-a", start);
+        old.enrolled_at = Some(start);
+        let mut past = vm("gcp-burst-past", "us-central1-a", now - 10 * 3600);
+        past.enrolled_at = Some(now - 10 * 3600);
+        past.ended_at = Some(now - (10 - earlier_hours) * 3600);
+        let drones = [drone("gcp-burst-old", true, 1)];
+        let need = [unmet(Class::Heavy, Scope::Pr, 60)];
+        let mut st = BurstState::default();
+        st.demand_since.insert("shared".to_owned(), now - 3600);
+        run(&c, &mut st, now, &need, &drones, &[old, past])
+    };
+    // 16 spent, half an hour of the old drone and four hours of the new one.
+    let p = plan(6);
+    assert_eq!(creates(&p), 1, "{}", p.pools[0].reason);
+    // The old drone's remaining half hour still counts: 18 and 4.5 do not fit.
+    let p = plan(8);
+    assert_eq!(p.pools[0].outcome, "paced", "{}", p.pools[0].reason);
+}
+
 #[test]
 fn pacing_values_are_checked() {
     let with = |front: f64, cover: f64| {
