@@ -134,6 +134,8 @@ impl Container {
     /// * a CI postgres from `.github/actions/postgres-bootstrap`: named
     ///   `ci-postgres-*` with its `ci.postgres.owner` label.
     ///
+    /// `--rm`, fsync=off and a SQLx cache-like name are not CI ownership
+    /// proof: a person may run or reuse such databases indefinitely.
     /// Both have a post-job cleanup that a cancelled or crashed job skips;
     /// on 2026-11-01 internal-runner-burst-01 ran six such postgres
     /// containers, 1-3 days old.
@@ -1090,20 +1092,53 @@ mod tests {
             "Config": {"Labels": {"maintainer": "NGINX"}},
             "HostConfig": {"NetworkMode": "bridge"}
         });
-        x.on("docker ps -aq --no-trunc", "cng\ncpg");
+        // A hand-started ephemeral database and a reused developer SQLx
+        // database have the same metadata as these supposed CI leftovers.
+        // Neither --rm, fsync=off nor a hash-like name proves ownership.
+        let fast = |id: &str, name: &str, auto_remove: bool| {
+            json!({
+                "Id": id, "Name": name, "Image": "sha256:pg",
+                "Created": "2026-10-29T05:00:00Z",
+                "State": {"Status": "running", "StartedAt": "2026-10-29T05:02:00Z",
+                          "FinishedAt": "0001-01-01T00:00:00Z"},
+                "Config": {"Labels": {}, "Cmd": ["postgres", "-c", "fsync=off"]},
+                "HostConfig": {"NetworkMode": "bridge", "AutoRemove": auto_remove}
+            })
+        };
+        let hand = fast("hand", "/goofy_burnell", true);
+        let warm = fast("warm", "/mono-sqlx-d37ad7f3615d", false);
+        let mut active = leaked.clone();
+        active["Id"] = json!("active");
+        active["Name"] = json!("/ci-postgres-4-units");
+        active["Config"]["Labels"]["borg.lease"] = json!("0123456789ab");
+        x.on("docker ps -aq --no-trunc", "cng\ncpg\nhand\nwarm\nactive");
         x.on(
-            "docker container inspect cng cpg",
-            &json!([nginx, leaked.clone()]).to_string(),
+            "docker container inspect active cng cpg hand warm",
+            &json!([
+                active.clone(),
+                nginx,
+                leaked.clone(),
+                hand.clone(),
+                warm.clone()
+            ])
+            .to_string(),
         );
         x.on("docker container inspect cpg", &json!([leaked]).to_string());
+        x.on(
+            "docker container inspect active",
+            &json!([active]).to_string(),
+        );
+        x.on("docker container inspect hand", &json!([hand]).to_string());
+        x.on("docker container inspect warm", &json!([warm]).to_string());
         let cli = DockerCli {
             exec: &x,
             docker: "docker",
         };
         let s = ReclaimSettings::default();
-        let held = HashSet::new();
+        let held = HashSet::from(["0123456789ab".to_owned()]);
         let c = run(&cli, &input(&s, &held, 110, 10 << 30), || None, &mut 0).unwrap();
         let calls = x.calls();
+        assert_eq!(c.kept["container of a running lease"], 1);
         assert!(
             calls.contains(&"docker rm -f -v cpg".to_owned()),
             "{calls:?}"
@@ -1117,7 +1152,8 @@ mod tests {
             calls
                 .iter()
                 .filter(|c| c.contains(" rm -f"))
-                .all(|c| c == "docker rm -f -v cpg")
+                .all(|c| c == "docker rm -f -v cpg"),
+            "{calls:?}"
         );
         assert_eq!(c.errors, 0);
     }

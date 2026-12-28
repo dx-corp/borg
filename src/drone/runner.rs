@@ -96,6 +96,9 @@ pub struct RunOutcome {
     pub duration_secs: u64,
     /// Highest sampled job RSS or cgroup working set, MiB.
     pub peak_rss_mib: Option<u64>,
+    /// Highest sampled memory the job held outside the droppable page cache,
+    /// MiB; `None` for a lease without a cgroup.
+    pub peak_held_mib: Option<u64>,
     /// Highest sampled allocation in the lease's `_work`, home and `_diag`.
     pub peak_work_disk_mib: Option<u64>,
     /// Highest sampled allocation in this runner slot's retained cache paths.
@@ -504,6 +507,7 @@ pub(crate) async fn supervise(
     tokio::pin!(deadline);
     let mut sample = tokio::time::interval(RSS_SAMPLE_EVERY);
     let (mut peak_kib, mut timed_out, mut aborted) = (0u64, false, false);
+    let mut peak_held_bytes = 0u64;
     let mut preempted = false;
     let grace = tokio::time::sleep(spec.preempt_grace);
     tokio::pin!(grace);
@@ -537,7 +541,12 @@ pub(crate) async fn supervise(
                 }
             }
             _ = sample.tick() => {
-                let working_set = spec.cgroup.and_then(LeaseCgroup::working_set_bytes);
+                let memory = spec.cgroup.and_then(LeaseCgroup::memory_use);
+                peak_held_bytes = peak_held_bytes.max(memory.map_or(0, |m| m.held_bytes));
+                // A cgroup that cannot be read says nothing this time.
+                let working_set = spec
+                    .cgroup
+                    .map(|_| memory.map_or(0, |m| m.working_set_bytes));
                 let used = used_kib(working_set, || {
                     pgid.and_then(|pgid| group_rss_kib(spec.proc_root, pgid))
                 });
@@ -557,6 +566,7 @@ pub(crate) async fn supervise(
         },
         duration_secs: started.elapsed().as_secs(),
         peak_rss_mib: (peak_kib > 0).then_some(peak_kib / 1024),
+        peak_held_mib: (peak_held_bytes > 0).then_some(peak_held_bytes >> 20),
         peak_work_disk_mib: None,
         peak_cache_slot_disk_mib: None,
         timed_out,

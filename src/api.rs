@@ -821,6 +821,7 @@ async fn lease_result(
         exit_code: req.exit_code,
         duration_secs: req.duration_secs,
         peak_rss_mib: req.peak_rss_mib,
+        peak_held_mib: req.peak_held_mib,
         peak_work_disk_mib: req.peak_work_disk_mib,
         peak_cache_slot_disk_mib: req.peak_cache_slot_disk_mib,
         outcome: JobOutcome::from_result(req.exit_code, req.preempted),

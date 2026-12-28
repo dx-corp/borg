@@ -93,6 +93,46 @@ fn the_whole_line_is_released_before_the_day_ends() {
     assert_eq!((creates(&p), p.pools[0].outcome), (0, "over_budget"));
 }
 
+/// Request age is not proof of termination: provisioning can be delayed,
+/// the VM can restart, and shutdown can take longer. Charge a retiring live
+/// drone for the same full pacing horizon as its replacement.
+#[test]
+fn a_retiring_live_drone_requires_whole_horizon_pacing() {
+    let c = paced();
+    let now = T0 - T0.rem_euclid(DAY) + 10 * 3600;
+    let plan = |earlier_hours: i64, remaining_from_request: i64, ended: bool| {
+        let start = now - (c.gce.max_run_secs - remaining_from_request);
+        let mut old = vm("gcp-burst-old", "us-central1-a", start);
+        old.enrolled_at = Some(start + 600); // Delayed enrollment is not a runtime deadline.
+        old.ended_at = ended.then_some(now);
+        let mut past = vm("gcp-burst-past", "us-central1-a", now - 10 * 3600);
+        past.enrolled_at = Some(now - 10 * 3600);
+        past.ended_at = Some(now - (10 - earlier_hours) * 3600);
+        let drones = if ended {
+            vec![]
+        } else {
+            vec![drone("gcp-burst-old", true, 1)]
+        };
+        let need = [unmet(Class::Heavy, Scope::Pr, 60)];
+        let mut st = BurstState::default();
+        st.demand_since.insert("shared".to_owned(), now - 3600);
+        run(&c, &mut st, now, &need, &drones, &[old, past])
+    };
+    // 16 spent, 22 released by 14:00. Two live drones for four hours
+    // would cost 24. No credit from nearing the modeled request deadline.
+    let p = plan(6, 1800, false);
+    assert_eq!(
+        (creates(&p), p.pools[0].outcome),
+        (0, "paced"),
+        "{}",
+        p.pools[0].reason
+    );
+    // Still permits replacement when the whole horizon fits.
+    assert_eq!(creates(&plan(3, 1800, false)), 1);
+    // A recorded end removes the old VM from modeled live pacing, not its spend.
+    assert_eq!(creates(&plan(6, 1800, true)), 1);
+}
+
 #[test]
 fn pacing_values_are_checked() {
     let with = |front: f64, cover: f64| {

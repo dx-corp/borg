@@ -993,6 +993,8 @@ until=<age>` with `--reserved-space <bytes>` (buildx 0.17+) or `--keep-storage
 | Running CI container | started `ci_container_max_age_secs` ago (24h; not shortened by pressure; 0 = off), and provably made by CI: a GitHub Actions job/service container (`<32 hex>_...` name, the runner's 6-hex instance label, `github_network_*` network) or a CI postgres (`ci-postgres-*` with `ci.postgres.owner`). The only forced removal (`docker rm -f -v`) | anything without that provenance (a hand-started nginx stays forever); a running lease's; label `borg.keep` |
 | Volume | dangling and created `volume_max_age_secs` ago (24h), only if anonymous (64-hex name) or created by a borg lease; `prune_dangling_volumes: false` turns it off | named volumes; a running lease's; label `borg.keep` |
 
+Running databases with only `--rm`, `fsync=off` or a `mono-sqlx-<12 hex>` name stay: those fields do not establish CI ownership or that a consumer has exited. Legacy unlabelled databases require separately established ownership before cleanup.
+
 Under pressure, images and build cache use `regenerable_min_age_secs` (0 by
 default); stopped containers and volumes use `min_age_secs` (6h). In critical
 mode, images and build cache keep using the regenerable age, while stopped
@@ -1044,7 +1046,7 @@ self-update carries the drones with it through the same canary and wave gate.
 A queen self-update during a canary or wave keeps the persisted rollout target
 until it completes or halts, including every wave's observation period. The next
 pass then adopts the current queen build. A rollout whose stage has not moved
-for `soak_secs` plus `supersede_stalled_after_secs` (default 900) is stalled, and the current
+for `soak_secs` plus `supersede_stalled_after_secs` (default 2400) is stalled, and the current
 queen build supersedes it with a fresh canary. The canary stage is timed from the
 start of the rollout, so replacing a canary does not put the newer build off. An
 explicit `rollout_target_version` still overrides the active rollout immediately.
@@ -2737,8 +2739,12 @@ budget, so an owner can say "this PC gives at most 8 vCPUs and 24 GiB".
    to its home (`~/.netrc`, `~/.docker/config.json`, `~/.kube`, `~/.config/gh`,
    gcloud or git credential files) is deleted with the lease directory, so it
    never reaches a later job or a concurrent lease's `HOME`.
-5. The exit code, duration and peak RSS of the runner's process group (Linux)
-   are reported to the queen.
+5. The exit code, duration and peak memory of the job are reported to the
+   queen. A lease with a cgroup reports two peaks: `peak_rss_mib`, its working
+   set, which counts the active page cache, and `peak_held_mib`, which leaves
+   out cached files no process maps. Without the second, no reading raises
+   a job above the heavy class. The first lease to report it brings its job back to the class size, or to what it held where that is
+   more; `job_memory.min_samples` of them size the job by it alone.
 
 ### Host caches
 

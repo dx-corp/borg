@@ -2290,11 +2290,16 @@ pub(super) fn plan(cfg: &BurstSettings, st: &mut BurstState, obs: &Observed<'_>)
             {
                 let at = (day_end - 86_400, now);
                 let own_rate = count_f64(pool_live[i]) * p.hourly_cost_usd;
+                // A retirement point based on request time is not a provider
+                // termination deadline. Charge every modeled live drone for
+                // the entire pacing horizon, including quarantined retirees.
                 let paced = |n: usize| {
                     let new = count_f64(n) * p.hourly_cost_usd;
                     let own = pool_spent[i] + (own_rate + new) * to_day_end;
                     own <= p.reserve_usd_per_day
+                        // formal: begin burst_retirement_pacing/RetirementPacing.Admitted
                         || pacing.covers(line, spent_usd.day, planned_rate + new, at)
+                    // formal: end burst_retirement_pacing/RetirementPacing.Admitted
                 };
                 while n > 0 && !paced(n) {
                     n -= 1;

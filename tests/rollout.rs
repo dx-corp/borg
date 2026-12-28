@@ -841,6 +841,7 @@ async fn the_canary_is_the_drone_whose_job_usually_ends_soonest() {
                 exit_code: 0,
                 duration_secs: secs,
                 peak_rss_mib: Some(500),
+                peak_held_mib: None,
                 peak_work_disk_mib: None,
                 peak_cache_slot_disk_mib: None,
                 outcome: borg::telemetry::JobOutcome::Success,

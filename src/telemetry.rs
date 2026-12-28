@@ -768,7 +768,8 @@ impl Store {
     ) -> Result<Vec<crate::jobmem::JobSample>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT l.class AS class, l.peak_rss_mib AS peak_rss_mib, l.oom_killed AS oom_killed,
+            "SELECT l.class AS class, l.peak_rss_mib AS peak_rss_mib,
+                    l.peak_held_mib AS peak_held_mib, l.oom_killed AS oom_killed,
                     l.reserve_mib AS reserve_mib, l.duration_secs AS duration_secs,
                     l.finished_at AS finished_at, l.job_workflow_id AS workflow_id,
                     l.job_workflow AS workflow,
@@ -795,6 +796,7 @@ impl Store {
                     job_name: r.get("job_name"),
                     class: parse(&r.get::<String, _>("class"))?,
                     peak_rss_mib: r.get::<Option<i64>, _>("peak_rss_mib").map(to_u64),
+                    peak_held_mib: r.get::<Option<i64>, _>("peak_held_mib").map(to_u64),
                     oom_killed: r.get("oom_killed"),
                     reserve_mib: r.get::<Option<i64>, _>("reserve_mib").map(to_u64),
                     duration_secs: r.get::<Option<i64>, _>("duration_secs").map_or(0, to_u64),

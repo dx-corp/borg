@@ -326,6 +326,7 @@ mod tests {
             job_name: Some(job.into()),
             class,
             peak_rss_mib: Some(1000),
+            peak_held_mib: None,
             oom_killed: false,
             reserve_mib: None,
             duration_secs: secs,

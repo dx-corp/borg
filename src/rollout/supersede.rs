@@ -53,7 +53,7 @@ mod tests {
         let s = settings();
         let (mut f, st) = promoted_to_wave();
         set_version(&mut f, &["l2"], NEW, 200);
-        let limit = 140 + 100 + 900 + 1;
+        let limit = 140 + 100 + 2400 + 1;
         let a = advance(limit, &s, OLD, "3.0.0", Some(st), &f, &[], &[]);
         assert_eq!(desired_for(&a.state, "l2"), NEW);
         // A wave tells l2, which holds a job and stays on its build.
@@ -76,7 +76,7 @@ mod tests {
         let (mut f, st) = promoted_to_wave();
         // A wave also updated l2 before the rollout stalled.
         set_version(&mut f, &["l2"], NEW, 200);
-        let limit = 140 + 100 + 900 + 1;
+        let limit = 140 + 100 + 2400 + 1;
         let prev = previous_for("3.0.0", Some(&st), &f).unwrap();
         assert_eq!(prev, OLD);
         let a = advance(limit, &s, &prev, "3.0.0", Some(st), &f, &[], &[]);

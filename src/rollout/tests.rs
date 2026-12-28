@@ -946,11 +946,13 @@ fn a_newer_build_supersedes_only_a_stalled_rollout() {
     let s = settings();
     let (_, st) = promoted_to_wave();
     // The wave started at 140; soak 100 plus the supersede delay.
+    let d = RolloutSettings::default();
     assert_eq!(
-        s.supersede_stalled_after_secs, 900,
-        "15 minutes past the soak"
+        d.soak_secs + d.supersede_stalled_after_secs,
+        45 * 60,
+        "a shorter soak does not let merges restart a rollout sooner"
     );
-    let limit = 140 + 100 + 900;
+    let limit = 140 + 100 + 2400;
     assert_eq!(settled_target("3.0.0".into(), Some(&st), limit, &s), NEW);
     assert_eq!(
         settled_target("3.0.0".into(), Some(&st), limit + 1, &s),

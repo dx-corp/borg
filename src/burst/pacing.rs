@@ -13,6 +13,9 @@
 //! longer instead of all of them until a sudden stop. What is not spent stays
 //! released, and all of it is out by the end of the day.
 //!
+//! Retirement does not reduce the pacing horizon: the request age is not
+//! a provider-confirmed termination deadline.
+//!
 //! Pacing only holds back creates. It never drains a drone that is running;
 //! only the caps in [`super::BudgetSettings`] do that. It applies inside those
 //! caps and cannot raise them. Deploy-only pools are not paced, though what
@@ -55,12 +58,17 @@ impl PacingSettings {
         self.front_share + (1.0 - self.front_share) * day
     }
 
+    /// Hours a create at `now` must cover: `cover_hours`, or what is left of
+    /// the budget day starting at `day`.
+    fn span(&self, (day, now): (i64, i64)) -> f64 {
+        self.cover_hours.min(hours(day + DAY_SECS - now))
+    }
+
     /// Whether `spent` dollars plus drones costing `rate` dollars an hour stay
     /// within what is released of `line`, `cover_hours` from `now` or at the
     /// end of the budget day starting at `day`, whichever is first.
     pub(super) fn covers(&self, line: f64, spent: f64, rate: f64, (day, now): (i64, i64)) -> bool {
-        let left = hours(day + DAY_SECS - now);
-        let span = self.cover_hours.min(left);
+        let span = self.span((day, now));
         let released = self.released(now - day) + (1.0 - self.front_share) * span / 24.0;
         spent + rate * span <= line * released
     }
