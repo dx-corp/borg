@@ -2740,6 +2740,15 @@ fn the_committed_year_end_raise_expires_on_its_own() {
         .expect("light pool");
     assert_eq!(light.reserve_usd_per_day, 40.0, "light gates keep a floor");
     assert_eq!(light.max_drones, 6);
+    let deploy = |s: &BurstSettings| {
+        s.pools()
+            .into_iter()
+            .find(|p| p.name == "deploy")
+            .expect("deploy pool")
+            .max_drones
+    };
+    assert_eq!(deploy(&during), 6);
+    assert_eq!(deploy(&c.at(year_end)), 1);
 
     for now in [year_end, year_end + 1, year_end + 30 * 86_400] {
         let after = c.at(now);
@@ -2748,7 +2757,7 @@ fn the_committed_year_end_raise_expires_on_its_own() {
         assert!(b.temporary_overrides.is_empty(), "at {now}");
         assert_eq!(
             (b.max_estimated_usd_per_day, b.max_estimated_usd_per_month),
-            (Some(140.0), Some(3500.0)),
+            (Some(140.0), Some(700.0)),
             "at {now}"
         );
         assert_eq!(
@@ -2757,8 +2766,44 @@ fn the_committed_year_end_raise_expires_on_its_own() {
         );
         assert_eq!(b.deploy_reserve_usd_per_day, Some(25.0), "at {now}");
         assert_eq!(b.usd_per_day_for(Trust::Shared), Some(115.0), "at {now}");
-        assert_eq!((after.max_drones, shared(&after)), (8, Some(3)), "at {now}");
+        assert_eq!((after.max_drones, shared(&after)), (1, Some(3)), "at {now}");
     }
+}
+
+/// Founder, 2026-12-27: "Keep one publishing machine alive".
+#[cfg(borg_mono)]
+#[test]
+fn after_year_end_the_committed_config_creates_one_deploy_machine_only() {
+    let text = include_str!("../../../../../config/borg/queen.json");
+    let c = crate::config::QueenConfig::from_json(text)
+        .unwrap()
+        .burst
+        .expect("burst settings");
+    let year_end = rfc3339_unix("2027-01-01T08:00:00Z").unwrap();
+    let after = c.at(year_end);
+    let shared_work = [
+        unmet(Class::Heavy, Scope::Main, 90),
+        unmet(Class::Medium, Scope::Pr, 90),
+        unmet(Class::Light, Scope::Pr, 90),
+    ];
+    let p = sustained(&after, &shared_work, &[], &[]);
+    assert!(created(&p).is_empty(), "{:?}", created(&p));
+
+    // The publish jobs ask for the deploy pool by its label.
+    let publishes = [PinnedUnmet {
+        labels: ["gcp-usc1".to_owned()].into(),
+        unmet: unmet(Class::Heavy, Scope::Deploy, 90),
+    }];
+    let p = sustained(&after, &shared_work, &publishes, &[]);
+    assert_eq!(created(&p), [("deploy", "us-central1-a")]);
+
+    let live = [vm("gcp-deploy-a", "us-central1-a", T0 - 3600)];
+    let p = sustained(&after, &shared_work, &publishes, &live);
+    assert!(created(&p).is_empty(), "{:?}", created(&p));
+
+    let end = rfc3339_unix("2027-02-01T08:00:00Z").unwrap();
+    assert_eq!(after.create_refusal(end - 1), None);
+    assert!(after.create_refusal(end).is_some());
 }
 
 fn broken(name: &str, leases: u32) -> ObservedDrone {
