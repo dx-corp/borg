@@ -13,8 +13,8 @@
 //! longer instead of all of them until a sudden stop. What is not spent stays
 //! released, and all of it is out by the end of the day.
 //!
-//! A drone past its retirement point is covered only until the cloud ends it,
-//! so its replacement is not held back as if both ran the whole time.
+//! Retirement does not reduce the pacing horizon: the request age is not
+//! a provider-confirmed termination deadline.
 //!
 //! Pacing only holds back creates. It never drains a drone that is running;
 //! only the caps in [`super::BudgetSettings`] do that. It applies inside those
@@ -60,7 +60,7 @@ impl PacingSettings {
 
     /// Hours a create at `now` must cover: `cover_hours`, or what is left of
     /// the budget day starting at `day`.
-    pub(super) fn span(&self, (day, now): (i64, i64)) -> f64 {
+    fn span(&self, (day, now): (i64, i64)) -> f64 {
         self.cover_hours.min(hours(day + DAY_SECS - now))
     }
 

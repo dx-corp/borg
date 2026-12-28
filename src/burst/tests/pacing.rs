@@ -93,33 +93,44 @@ fn the_whole_line_is_released_before_the_day_ends() {
     assert_eq!((creates(&p), p.pools[0].outcome), (0, "over_budget"));
 }
 
-/// 2026-12-28: heavy main jobs queued while drones in retirement quarantine
-/// were charged for the whole four hours, beside their own replacements.
+/// Request age is not proof of termination: provisioning can be delayed,
+/// the VM can restart, and shutdown can take longer. Charge a retiring live
+/// drone for the same full pacing horizon as its replacement.
 #[test]
-fn a_retiring_drone_is_covered_only_until_the_cloud_ends_it() {
+fn a_retiring_live_drone_requires_whole_horizon_pacing() {
     let c = paced();
     let now = T0 - T0.rem_euclid(DAY) + 10 * 3600;
-    // Half an hour before its maximum run time, finishing a job. It has spent
-    // 10 USD today, and 22 are out by 14:00.
-    let plan = |earlier_hours: i64| {
-        let start = now - (c.gce.max_run_secs - 1800);
+    let plan = |earlier_hours: i64, remaining_from_request: i64, ended: bool| {
+        let start = now - (c.gce.max_run_secs - remaining_from_request);
         let mut old = vm("gcp-burst-old", "us-central1-a", start);
-        old.enrolled_at = Some(start);
+        old.enrolled_at = Some(start + 600); // Delayed enrollment is not a runtime deadline.
+        old.ended_at = ended.then_some(now);
         let mut past = vm("gcp-burst-past", "us-central1-a", now - 10 * 3600);
         past.enrolled_at = Some(now - 10 * 3600);
         past.ended_at = Some(now - (10 - earlier_hours) * 3600);
-        let drones = [drone("gcp-burst-old", true, 1)];
+        let drones = if ended {
+            vec![]
+        } else {
+            vec![drone("gcp-burst-old", true, 1)]
+        };
         let need = [unmet(Class::Heavy, Scope::Pr, 60)];
         let mut st = BurstState::default();
         st.demand_since.insert("shared".to_owned(), now - 3600);
         run(&c, &mut st, now, &need, &drones, &[old, past])
     };
-    // 16 spent, half an hour of the old drone and four hours of the new one.
-    let p = plan(6);
-    assert_eq!(creates(&p), 1, "{}", p.pools[0].reason);
-    // The old drone's remaining half hour still counts: 18 and 4.5 do not fit.
-    let p = plan(8);
-    assert_eq!(p.pools[0].outcome, "paced", "{}", p.pools[0].reason);
+    // 16 spent, 22 released by 14:00. Two live drones for four hours
+    // would cost 24. No credit from nearing the modeled request deadline.
+    let p = plan(6, 1800, false);
+    assert_eq!(
+        (creates(&p), p.pools[0].outcome),
+        (0, "paced"),
+        "{}",
+        p.pools[0].reason
+    );
+    // Still permits replacement when the whole horizon fits.
+    assert_eq!(creates(&plan(3, 1800, false)), 1);
+    // A recorded end removes the old VM from modeled live pacing, not its spend.
+    assert_eq!(creates(&plan(6, 1800, true)), 1);
 }
 
 #[test]
