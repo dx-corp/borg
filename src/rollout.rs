@@ -130,7 +130,10 @@ pub struct RolloutSettings {
     pub waves_pct: Vec<u32>,
     /// Jobs the new-version drones must complete in a wave.
     pub wave_jobs: u32,
-    /// Minimum duration of a wave.
+    /// Minimum duration of a wave. 5 minutes since 2026-12-28 (was 30): three
+    /// soaks were 90 of a rollout's 120 minutes, and a fix waits for the
+    /// rollout in flight as well as its own. `wave_jobs` and every check still
+    /// have to pass.
     pub soak_secs: u64,
     /// How long a told drone has to report the target after its active leases drain.
     pub update_timeout_secs: u64,
@@ -139,7 +142,7 @@ pub struct RolloutSettings {
     pub drain_timeout_secs: u64,
     /// A stage that has not moved for `soak_secs` plus this long is stalled: a
     /// newer queen build then supersedes the rollout in flight, starting a
-    /// fresh canary. 15 minutes since 2026-11-27 (was an hour): a rollout of
+    /// fresh canary. 45 minutes with the soak since 2026-11-27: a rollout of
     /// a queen-only change sat paused behind the light backlog while the
     /// drone-side slot and git fixes waited for it and one more rollout.
     pub supersede_stalled_after_secs: u64,
@@ -156,7 +159,9 @@ pub struct RolloutSettings {
     /// busy drone that can run the class; an idle drone (no active runner
     /// lease or work unit) is still told. `null` turns the pause off.
     pub pause_when_queued_secs: Option<u64>,
-    /// How long into a stage queues may hold telling drones back.
+    /// How long into a stage queues may hold telling drones back. A queue that
+    /// never clears would otherwise add this to every wave;
+    /// `max_unavailable_pct` still limits what one takes out of service.
     pub max_pause_secs: u64,
 }
 
@@ -171,17 +176,17 @@ impl Default for RolloutSettings {
             canary_stuck_secs: 1800,
             waves_pct: vec![25, 50, 100],
             wave_jobs: 10,
-            soak_secs: 1800,
+            soak_secs: 300,
             update_timeout_secs: 900,
             drain_timeout_secs: 900,
-            supersede_stalled_after_secs: 900,
+            supersede_stalled_after_secs: 2400,
             max_host_failure_increase_pm: 20,
             max_success_drop_pm: 50,
             absolute_host_failure_pm: 100,
             min_baseline_jobs: 5,
             max_unavailable_pct: 25,
             pause_when_queued_secs: Some(600),
-            max_pause_secs: 3600,
+            max_pause_secs: 300,
         }
     }
 }
