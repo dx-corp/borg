@@ -191,3 +191,30 @@ fn a_reserve_above_the_floor_is_what_a_new_lease_needs_and_holds() {
         0
     );
 }
+
+#[test]
+fn a_running_lease_keeps_what_its_job_asked_for_and_has_not_written() {
+    // Two heavy jobs asked for 72 GiB each on 150 GiB and have written 40
+    // each: the 70 GiB left is theirs but for 6, under a medium's floor. At
+    // the class's 4 GiB reserve, medium jobs would have joined and filled it.
+    let drone = DroneState {
+        work_free_mib: Some(70 * 1024),
+        disk_reserve_mib: Class::ALL.into_iter().map(|c| (c, 4 * 1024)).collect(),
+        ..disk_bound_main_1()
+    };
+    let running = |left_gib: Option<u64>| ActiveLease {
+        disk_mib: left_gib.map(|gib| gib * 1024),
+        ..lease(
+            "borg-main-1",
+            Class::Heavy,
+            Scope::Main,
+            LeaseState::Running,
+        )
+    };
+    let admits = |left| drone.disk_admits(&vec![running(left); 2], Class::Medium);
+    assert!(!admits(Some(32)));
+    // A drone that does not report writes keeps the class's reserve.
+    assert!(admits(None));
+    // A job that wrote all it asked for still keeps the reserve.
+    assert_eq!(running(Some(0)).disk_hold_on(&drone), 4 * 1024);
+}

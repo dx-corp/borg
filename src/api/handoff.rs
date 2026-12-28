@@ -153,6 +153,7 @@ mod tests {
             created_at: 0,
             expires_at: 0,
             reserve_mib: None,
+            work_disk_mib: None,
         }
     }
 

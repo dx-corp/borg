@@ -88,6 +88,10 @@ pub struct HeartbeatRequest {
     /// Lease ids the drone currently holds; acknowledges their JIT configs.
     #[serde(default)]
     pub active_leases: Vec<String>,
+    /// Work disk each running lease has written so far, MiB; one not listed
+    /// has not been sampled yet. Absent from older drones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_disk_mib: Option<BTreeMap<String, u64>>,
     /// Size and garbage-collection state of the drone's host caches.
     #[serde(default)]
     pub cache_stats: Vec<CacheStat>,
@@ -642,6 +646,11 @@ async fn heartbeat(
     // still what the store records.
     let accepting = accepting && !queen.rollout_cordoned().contains(&drone);
     store.acknowledge(&drone, &req.active_leases).await?;
+    if let Some(written) = &req.work_disk_mib {
+        store
+            .record_work_disk(&drone, &req.active_leases, written)
+            .await?;
+    }
     store
         .promote_standby(
             &drone,

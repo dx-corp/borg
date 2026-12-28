@@ -22,6 +22,7 @@ pub(crate) mod hostview;
 pub mod install;
 pub mod invariants;
 pub mod jobuser;
+pub mod lease_reap;
 pub mod memlimit;
 pub mod pins;
 pub mod reclaim;
@@ -73,6 +74,7 @@ type Preempts = Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>;
 struct HeldGuard {
     held: Held,
     preempts: Preempts,
+    work_disk: runner::WorkDisk,
     /// The drone's unit ids, for a unit.
     units: Option<Held>,
     id: String,
@@ -92,6 +94,9 @@ impl Drop for HeldGuard {
         }
         if let Ok(mut preempts) = self.preempts.lock() {
             preempts.remove(&self.id);
+        }
+        if let Ok(mut work_disk) = self.work_disk.lock() {
+            work_disk.remove(&self.id);
         }
     }
 }
@@ -114,6 +119,8 @@ pub struct Drone {
     /// Standby deploy runners held unstarted.
     standbys: Standbys,
     preempts: Preempts,
+    /// What each running lease has written so far; see [`runner::WorkDisk`].
+    work_disk: runner::WorkDisk,
     abort: tokio::sync::watch::Sender<bool>,
     proc_root: Arc<Path>,
     caches: Arc<Caches>,
@@ -305,6 +312,7 @@ impl Drone {
             units: Held::default(),
             standbys,
             preempts: Preempts::default(),
+            work_disk: runner::WorkDisk::default(),
             abort,
             proc_root: Arc::from(Path::new("/proc")),
         }
@@ -534,6 +542,7 @@ impl Drone {
             accepting,
             takes_leases: Some(self.cfg.accept_leases),
             active_leases: self.lease_ids(),
+            work_disk_mib: self.work_disk.lock().ok().map(|w| w.clone()),
             cache_stats: self.caches.stats(),
             version: Some(
                 self.reported_version
@@ -746,6 +755,7 @@ impl Drone {
         let held = HeldGuard {
             held: Arc::clone(&self.held),
             preempts: Arc::clone(&self.preempts),
+            work_disk: Arc::clone(&self.work_disk),
             units: unit.then(|| Arc::clone(&self.units)),
             id: id.to_owned(),
         };
@@ -1568,6 +1578,7 @@ async fn handle_lease(ctx: LeaseContext, grant: LeaseGrant) {
         cgroup: cgroup.as_ref(),
         oom_score: Some(oom_score),
         docker_host: endpoint.as_ref().map(dockerproxy::LeaseEndpoint::socket),
+        work_disk: Some(&ctx.held.work_disk),
     };
     let host_start = sample_host(&ctx).await;
     let outcome = run_lease(

@@ -152,6 +152,7 @@ mod tests {
                 created_at: 1,
                 expires_at: 100,
                 reserve_mib: None,
+                work_disk_mib: None,
             })
             .await
             .unwrap();

@@ -318,9 +318,9 @@ pub(super) fn split_scope(
 
 /// Hold a drone for each pinned group whose `scope` job has waited
 /// `after_secs` ([`HOLD_AFTER_SECS`] for main, [`DEPLOY_HOLD_AFTER_SECS`] for
-/// deploy) with no runner minted for it. Run after [`place`] and
-/// before class demand: the held drone takes no class this pass (its
-/// `blocked_classes` is every class), so its room is not refilled with other
+/// deploy) with no runner minted for it. Run after
+/// [`place_with_fit_seed`] and before class demand: the held drone takes no
+/// class this pass (its `blocked_classes` is every class), so its room is not refilled with other
 /// work as its leases finish, and the next pinned pass places the job on it
 /// once it fits. Without this, the rust Hawk partition (`cgroup-host-ns`,
 /// `borg-mem-18g`) queued for over three hours on 2026-12-08 behind smaller
@@ -329,8 +329,8 @@ pub(super) fn split_scope(
 /// The drone held is the largest the group's jobs can run on (by memory
 /// budget, then vCPU, then name, so the choice is stable across passes): it
 /// frees the room soonest. A group a pending or held lease already covers,
-/// such as one [`place`] granted this pass, is not held for. Returns the
-/// holds as reservations, for `/status` and unit placement.
+/// such as one [`place_with_fit_seed`] granted this pass, is not held
+/// for. Returns the holds as reservations, for `/status` and unit placement.
 pub(super) fn hold(
     groups: &BTreeMap<PinKey, PinnedGroup>,
     input: &mut AllocatorInput,
@@ -1715,24 +1715,28 @@ mod tests {
         // A 32g runner minted on an earlier tick and not yet running holds 32
         // GiB, not medium's 10: of 69 GiB, 37 are left, room for one more.
         let job32 = |id| job(id, &["borg-ci-medium-pr", "borg-disk-32g"]);
-        // Running: its writes are in the reading already, so both new jobs
-        // fit in 69 GiB.
         // Memory and vCPU for four medium leases, so disk is what binds.
         let mut big = drone("big", 69);
         big.mem_mib = 48 * 1024;
         big.vcpu = 16;
+        let placed = |lease| placed_with(&[job32(1), job32(2)], vec![big.clone()], vec![lease]);
         let held = |state| {
-            placed_with(
-                &[job32(1), job32(2)],
-                vec![big.clone()],
-                vec![active(
-                    "big",
-                    &["borg-ci-medium-pr", "borg-disk-32g"],
-                    state,
-                )],
-            )
+            placed(active(
+                "big",
+                &["borg-ci-medium-pr", "borg-disk-32g"],
+                state,
+            ))
         };
-        assert_eq!(held(LeaseState::Running).len(), 2);
+        // Running: what it wrote is in the reading already. Once it wrote all
+        // 32 GiB, both new jobs fit in 69; before it wrote any, only one does.
+        let mut written = active(
+            "big",
+            &["borg-ci-medium-pr", "borg-disk-32g"],
+            LeaseState::Running,
+        );
+        written.disk_mib = Some(0);
+        assert_eq!(placed(written).len(), 2);
+        assert_eq!(held(LeaseState::Running).len(), 1);
         // Pending (an earlier tick's grant, read back from its labels): it
         // still holds 32 GiB, so only one more fits.
         assert_eq!(held(LeaseState::Held).len(), 1);

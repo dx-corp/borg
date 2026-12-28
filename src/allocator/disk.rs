@@ -52,12 +52,15 @@ impl ActiveLease {
     }
 
     /// The free work disk this lease holds on `drone` now, MiB: what it
-    /// needs to start until it runs, then its class's running reserve. A
-    /// running lease's writes so far are in the free reading; the ones still
-    /// to come are not.
+    /// needs to start until it runs, then what its job may still write: the
+    /// rest of what it asked for, when its drone reports what it has written,
+    /// and never less than its class's running reserve. A running lease's
+    /// writes so far are in the free reading; the ones still to come are not.
     pub(crate) fn disk_hold_on(&self, drone: &DroneState) -> u64 {
         if self.state == LeaseState::Running {
-            drone.disk_reserve(self.class)
+            drone
+                .disk_reserve(self.class)
+                .max(self.disk_mib.unwrap_or(0))
         } else {
             self.disk_need_on(drone)
         }

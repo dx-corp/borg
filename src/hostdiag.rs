@@ -1005,6 +1005,7 @@ mod tests {
             created_at,
             expires_at: created_at + 600,
             reserve_mib: None,
+            work_disk_mib: None,
         }
     }
 

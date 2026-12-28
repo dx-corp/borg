@@ -463,7 +463,8 @@ pub struct ActiveLease {
     pub state: LeaseState,
     /// Free work disk this lease needs to start, MiB, when its job asked for
     /// more than its class needs (`borg-disk-<N>g`). Until it runs it holds
-    /// the larger of the two; see `ActiveLease::disk_need_on`.
+    /// the larger of the two; see `ActiveLease::disk_need_on`. For a running
+    /// lease, the part of it the job has not written yet, when known.
     #[serde(default)]
     pub disk_mib: Option<u64>,
     /// Memory this lease reserves, MiB, when the queen sized it by its job

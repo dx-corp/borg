@@ -709,6 +709,12 @@ enum DroneCommand {
     /// Print the actions-runner this build pins, as the `runner` block of a
     /// release manifest.
     RunnerPins,
+    /// Internal helper: reap detached processes bearing an exact lease mark.
+    #[command(hide = true)]
+    ReapLeaseProcesses {
+        #[arg(long)]
+        mark: String,
+    },
 }
 
 #[derive(Args)]
@@ -1973,6 +1979,10 @@ async fn dispatch(command: Command) -> Result<()> {
             match command {
                 DroneCommand::Run(c) => run_drone(&c.config, c.token_file).await,
                 DroneCommand::Install(a) => install_drone(a),
+                DroneCommand::ReapLeaseProcesses { mark } => {
+                    println!("{}", borg::drone::lease_reap::reap_marked_processes(&mark)?);
+                    Ok(())
+                }
                 DroneCommand::RunnerPins => {
                     let release = update::manifest::RunnerRelease::pinned();
                     println!("{}", serde_json::to_string(&release)?);

@@ -455,6 +455,7 @@ fn split_running<'a>(
                     started_at,
                     preempted: preempted.contains(l.id.as_str()),
                     mem_mib: l.reserve_mib,
+                    disk_mib: as_active(l).disk_mib,
                 });
             }
             None => others.push(as_active(l)),
@@ -1257,6 +1258,7 @@ impl Queen {
                 // job is known; see `size_leases`.
                 reserve_mib: (grant.mem_mib != self.cfg.classes.spec(grant.class).mem_mib)
                     .then_some(grant.mem_mib),
+                work_disk_mib: None,
             };
             let minted_at = OffsetDateTime::now_utc().unix_timestamp();
             if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
@@ -1727,6 +1729,7 @@ impl Queen {
                         created_at: now_ts,
                         expires_at: i64::MAX,
                         reserve_mib: None,
+                        work_disk_mib: None,
                     };
                     let minted_at = OffsetDateTime::now_utc().unix_timestamp();
                     if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
