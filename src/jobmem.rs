@@ -25,8 +25,8 @@
 //! sizes (a cold build against a cached one) must be given room for the
 //! large one, since nothing says in advance which a run will be. A lease
 //! that was OOM-killed says the job needed more than it was seen to use: the
-//! job then reserves at least its class size, and `oom_factor_pct` of the
-//! killed lease's peak.
+//! job then reserves at least its class size, and `oom_factor_pct` of what
+//! the killed lease held (the peak itself where that was not reported).
 //!
 //! GitHub, not the queen, chooses which queued job a new runner takes, so a
 //! reservation is applied in two steps:
@@ -58,7 +58,11 @@
 //! 2026-12-28 the PR test shards reserved 36 to 64 GiB this way, and few
 //! drones could host one. `peak_held_mib` leaves that cache out. The first
 //! lease to report it stops the older readings raising the job above its
-//! class size; once `min_samples` do, only those teach the job.
+//! class size; once `min_samples` do, only those teach the job. Until then
+//! they raise no job above the heavy class. Every heavy runner is minted for
+//! the largest queued job, so one such reading had all of them reserve 42 GiB:
+//! hetzner-ci-1 was booked full while it used 18 of 125 GiB, and the jobs
+//! that would have reported a better reading waited for a runner.
 //!
 //! `enabled = false` restores class-sized reservations. `dry_run = true`
 //! learns and reports ([`JobMemoryView`]) without changing a reservation.
@@ -435,17 +439,38 @@ pub fn build_job_memory(
         }
         if sample.oom_killed {
             acc.oom_kills += 1;
-            let need = scaled(sample.peak_mib().unwrap_or(0), s.oom_factor_pct).max(class_mem);
+            // A peak with cache in it is about the limit the lease was killed
+            // at. Reserving that much gives the next run a limit half as large
+            // again, and a kill there reports what the job held.
+            let need = match sample.peak_held_mib {
+                Some(held) => scaled(held, s.oom_factor_pct),
+                None => sample.peak_mib().unwrap_or(0),
+            }
+            .max(class_mem);
             acc.oom_need = acc.oom_need.max(need);
         }
     }
     let min = usize::try_from(s.min_samples).unwrap_or(usize::MAX);
+    let heavy_mem = classes.spec(Class::Heavy).mem_mib;
     let mut jobs = BTreeMap::new();
     for (key, mut acc) in by {
-        if acc.held.len() >= min.max(1) {
+        // Readings with cache in them cannot raise the job above its class
+        // size once one without it exists, nor above the heavy class before:
+        // what the job was seen to hold can, and so can an OOM kill. With
+        // enough readings without cache only those count, and nothing caps
+        // them.
+        let cap = if acc.held.len() >= min.max(1) {
             acc.peaks = std::mem::take(&mut acc.held);
             acc.summed = false;
-        }
+            u64::MAX
+        } else {
+            let seen = acc
+                .held
+                .iter()
+                .max()
+                .map_or(heavy_mem, |&held| scaled(held, s.margin_pct));
+            seen.max(acc.oom_need).max(classes.spec(key.class).mem_mib)
+        };
         acc.peaks.sort_unstable();
         let peak_max = acc.peaks.last().copied().unwrap_or(0);
         let learn = |peaks: &[u64]| {
@@ -462,16 +487,7 @@ pub fn build_job_memory(
             (None, false) => continue,
             (learned, _) => learned.unwrap_or(0).max(acc.oom_need).max(peak_max),
         };
-        // From the first reading without cache, the older ones cannot raise
-        // the job above its class size: what it was seen to hold can.
-        let reserve = match acc.held.iter().max() {
-            Some(&held) => reserve.min(
-                scaled(held, s.margin_pct)
-                    .max(acc.oom_need)
-                    .max(classes.spec(key.class).mem_mib),
-            ),
-            None => reserve,
-        };
+        let reserve = reserve.min(cap);
         // Above its class size only on later readings or an OOM kill.
         let reserve = if acc.summed {
             acc.unsummed.sort_unstable();
@@ -875,6 +891,7 @@ mod tests {
         }
     }
 
+    /// A run that held `peak`, with no cache in the reading.
     fn sample(job: &str, class: Class, peak: u64) -> JobSample {
         JobSample {
             repo: Some(REPO.into()),
@@ -883,11 +900,19 @@ mod tests {
             job_name: Some(job.into()),
             class,
             peak_rss_mib: Some(peak),
-            peak_held_mib: None,
+            peak_held_mib: Some(peak),
             oom_killed: false,
             reserve_mib: None,
             duration_secs: 100,
             finished_at: 1_000,
+        }
+    }
+
+    /// A run whose drone reported only the peak that counts cache.
+    fn cached_sample(job: &str, class: Class, peak: u64) -> JobSample {
+        JobSample {
+            peak_held_mib: None,
+            ..sample(job, class, peak)
         }
     }
 
@@ -912,7 +937,7 @@ mod tests {
         let shard = "merge-gate-tests (rest-1-of-4)";
         let class = Class::Heavy;
         // Every run fills its limit with cache and holds a few GiB.
-        let cached = |n: usize| vec![sample(shard, class, 37_447); n];
+        let cached = |n: usize| vec![cached_sample(shard, class, 37_447); n];
         let held = |n: usize, peak| {
             vec![
                 JobSample {
@@ -923,11 +948,18 @@ mod tests {
             ]
         };
         let reserve = |samples: &[JobSample]| learn(samples).reserve_for(job(shard, class));
-        let inflated = reserve(&cached(12));
-        assert_eq!(inflated, Some(rounded(scaled(37_447, 125))));
-        // One reading brings the job back to its class size, or to what it
-        // was seen to hold where that is more.
+        // Before any does, they cannot raise it above the heavy class.
         let class_mem = Classes::default().spec(class).mem_mib;
+        assert_eq!(reserve(&cached(12)), Some(rounded(class_mem)));
+        // A kill among them keeps the peak it was killed at, not twice that.
+        let mut old_kill = cached(12);
+        old_kill.push(JobSample {
+            oom_killed: true,
+            ..cached_sample(shard, class, 32_233)
+        });
+        assert_eq!(reserve(&old_kill), Some(rounded(32_233)));
+        // One reading keeps the job at its class size, or at what it was
+        // seen to hold where that is more.
         assert_eq!(
             reserve(&[cached(12), held(1, 6_000)].concat()),
             Some(rounded(class_mem))
@@ -938,6 +970,11 @@ mod tests {
         assert_eq!(
             reserve(&[cached(12), held(5, 6_000)].concat()),
             Some(rounded(7_500))
+        );
+        // A job that really holds more than the heavy class still gets it.
+        assert_eq!(
+            reserve(&[cached(12), held(5, 26_400)].concat()),
+            Some(rounded(33_000))
         );
         // One larger run still sets the floor.
         let mixed = [cached(12), held(40, 6_000), held(1, 14_000)].concat();
@@ -960,7 +997,7 @@ mod tests {
             repo: Some("dx-corp/mono".into()),
             workflow_id: Some(357_447_168),
             finished_at,
-            ..sample(name, class, peak)
+            ..cached_sample(name, class, peak)
         };
         // A lease is old by when it started: this one ended after the change.
         let old = CGROUP_PEAKS_SINCE + 99;
@@ -980,20 +1017,23 @@ mod tests {
             v
         };
         assert_eq!(reserve(lane, &history(lane, old)), Some(rounded(class_mem)));
-        // The same reading from a later lease still raises the job.
-        assert_eq!(reserve(lane, &history(lane, later)), Some(rounded(big)));
-        // So does an OOM kill, old or not.
+        // The same reading from a later lease has cache in it too.
+        assert_eq!(
+            reserve(lane, &history(lane, later)),
+            Some(rounded(class_mem))
+        );
+        // An OOM kill keeps the peak it was killed at.
         let mut killed = history(lane, old);
         killed.push(JobSample {
             oom_killed: true,
-            ..reading(lane, class_mem, old)
+            ..reading(lane, class_mem + 1_000, old)
         });
-        assert_eq!(reserve(lane, &killed), Some(rounded(class_mem * 2)));
-        // Lane 2, of the same workflow, keeps every reading.
+        assert_eq!(reserve(lane, &killed), Some(rounded(class_mem + 1_000)));
+        // No other heavy job is raised by such a reading either.
         let lane2 = "full-rust-test-shard (workspace-rest lane 2)";
         assert_eq!(
             reserve(lane2, &history(lane2, old)),
-            Some(rounded(scaled(big, 125)))
+            Some(rounded(class_mem))
         );
         // Under the class size an old reading still counts.
         let small = vec![reading(lane, 8_000, old); 5];

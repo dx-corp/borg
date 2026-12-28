@@ -138,7 +138,9 @@ async fn oversized_posts_are_refused() {
     let mut r = Rig::new().await;
     for (text, want) in [
         ("x".repeat(281), StatusCode::BAD_REQUEST),
-        ("x".repeat(200_000), StatusCode::PAYLOAD_TOO_LARGE),
+        // Just past the 128 KiB limit. The queen stops reading there, and the
+        // answer can be lost to a reset if much of the body is still unread.
+        ("x".repeat(128 * 1024), StatusCode::PAYLOAD_TOO_LARGE),
     ] {
         let post = json!({"kind": "note", "text": text});
         assert_eq!(r.post(&r.a, "/v1/board/posts", &post).await.0, want);

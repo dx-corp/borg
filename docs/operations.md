@@ -2742,8 +2742,8 @@ budget, so an owner can say "this PC gives at most 8 vCPUs and 24 GiB".
 5. The exit code, duration and peak memory of the job are reported to the
    queen. A lease with a cgroup reports two peaks: `peak_rss_mib`, its working
    set, which counts the active page cache, and `peak_held_mib`, which leaves
-   out cached files no process maps. The first lease to report the second
-   brings its job back to the class size, or to what it held where that is
+   out cached files no process maps. Without the second, no reading raises
+   a job above the heavy class. The first lease to report it brings its job back to the class size, or to what it held where that is
    more; `job_memory.min_samples` of them size the job by it alone.
 
 ### Host caches
