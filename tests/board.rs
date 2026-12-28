@@ -135,7 +135,7 @@ async fn the_author_is_the_token_and_only_it_may_end_a_post() {
 
 #[tokio::test]
 async fn oversized_posts_are_refused() {
-    let r = Rig::new().await;
+    let mut r = Rig::new().await;
     for (text, want) in [
         ("x".repeat(281), StatusCode::BAD_REQUEST),
         ("x".repeat(200_000), StatusCode::PAYLOAD_TOO_LARGE),
@@ -143,6 +143,8 @@ async fn oversized_posts_are_refused() {
         let post = json!({"kind": "note", "text": text});
         assert_eq!(r.post(&r.a, "/v1/board/posts", &post).await.0, want);
     }
+    // The queen closes a connection whose body it refused to read. Ask on a new one.
+    r.h.http = reqwest::Client::new();
     let (_, all) = r.post(&r.a, "/v1/board/about", &json!({"all": true})).await;
     assert_eq!(all["posts"], json!([]));
 }
