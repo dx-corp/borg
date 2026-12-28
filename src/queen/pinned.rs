@@ -318,9 +318,9 @@ pub(super) fn split_scope(
 
 /// Hold a drone for each pinned group whose `scope` job has waited
 /// `after_secs` ([`HOLD_AFTER_SECS`] for main, [`DEPLOY_HOLD_AFTER_SECS`] for
-/// deploy) with no runner minted for it. Run after [`place`] and
-/// before class demand: the held drone takes no class this pass (its
-/// `blocked_classes` is every class), so its room is not refilled with other
+/// deploy) with no runner minted for it. Run after
+/// [`place_with_fit_seed`] and before class demand: the held drone takes no
+/// class this pass (its `blocked_classes` is every class), so its room is not refilled with other
 /// work as its leases finish, and the next pinned pass places the job on it
 /// once it fits. Without this, the rust Hawk partition (`cgroup-host-ns`,
 /// `borg-mem-18g`) queued for over three hours on 2026-12-08 behind smaller
@@ -329,8 +329,8 @@ pub(super) fn split_scope(
 /// The drone held is the largest the group's jobs can run on (by memory
 /// budget, then vCPU, then name, so the choice is stable across passes): it
 /// frees the room soonest. A group a pending or held lease already covers,
-/// such as one [`place`] granted this pass, is not held for. Returns the
-/// holds as reservations, for `/status` and unit placement.
+/// such as one [`place_with_fit_seed`] granted this pass, is not held
+/// for. Returns the holds as reservations, for `/status` and unit placement.
 pub(super) fn hold(
     groups: &BTreeMap<PinKey, PinnedGroup>,
     input: &mut AllocatorInput,
