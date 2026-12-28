@@ -71,6 +71,8 @@ pub struct Running {
     /// What the lease reserves when the queen sized it by its job; `None`
     /// is its class size. See [`ActiveLease::mem_mib`].
     pub mem_mib: Option<u64>,
+    /// What its job may still write; see [`ActiveLease::disk_mib`].
+    pub disk_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +160,7 @@ pub fn select(input: &PreemptInput<'_>) -> Vec<Victim> {
                     class: r.class,
                     scope: r.scope,
                     state: LeaseState::Running,
-                    disk_mib: None,
+                    disk_mib: r.disk_mib,
                     mem_mib: r.mem_mib,
                     mem_floor_mib: None,
                     own_labels: Vec::new(),
@@ -298,6 +300,7 @@ mod tests {
             started_at,
             preempted: false,
             mem_mib: None,
+            disk_mib: None,
         }
     }
 

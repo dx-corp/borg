@@ -420,6 +420,7 @@ fn lease_row(id: &str, runner: &str) -> LeaseRow {
         created_at: 0,
         expires_at: 0,
         reserve_mib: None,
+        work_disk_mib: None,
     }
 }
 

@@ -8,12 +8,13 @@
 //!
 //! Unix only: borg drones run on Linux (including WSL) and macOS.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
@@ -22,6 +23,7 @@ use crate::drone::cleanup::{docker_prefix, valid_lease_id};
 use crate::drone::exec::Exec;
 use crate::drone::fsops::FsOps;
 use crate::drone::jobuser::JobUser;
+use crate::drone::lease_reap::{LEASE_MARK, kill_lease_leftovers, lease_mark};
 use crate::drone::memlimit::LeaseCgroup;
 use crate::secret::Secret;
 
@@ -80,7 +82,13 @@ pub struct RunSpec<'a> {
     pub oom_score: Option<i32>,
     /// The lease's own Docker endpoint, exported as `DOCKER_HOST`.
     pub docker_host: Option<&'a Path>,
+    /// Where the lease's sampled work disk is published while it runs.
+    pub work_disk: Option<&'a WorkDisk>,
 }
+
+/// Work disk each running lease has written, MiB, by lease id, as last
+/// sampled; the heartbeat reports it.
+pub type WorkDisk = Arc<Mutex<BTreeMap<String, u64>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutcome {
@@ -124,6 +132,7 @@ async fn disk_usage_peaks(
     lease_dir: PathBuf,
     cache_root: PathBuf,
     exec: Arc<dyn Exec>,
+    live: Option<(WorkDisk, String)>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> DiskPeaks {
     let mut interval = tokio::time::interval(DISK_SAMPLE_EVERY);
@@ -142,9 +151,14 @@ async fn disk_usage_peaks(
         if *stop.borrow() {
             break;
         }
-        peaks.observe(
-            sample_disk_usage(lease_dir.clone(), cache_root.clone(), Arc::clone(&exec)).await,
-        );
+        let sample =
+            sample_disk_usage(lease_dir.clone(), cache_root.clone(), Arc::clone(&exec)).await;
+        if let (Some((work_disk, lease_id)), Some(mib)) = (&live, sample.work_mib)
+            && let Ok(mut work_disk) = work_disk.lock()
+        {
+            work_disk.insert(lease_id.clone(), mib);
+        }
+        peaks.observe(sample);
     }
     peaks.observe(sample_disk_usage(lease_dir, cache_root, exec).await);
     peaks
@@ -375,6 +389,7 @@ pub async fn run_lease(
         .current_dir(&lease_dir)
         .envs(spec.extra_env.iter().map(|(k, v)| (k, v)))
         .env("BORG_LEASE_ID", spec.lease_id)
+        .env(LEASE_MARK, lease_mark(spec.lease_id, &lease_dir))
         .env("BORG_DOCKER_PREFIX", &prefix)
         .env("COMPOSE_PROJECT_NAME", &prefix)
         .env("BORG_CACHE_ROOT", spec.cache_root)
@@ -396,6 +411,8 @@ pub async fn run_lease(
         lease_dir.clone(),
         spec.cache_root.to_owned(),
         Arc::clone(&exec),
+        spec.work_disk
+            .map(|work_disk| (Arc::clone(work_disk), spec.lease_id.to_owned())),
         disk_stop_rx,
     ));
     let mut outcome = supervise(
@@ -411,6 +428,34 @@ pub async fn run_lease(
         preempt,
     )
     .await;
+    // The group kill in `supervise` misses a process that started a group of
+    // its own, which `cargo nextest` does for every test. Without a lease
+    // cgroup nothing else ends it, so it keeps its memory until a reboot.
+    let mark = lease_mark(spec.lease_id, &lease_dir);
+    let reap_exec = Arc::clone(&exec);
+    let proc_root = spec.proc_root.to_owned();
+    let separate_user = spec.job_user.is_some();
+    let escaped = match tokio::task::spawn_blocking(move || {
+        kill_lease_leftovers(reap_exec.as_ref(), &proc_root, &mark, separate_user)
+    })
+    .await
+    {
+        Ok(Ok(count)) => count,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "lease process reaper could not complete");
+            0
+        }
+        Err(error) => {
+            tracing::warn!(%error, "lease process reaper task failed");
+            0
+        }
+    };
+    if escaped > 0 {
+        tracing::warn!(
+            "lease {}: killed {escaped} processes that outlived the job",
+            spec.lease_id
+        );
+    }
     let _ = disk_stop.send(true);
     let disk_peaks = disk_task.await.unwrap_or_default().0;
     if let Ok(outcome) = &mut outcome {
@@ -558,6 +603,7 @@ mod tests {
             cgroup: None,
             oom_score: None,
             docker_host: None,
+            work_disk: None,
         };
         let (_ptx, prx) = tokio::sync::watch::channel(false);
         let out = run_lease(
@@ -678,6 +724,48 @@ mod tests {
         );
     }
 
+    /// 2026-12-27, wsl-desktop: four test processes of a lost job held 33 GB
+    /// for 37 hours. `cargo nextest` gives each test its own process group, so
+    /// killing the runner's group left them running.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_process_that_left_the_group_does_not_outlive_its_lease() {
+        let alive = |pid: &str| {
+            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // A lease whose mark only starts the same must be left alone.
+        let mark = lease_mark("lease1", &dir.path().join("work/slot-0"));
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "private detached-process fixture: fixed sleep command and unique adjacent lease marker"
+        )]
+        let mut neighbour = std::process::Command::new("sleep")
+            .arg("30")
+            .env(LEASE_MARK, format!("{mark}0"))
+            .spawn()
+            .unwrap();
+        let (out, lease_dir) = run(
+            dir.path(),
+            "setsid sleep 30 >/dev/null 2>&1 &\necho $! > child.pid\nsleep 1",
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(out.exit_code, 0);
+        let pid = fs::read_to_string(lease_dir.join("child.pid"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!alive(&pid), "detached child {pid} survived its lease");
+        assert!(neighbour.try_wait().unwrap().is_none());
+        neighbour.kill().unwrap();
+        neighbour.wait().unwrap();
+    }
+
     #[tokio::test]
     async fn disk_measurement_counts_the_lease_and_its_cache_slot_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -772,6 +860,7 @@ mod tests {
             cgroup: None,
             oom_score: None,
             docker_host: None,
+            work_disk: None,
         };
         let (_ptx, prx) = tokio::sync::watch::channel(false);
         let abort = tokio::spawn(async move {
@@ -816,6 +905,7 @@ mod tests {
             cgroup: None,
             oom_score: None,
             docker_host: None,
+            work_disk: None,
         };
         let stop = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -858,6 +948,7 @@ mod tests {
             cgroup: None,
             oom_score: None,
             docker_host: None,
+            work_disk: None,
         };
         let (_ptx, prx) = tokio::sync::watch::channel(false);
         assert!(
@@ -966,6 +1057,7 @@ mod tests {
             cgroup: Some(&cgroup),
             oom_score: None,
             docker_host: Some(Path::new("/srv/borg/docker-endpoints/slot-0.sock")),
+            work_disk: None,
         };
         let out = run_lease(
             &spec,

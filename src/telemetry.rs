@@ -1525,6 +1525,7 @@ mod tests {
             created_at: 0,
             expires_at: 0,
             reserve_mib: None,
+            work_disk_mib: None,
         };
         let t = row(
             "d1",
@@ -1573,6 +1574,7 @@ mod tests {
                 created_at: 0,
                 expires_at: 0,
                 reserve_mib: None,
+                work_disk_mib: None,
             };
             let mut telemetry = row(
                 "d1",
@@ -1616,6 +1618,7 @@ mod tests {
             created_at: 1,
             expires_at: 500,
             reserve_mib: None,
+            work_disk_mib: None,
         };
         s.insert_lease(&lease).await.unwrap();
         s.remember_job(&lease, "example-org/app", 77, 100)

@@ -15,6 +15,7 @@ fn lease(id: &str, drone: &str) -> LeaseRow {
         created_at: 100,
         expires_at: 400,
         reserve_mib: None,
+        work_disk_mib: None,
     }
 }
 
@@ -629,6 +630,26 @@ async fn probation_caps_a_drone_at_one_lease_and_a_hold_makes_it_unschedulable()
     let log = s.health_log(10).await.unwrap();
     let events: Vec<&str> = log.iter().map(|e| e.event.as_str()).collect();
     assert_eq!(events, ["release", "probation_start", "auto_quarantine"]);
+}
+
+#[tokio::test]
+async fn work_disk_is_recorded_for_the_leases_their_own_drone_runs() {
+    let s = store_with("d1").await;
+    s.enroll("d2", "hash-d2", 1).await.unwrap();
+    for (id, drone) in [("a", "d1"), ("b", "d1"), ("c", "d2")] {
+        s.insert_lease(&lease(id, drone)).await.unwrap();
+    }
+    let written = BTreeMap::from([("a".to_owned(), 5000), ("c".to_owned(), 9000)]);
+    s.record_work_disk("d1", &["a".into(), "b".into(), "c".into()], &written)
+        .await
+        .unwrap();
+    let rows = s.active_leases().await.unwrap();
+    let recorded: Vec<_> = rows
+        .iter()
+        .map(|l| (l.id.as_str(), l.work_disk_mib))
+        .collect();
+    // "b" started and has not been sampled; "c" belongs to another drone.
+    assert_eq!(recorded, [("a", Some(5000)), ("b", Some(0)), ("c", None)]);
 }
 
 #[tokio::test]

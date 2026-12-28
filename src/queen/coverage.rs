@@ -12,8 +12,11 @@ use crate::probe::Capacity;
 use crate::store::{LeaseRow, LeaseStatus};
 
 /// A lease row as the allocator sees it; its disk labels set its floor and
-/// its job's learned reservation, if it has one, its memory.
+/// its job's learned reservation, if it has one, its memory. Once it runs,
+/// what its job has written is in the drone's free reading, so only the rest
+/// of what the labels ask for is still its own.
 pub(crate) fn as_active(l: &LeaseRow) -> ActiveLease {
+    let asked = disk_labels_mib(&l.labels);
     ActiveLease {
         drone_id: l.drone.clone(),
         class: l.class,
@@ -23,7 +26,12 @@ pub(crate) fn as_active(l: &LeaseRow) -> ActiveLease {
             LeaseStatus::Standby => LeaseState::Standby,
             _ => LeaseState::Pending,
         },
-        disk_mib: disk_labels_mib(&l.labels),
+        disk_mib: match l.state {
+            LeaseStatus::Running => asked
+                .zip(l.work_disk_mib)
+                .map(|(asked, written)| asked.saturating_sub(written)),
+            _ => asked,
+        },
         mem_mib: l.reserve_mib,
         mem_floor_mib: mem_labels_mib(&l.labels),
         own_labels: Vec::new(),
@@ -400,7 +408,26 @@ mod tests {
             created_at: 0,
             expires_at: i64::MAX,
             reserve_mib: None,
+            work_disk_mib: None,
         }
+    }
+
+    #[test]
+    fn a_running_lease_holds_only_the_disk_its_job_has_not_written() {
+        let hold = |state, work_disk_mib| {
+            as_active(&LeaseRow {
+                labels: vec!["borg-disk-72g".into()],
+                work_disk_mib,
+                ..row("rust", Class::Heavy, state)
+            })
+            .disk_mib
+        };
+        let gib = |n: u64| Some(n * 1024);
+        assert_eq!(hold(LeaseStatus::Pending, None), gib(72));
+        assert_eq!(hold(LeaseStatus::Running, gib(0)), gib(72));
+        assert_eq!(hold(LeaseStatus::Running, gib(50)), gib(22));
+        assert_eq!(hold(LeaseStatus::Running, gib(80)), gib(0));
+        assert_eq!(hold(LeaseStatus::Running, None), None);
     }
 
     fn unmet(class: Class) -> Unmet {

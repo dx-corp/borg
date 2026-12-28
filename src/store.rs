@@ -8,6 +8,7 @@
 mod parked_runs;
 pub use parked_runs::ParkedRun;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -564,6 +565,9 @@ pub struct LeaseRow {
     /// Memory the lease reserves, MiB, when the queen sized it by its job
     /// ([`crate::jobmem`]); `None` reserves its class size.
     pub reserve_mib: Option<u64>,
+    /// Work disk its job has written so far, MiB, as its drone last reported
+    /// it; `None` from a drone that does not report it.
+    pub work_disk_mib: Option<u64>,
 }
 
 impl LeaseRow {
@@ -584,6 +588,7 @@ impl LeaseRow {
             created_at: 0,
             expires_at: 0,
             reserve_mib: None,
+            work_disk_mib: None,
         }
     }
 }
@@ -1305,6 +1310,9 @@ impl Store {
             // is its class size.
             "ALTER TABLE leases ADD COLUMN reserve_mib INTEGER",
             "ALTER TABLE leases ADD COLUMN minted_at INTEGER",
+            // Work disk the running job has written so far, as its drone last
+            // reported it; NULL from a drone that does not report it.
+            "ALTER TABLE leases ADD COLUMN work_disk_mib INTEGER",
             // The GitHub job the lease's runner took, as job memory names a
             // job: repository, workflow id and job name, with the workflow's
             // display name. NULL until the queen has seen the job with its
@@ -2558,6 +2566,9 @@ impl Store {
             reserve_mib: r
                 .get::<Option<i64>, _>("reserve_mib")
                 .and_then(|v| u64::try_from(v).ok()),
+            work_disk_mib: r
+                .get::<Option<i64>, _>("work_disk_mib")
+                .and_then(|v| u64::try_from(v).ok()),
         })
     }
 
@@ -2565,7 +2576,7 @@ impl Store {
     pub async fn active_leases(&self) -> Result<Vec<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib FROM leases WHERE state IN ('standby', 'pending', 'running') ORDER BY created_at, id",
+            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, work_disk_mib FROM leases WHERE state IN ('standby', 'pending', 'running') ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2574,7 +2585,7 @@ impl Store {
 
     pub async fn lease(&self, id: &str) -> Result<Option<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let row = sqlx::query("SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib FROM leases WHERE id = ?")
+        let row = sqlx::query("SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, work_disk_mib FROM leases WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -2809,11 +2820,32 @@ impl Store {
         Ok(())
     }
 
+    /// Record what each of `drone`'s started leases has `written` to its work
+    /// disk; one its drone has not sampled yet has written nothing.
+    pub async fn record_work_disk(
+        &self,
+        drone: &str,
+        lease_ids: &[String],
+        written: &BTreeMap<String, u64>,
+    ) -> Result<(), StoreError> {
+        for id in lease_ids {
+            let mib = written.get(id).copied().unwrap_or(0);
+            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+            sqlx::query("UPDATE leases SET work_disk_mib = ? WHERE id = ? AND drone = ?")
+                .bind(i64::try_from(mib).unwrap_or(i64::MAX))
+                .bind(id)
+                .bind(drone)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Active leases of `drone` whose JIT config has not been acknowledged.
     pub async fn undelivered(&self, drone: &str) -> Result<Vec<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib FROM leases WHERE drone = ? AND state = 'pending' AND jit_config IS NOT NULL ORDER BY created_at, id",
+            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, work_disk_mib FROM leases WHERE drone = ? AND state = 'pending' AND jit_config IS NOT NULL ORDER BY created_at, id",
         )
         .bind(drone)
         .fetch_all(&self.pool)
@@ -2825,7 +2857,7 @@ impl Store {
     pub async fn standby_leases(&self, drone: &str) -> Result<Vec<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib FROM leases WHERE drone = ? AND state = 'standby' ORDER BY created_at, id",
+            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, work_disk_mib FROM leases WHERE drone = ? AND state = 'standby' ORDER BY created_at, id",
         )
         .bind(drone)
         .fetch_all(&self.pool)
