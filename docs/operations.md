@@ -990,8 +990,10 @@ until=<age>` with `--reserved-space <bytes>` (buildx 0.17+) or `--keep-storage
 | Stopped container (`exited`, `created`, `dead`) | finished `stopped_container_max_age_secs` ago (6h) | a container of a lease the drone runs; label `borg.keep` |
 | Image | built or last pulled/tagged `image_max_age_secs` ago (24h) | used by any remaining container (running, paused or stopped); the newest image of each repository; label `borg.keep`; anything Docker refuses to remove |
 | Build cache | unused `build_cache_max_age_secs` (24h) | `build_cache_keep_bytes` (10 GiB; 0 when critical) |
-| Running CI container | started `ci_container_max_age_secs` ago (24h; not shortened by pressure; 0 = off), and provably made by CI: a GitHub Actions job/service container (`<32 hex>_...` name, the runner's 6-hex instance label, `github_network_*` network), a CI postgres (`ci-postgres-*` with `ci.postgres.owner`), or a throwaway postgres (started with `fsync=off`, and either `--rm` or named `mono-sqlx-<12 hex>`). The only forced removal (`docker rm -f -v`) | anything without that provenance (a hand-started nginx stays forever); a running lease's; label `borg.keep` |
+| Running CI container | started `ci_container_max_age_secs` ago (24h; not shortened by pressure; 0 = off), and provably made by CI: a GitHub Actions job/service container (`<32 hex>_...` name, the runner's 6-hex instance label, `github_network_*` network) or a CI postgres (`ci-postgres-*` with `ci.postgres.owner`). The only forced removal (`docker rm -f -v`) | anything without that provenance (a hand-started nginx stays forever); a running lease's; label `borg.keep` |
 | Volume | dangling and created `volume_max_age_secs` ago (24h), only if anonymous (64-hex name) or created by a borg lease; `prune_dangling_volumes: false` turns it off | named volumes; a running lease's; label `borg.keep` |
+
+Running databases with only `--rm`, `fsync=off` or a `mono-sqlx-<12 hex>` name stay: those fields do not establish CI ownership or that a consumer has exited. Legacy unlabelled databases require separately established ownership before cleanup.
 
 Under pressure, images and build cache use `regenerable_min_age_secs` (0 by
 default); stopped containers and volumes use `min_age_secs` (6h). In critical
