@@ -328,9 +328,13 @@ pub(super) fn split_scope(
 ///
 /// The drone held is the largest the group's jobs can run on (by memory
 /// budget, then vCPU, then name, so the choice is stable across passes): it
-/// frees the room soonest. A group a pending or held lease already covers,
-/// such as one [`place_with_fit_seed`] granted this pass, is not held
-/// for. Returns the holds as reservations, for `/status` and unit placement.
+/// frees the room soonest. For a disk label, a drone whose free reading has
+/// the room the job needs to start comes first, then one with no reading,
+/// then one known to be short: that one stays short when its leases finish,
+/// unless reclaim happens to run. A group a
+/// pending or held lease already covers, such as one [`place_with_fit_seed`]
+/// granted this pass, is not held for; only a runner minted for the group's
+/// disk and memory labels covers it. Returns the holds as reservations, for `/status` and unit placement.
 pub(super) fn hold(
     groups: &BTreeMap<PinKey, PinnedGroup>,
     input: &mut AllocatorInput,
@@ -338,7 +342,11 @@ pub(super) fn hold(
     (scope, after_secs): (Scope, i64),
 ) -> Vec<Reservation> {
     let mut holds: Vec<Reservation> = Vec::new();
-    for group in groups.values() {
+    // The largest disk request first: a drone that fits it fits every smaller
+    // one, so a smaller one going first could take the only drone it can use.
+    let mut largest_disk_first: Vec<&PinnedGroup> = groups.values().collect();
+    largest_disk_first.sort_by_key(|group| std::cmp::Reverse(group.disk_gib));
+    for group in largest_disk_first {
         let Some(class) = group
             .jobs
             .iter()
@@ -350,18 +358,29 @@ pub(super) fn hold(
         else {
             continue;
         };
+        let disk_need = group.disk_gib.map(|gib| gib << 10);
         let mem_need = group.mem_gib.map(|gib| gib << 10);
         let covered = input.leases.iter().any(|l| {
             group.drones.contains(&l.drone_id)
                 && matches!(l.state, LeaseState::Pending | LeaseState::Held)
                 && l.scope == scope
                 && l.class == class
+                && (disk_need.is_none() || l.disk_mib == disk_need)
                 && (mem_need.is_none() || l.mem_floor_mib == mem_need)
         });
         if covered {
             continue;
         }
         let spec = input.classes.spec(class);
+        // Known to fit, then no reading, then known short. The raw reading:
+        // the hold waits for the leases on the drone to finish.
+        let disk_rank = |d: &crate::allocator::DroneState| {
+            disk_need.map(|need| match d.work_free_mib {
+                Some(free) if free >= need.max(d.disk_need(class)) => 2,
+                None => 1,
+                Some(_) => 0,
+            })
+        };
         let target = input
             .drones
             .iter()
@@ -374,8 +393,8 @@ pub(super) fn hold(
                     && d.mem_mib >= mem_need.unwrap_or(spec.mem_mib)
             })
             .max_by(|a, b| {
-                (a.mem_mib, a.vcpu)
-                    .cmp(&(b.mem_mib, b.vcpu))
+                (disk_rank(a), a.mem_mib, a.vcpu)
+                    .cmp(&(disk_rank(b), b.mem_mib, b.vcpu))
                     .then_with(|| b.id.cmp(&a.id))
             })
             .map(|d| d.id.clone());
@@ -1196,6 +1215,88 @@ mod tests {
         let (_, pr_groups) = split(&pr, &Classes::default(), &extra, &[]);
         let mut input = hold_input(drones, Vec::new());
         assert!(hold(&pr_groups, &mut input, after(10 * HOLD_AFTER_SECS), MAIN).is_empty());
+    }
+
+    #[test]
+    fn a_disk_job_holds_a_drone_with_the_disk_and_only_its_own_runner_covers_it() {
+        let jobs = [job(1, &["borg-ci-heavy", "borg-disk-72g"])];
+        let extra: HashMap<String, Vec<String>> =
+            [("full".to_owned(), vec![]), ("roomy".to_owned(), vec![])].into();
+        let (_, groups) = split(&jobs, &Classes::default(), &extra, &[]);
+        let mut full = drone("full", 60);
+        full.mem_mib = 122_880;
+        let drones = vec![full, drone("roomy", 200)];
+        let held = |drones: &[crate::allocator::DroneState], leases| {
+            let mut input = hold_input(drones.to_vec(), leases);
+            hold(&groups, &mut input, after(HOLD_AFTER_SECS), MAIN)
+                .into_iter()
+                .map(|r| r.drone_id)
+                .collect::<Vec<_>>()
+        };
+        // The larger drone has too little free disk for the job.
+        assert_eq!(held(&drones, Vec::new()), ["roomy"]);
+        // With no drone that has it, the largest is held as before.
+        let short = [drones[0].clone(), drone("roomy", 60)];
+        assert_eq!(held(&short, Vec::new()), ["full"]);
+        // A drone with no reading comes after one known to fit, and before one
+        // known to be short, whatever its size.
+        let mut unread = drones[0].clone();
+        unread.id = "unread".into();
+        unread.work_free_mib = None;
+        let hold_of = |drones: Vec<crate::allocator::DroneState>| {
+            let extra: HashMap<String, Vec<String>> =
+                drones.iter().map(|d| (d.id.clone(), vec![])).collect();
+            let (_, groups) = split(&jobs, &Classes::default(), &extra, &[]);
+            let mut input = hold_input(drones, Vec::new());
+            hold(&groups, &mut input, after(HOLD_AFTER_SECS), MAIN)[0]
+                .drone_id
+                .clone()
+        };
+        assert_eq!(hold_of(vec![unread.clone(), drones[1].clone()]), "roomy");
+        let mut larger_short = drones[0].clone();
+        larger_short.mem_mib *= 2;
+        assert_eq!(hold_of(vec![unread, larger_short]), "unread");
+        // The class's own floor counts when it is over the label.
+        let mut floored = drones[0].clone();
+        floored.work_free_mib = Some(80 << 10);
+        floored.disk_floor_mib.insert(Class::Heavy, 96 << 10);
+        assert_eq!(hold_of(vec![floored, drones[1].clone()]), "roomy");
+        // A plain heavy runner lacks the disk label, so GitHub never hands it
+        // this job; one minted for the label does cover it.
+        let pending = |disk_mib| ActiveLease {
+            state: LeaseState::Pending,
+            disk_mib,
+            ..ActiveLease::running("roomy".into(), Class::Heavy, Scope::Main)
+        };
+        assert_eq!(held(&drones, vec![pending(None)]), ["roomy"]);
+        assert!(held(&drones, vec![pending(Some(72 << 10))]).is_empty());
+    }
+
+    #[test]
+    fn a_smaller_disk_job_leaves_the_only_fitting_drone_to_a_larger_one() {
+        let jobs = [
+            job(1, &["borg-ci-heavy", "borg-disk-48g"]),
+            job(2, &["borg-ci-heavy", "borg-disk-72g"]),
+        ];
+        // From the most memory to the least.
+        let drones: Vec<_> = [("a", 40, 3), ("b", 80, 2), ("c", 60, 1)]
+            .into_iter()
+            .map(|(id, free, size)| {
+                let mut d = drone(id, free);
+                d.mem_mib = 61_440 * size;
+                d
+            })
+            .collect();
+        let extra: HashMap<String, Vec<String>> =
+            drones.iter().map(|d| (d.id.clone(), vec![])).collect();
+        let (_, groups) = split(&jobs, &Classes::default(), &extra, &[]);
+        let mut input = hold_input(drones, Vec::new());
+        let held: Vec<_> = hold(&groups, &mut input, after(HOLD_AFTER_SECS), MAIN)
+            .into_iter()
+            .map(|r| r.drone_id)
+            .collect();
+        // 72 GiB fits only on `b`; 48 GiB then goes to `c`, not to `a`.
+        assert_eq!(held, ["b", "c"]);
     }
 
     #[test]
