@@ -56,6 +56,7 @@ fn ladder(big_age: u64, small: u32) -> MintFit {
     steps.extend((0..small).map(|i| step("receipt", SMALL, 200 - u64::from(i))));
     MintFit {
         floor_mib: FLOOR,
+        disk_mib: None,
         steps,
     }
 }
@@ -219,6 +220,7 @@ fn an_undersized_pending_runner_does_not_hide_a_large_job_from_idle_capacity() {
             (Class::Light, Scope::Main),
             MintFit {
                 floor_mib: FLOOR,
+                disk_mib: None,
                 steps: vec![step("propose-lower-ceilings", BIG, 300)],
             },
         )]),
@@ -263,6 +265,7 @@ fn pending_runners_cover_mixed_fit_jobs_without_overminting() {
             (Class::Light, Scope::Main),
             MintFit {
                 floor_mib: FLOOR,
+                disk_mib: None,
                 steps: vec![
                     step("receipt", SMALL, 300),
                     step("propose-lower-ceilings", BIG, 200),
@@ -320,6 +323,7 @@ fn pending_pr_input(fit_aware: bool) -> AllocatorInput {
                 (class, scope),
                 MintFit {
                     floor_mib: 4096,
+                    disk_mib: None,
                     steps: vec![step("medium", 6144, 60)],
                 },
             );
@@ -348,6 +352,7 @@ fn pending_pr_only_keeps_a_larger_runner_for_ordinary_fit_after_pinned_count() {
         key,
         MintFit {
             floor_mib: 10 << 10,
+            disk_mib: None,
             steps: vec![step("large", 12 << 10, 60)],
         },
     );
@@ -424,6 +429,7 @@ fn a_small_pr_runner_covers_small_pr_work_but_not_a_large_main_job() {
                 (Class::Light, Scope::Main),
                 MintFit {
                     floor_mib: FLOOR,
+                    disk_mib: None,
                     steps: vec![step("propose-lower-ceilings", BIG, 300)],
                 },
             ),
@@ -431,6 +437,7 @@ fn a_small_pr_runner_covers_small_pr_work_but_not_a_large_main_job() {
                 (Class::Light, Scope::Pr),
                 MintFit {
                     floor_mib: FLOOR,
+                    disk_mib: None,
                     steps: vec![step("receipt", SMALL, 200)],
                 },
             ),
@@ -473,6 +480,7 @@ fn an_undersized_deploy_standby_does_not_hide_a_large_job_from_idle_capacity() {
             (Class::Light, Scope::Deploy),
             MintFit {
                 floor_mib: FLOOR,
+                disk_mib: None,
                 steps: vec![step("propose-lower-ceilings", BIG, 300)],
             },
         )]),
@@ -516,6 +524,7 @@ fn deploy_standbys_cover_mixed_fit_jobs_without_overminting() {
             (Class::Light, Scope::Deploy),
             MintFit {
                 floor_mib: FLOOR,
+                disk_mib: None,
                 steps: vec![
                     step("receipt", SMALL, 300),
                     step("propose-lower-ceilings", BIG, 200),

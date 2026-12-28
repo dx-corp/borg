@@ -21,6 +21,9 @@
 //!   `busybox:1.37` is Docker Hub, unless the daemon has a registry mirror;
 //!   a host that cannot reach Docker Hub, or shares a rate-limited egress
 //!   address, needs `probe_image` set to a mirror it can reach.
+//!   A failed probe also tries the same name and port from the host itself and
+//!   starts the detail with the answer, which separates a host that lost its
+//!   network from a container network that broke on a working host.
 //!
 //! * `slots`: not every slot directory is fouled. A fouled slot holds files
 //!   the drone could not remove, as root through Docker either, and no lease
@@ -267,8 +270,45 @@ fn bounded(head: String, stderr: &str) -> String {
     cut
 }
 
-/// The end-to-end container network probe. `None` when it passed.
+/// The end-to-end container network probe. `None` when it passed. A failure
+/// says first whether the host itself reaches the same target.
 pub(crate) fn container_network(
+    exec: &dyn Exec,
+    docker: &str,
+    s: &InvariantSettings,
+) -> Option<InvariantFailure> {
+    let mut failed = container_probe(exec, docker, s)?;
+    if let Some(host) = host_verdict(exec, s) {
+        failed.detail = bounded(format!("{host}; {}", failed.detail), "");
+    }
+    Some(failed)
+}
+
+/// Whether the host, outside Docker, opens a TCP connection to the probe
+/// target. `None` when the check could not tell (no `bash`, for one), so the
+/// detail never guesses.
+fn host_verdict(exec: &dyn Exec, s: &InvariantSettings) -> Option<String> {
+    let port = s.probe_port.to_string();
+    let out = exec
+        .run_diagnosed(
+            "timeout",
+            &["10", "bash", "-c", HOST_CONNECT, &s.probe_host, &port],
+        )
+        .ok()?;
+    let target = format!("{}:{}", s.probe_host, s.probe_port);
+    match out.code {
+        Some(0) => Some(format!("host reaches {target}")),
+        // 1: bash could not resolve or connect; 124: the deadline.
+        Some(1) | Some(124) => Some(format!("host also cannot reach {target}")),
+        _ => None,
+    }
+}
+
+/// `bash` resolves `$0` and connects to port `$1`.
+const HOST_CONNECT: &str = r#"exec 3<>"/dev/tcp/$0/$1""#;
+
+/// The probe inside a container on the default bridge.
+fn container_probe(
     exec: &dyn Exec,
     docker: &str,
     s: &InvariantSettings,
@@ -631,6 +671,71 @@ mod tests {
             "{f:?}"
         );
         assert!(!f.detail.contains("timed out"), "{f:?}");
+    }
+
+    #[test]
+    fn a_failed_probe_says_first_whether_the_host_itself_reaches_the_target() {
+        let s = InvariantSettings::default();
+        let host_key = format!("timeout 10 bash -c {HOST_CONNECT} github.com 443");
+        let flood = "xx ".repeat(2000);
+        for (code, want) in [
+            (Some(0), "host reaches github.com:443; "),
+            (Some(1), "host also cannot reach github.com:443; "),
+            (Some(124), "host also cannot reach github.com:443; "),
+            (Some(127), "the probe container"),
+        ] {
+            let x = FakeExec::default();
+            let mut script = x.diagnosed.lock().unwrap();
+            for (key, code, stderr) in [
+                (probe_key(&s), Some(125), flood.as_str()),
+                (host_key.clone(), code, ""),
+            ] {
+                script.insert(
+                    key,
+                    Diagnosed {
+                        output: Output {
+                            success: code == Some(0),
+                            stdout: String::new(),
+                        },
+                        code,
+                        stderr: stderr.to_owned(),
+                    },
+                );
+            }
+            drop(script);
+            let f = container_network(&x, "docker", &s).unwrap();
+            assert!(f.detail.starts_with(want), "{f:?}");
+            assert!(f.detail.contains("exit 125"), "{f:?}");
+            assert!(f.detail.chars().count() <= MAX_DETAIL_CHARS, "{f:?}");
+        }
+        // A passing probe never checks the host.
+        let x = FakeExec::default();
+        x.on(&probe_key(&s), "ok");
+        assert_eq!(container_network(&x, "docker", &s), None);
+        assert_eq!(x.calls().len(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_host_check_command_tells_an_open_port_from_a_closed_one() {
+        use crate::drone::exec::SystemExec;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut s = InvariantSettings {
+            probe_host: "127.0.0.1".into(),
+            probe_port: port,
+            ..InvariantSettings::default()
+        };
+        assert_eq!(
+            host_verdict(&SystemExec, &s).unwrap(),
+            format!("host reaches 127.0.0.1:{port}")
+        );
+        drop(listener);
+        s.probe_port = port;
+        assert_eq!(
+            host_verdict(&SystemExec, &s).unwrap(),
+            format!("host also cannot reach 127.0.0.1:{port}")
+        );
     }
 
     #[test]

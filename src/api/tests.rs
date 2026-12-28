@@ -1,8 +1,11 @@
-use super::run_history::run_placement_evidence;
+use super::run_history::{run_job_fit_evidence, run_placement_evidence};
 use super::*;
-use crate::allocator::PlacementDecision;
+use crate::allocator::{
+    JobFitObservation, JobFitStatus, JobFitUnknownReason, PlacementDecision, Rejection,
+};
 use crate::classes::{Class, Classes, Scope};
 use crate::explain::{PlacementKind, PlacementOutcome};
+use crate::github::QueuedJob;
 use crate::store::Store;
 use crate::telemetry::RunQueueJob;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -326,6 +329,242 @@ async fn run_placement_evidence_reports_missing_rows_and_windows_as_unknown() {
     assert_eq!(
         missing_window[0].history_unknown_reason,
         Some(RunPlacementUnknownReason::QueueWindowUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn run_job_fit_evidence_matches_direct_job_identity_not_time_windows() {
+    let store = Store::open_in_memory().await.unwrap();
+    let base = |job_id, mem_mib, status, reason, blockers| JobFitObservation {
+        at: 105,
+        repo: "example-org/app".into(),
+        run_id: 900,
+        job_id,
+        class: Class::Light,
+        scope: Scope::Pr,
+        requested: crate::classes::ClassSpec {
+            mem_mib,
+            vcpu: 2,
+            docker: true,
+        },
+        requested_disk_mib: Some(mem_mib),
+        status,
+        unknown_reason: reason,
+        candidate_search_complete: status != JobFitStatus::Unknown,
+        total_candidates: 1,
+        retained_candidates: 1,
+        rejection_reasons: blockers,
+    };
+    let retention = 30 * 24 * 60 * 60;
+    store
+        .record_job_fit_history(
+            &[base(
+                81,
+                32 * 1024,
+                JobFitStatus::Compatible,
+                None,
+                Vec::new(),
+            )],
+            105,
+            false,
+            retention,
+        )
+        .await
+        .unwrap();
+    store
+        .record_job_fit_history(
+            &[base(
+                82,
+                48 * 1024,
+                JobFitStatus::Incompatible,
+                None,
+                vec![Rejection::Memory],
+            )],
+            105,
+            false,
+            retention,
+        )
+        .await
+        .unwrap();
+
+    let small = test_run_queue_job();
+    let mut large = small.clone();
+    large.job_id = Some(82);
+    let mut missing = small.clone();
+    missing.job_id = Some(83);
+    let (fits, truncated, pass) = run_job_fit_evidence(&store, 900, &[small, large, missing])
+        .await
+        .unwrap();
+    assert!(!truncated);
+    assert_eq!(pass.unwrap().at, 105);
+    assert_eq!(fits.len(), 3);
+    let small = fits.iter().find(|fit| fit.job_id == Some(81)).unwrap();
+    let large = fits.iter().find(|fit| fit.job_id == Some(82)).unwrap();
+    let missing = fits.iter().find(|fit| fit.job_id == Some(83)).unwrap();
+    assert_eq!(small.status, JobFitStatus::Compatible);
+    assert_eq!(small.requested.unwrap().mem_mib, 32 * 1024);
+    assert_eq!(small.requested_disk_mib, Some(32 * 1024));
+    assert_eq!(large.status, JobFitStatus::Incompatible);
+    assert_eq!(large.requested.unwrap().mem_mib, 48 * 1024);
+    assert_eq!(large.requested_disk_mib, Some(48 * 1024));
+    assert_eq!(large.rejection_reasons, [Rejection::Memory]);
+    assert_eq!(
+        missing.status,
+        JobFitStatus::Unknown,
+        "an overlapping class/scope window cannot fill in a missing direct job row"
+    );
+    assert_eq!(
+        missing.unknown_reason,
+        Some(JobFitUnknownReason::NoDirectObservationRetained)
+    );
+}
+
+#[tokio::test]
+async fn run_job_fit_stale_snapshot_is_unknown_for_a_job_still_waiting() {
+    let store = Store::open_in_memory().await.unwrap();
+    let classes = Classes::default();
+    let label = classes.job_label(Class::Light, Scope::Pr);
+    let queued = QueuedJob {
+        listed_at: None,
+        id: 81,
+        repo: "example-org/app".into(),
+        run_id: 900,
+        name: "small job".into(),
+        workflow_id: Some(12),
+        labels: vec![label],
+        created_at: time::OffsetDateTime::from_unix_timestamp(100).unwrap(),
+    };
+    store.observe_job_queue(&[queued], &classes).await.unwrap();
+    let observation = JobFitObservation {
+        at: 105,
+        repo: "example-org/app".into(),
+        run_id: 900,
+        job_id: 81,
+        class: Class::Light,
+        scope: Scope::Pr,
+        requested: crate::classes::ClassSpec {
+            mem_mib: 32 * 1024,
+            vcpu: 2,
+            docker: true,
+        },
+        requested_disk_mib: None,
+        status: JobFitStatus::Compatible,
+        unknown_reason: None,
+        candidate_search_complete: true,
+        total_candidates: 1,
+        retained_candidates: 1,
+        rejection_reasons: Vec::new(),
+    };
+    let retention = 30 * 24 * 60 * 60;
+    store
+        .record_job_fit_history(&[observation], 105, true, retention)
+        .await
+        .unwrap();
+    store
+        .record_job_fit_history(&[], 200, false, retention)
+        .await
+        .unwrap();
+
+    let (fits, truncated, pass) = run_job_fit_evidence(&store, 900, &[]).await.unwrap();
+    assert!(!truncated);
+    assert_eq!(pass.unwrap().at, 200);
+    assert_eq!(fits.len(), 1);
+    assert_eq!(fits[0].observed_at, Some(105));
+    assert_eq!(fits[0].status, JobFitStatus::Unknown);
+    assert_eq!(
+        fits[0].unknown_reason,
+        Some(JobFitUnknownReason::StaleSnapshot)
+    );
+}
+
+#[tokio::test]
+async fn static_runner_start_keeps_the_prior_job_fit_snapshot() {
+    let store = Store::open_in_memory().await.unwrap();
+    let classes = Classes::default();
+    let label = classes.job_label(Class::Light, Scope::Pr);
+    let queued = QueuedJob {
+        listed_at: None,
+        id: 81,
+        repo: "example-org/app".into(),
+        run_id: 900,
+        name: "small job".into(),
+        workflow_id: Some(12),
+        labels: vec![label],
+        created_at: time::OffsetDateTime::from_unix_timestamp(100).unwrap(),
+    };
+    store.observe_job_queue(&[queued], &classes).await.unwrap();
+    let observation = JobFitObservation {
+        at: 105,
+        repo: "example-org/app".into(),
+        run_id: 900,
+        job_id: 81,
+        class: Class::Light,
+        scope: Scope::Pr,
+        requested: crate::classes::ClassSpec {
+            mem_mib: 32 * 1024,
+            vcpu: 2,
+            docker: true,
+        },
+        requested_disk_mib: None,
+        status: JobFitStatus::Compatible,
+        unknown_reason: None,
+        candidate_search_complete: true,
+        total_candidates: 1,
+        retained_candidates: 1,
+        rejection_reasons: Vec::new(),
+    };
+    let retention = 30 * 24 * 60 * 60;
+    store
+        .record_job_fit_history(&[observation], 105, false, retention)
+        .await
+        .unwrap();
+    store
+        .record_job_fit_history_with_start(
+            &[],
+            Some(("example-org/app", 900, 81, 150)),
+            200,
+            false,
+            retention,
+        )
+        .await
+        .unwrap();
+
+    let (fits, truncated, pass) = run_job_fit_evidence(&store, 900, &[]).await.unwrap();
+    assert!(!truncated);
+    assert_eq!(pass.unwrap().at, 200);
+    assert_eq!(fits.len(), 1);
+    assert_eq!(fits[0].observed_at, Some(105));
+    assert_eq!(fits[0].status, JobFitStatus::Compatible);
+    assert_eq!(fits[0].unknown_reason, None);
+}
+
+#[tokio::test]
+async fn run_job_fit_reports_unknown_when_queue_labels_have_no_coordinates() {
+    let store = Store::open_in_memory().await.unwrap();
+    let classes = Classes::default();
+    let queued = QueuedJob {
+        listed_at: None,
+        id: 84,
+        repo: "example-org/app".into(),
+        run_id: 900,
+        name: "unclassified job".into(),
+        workflow_id: Some(12),
+        labels: vec!["custom-label".into()],
+        created_at: time::OffsetDateTime::from_unix_timestamp(100).unwrap(),
+    };
+    store.observe_job_queue(&[queued], &classes).await.unwrap();
+
+    let (fits, truncated, pass) = run_job_fit_evidence(&store, 900, &[]).await.unwrap();
+    assert!(!truncated);
+    assert!(pass.is_none());
+    assert_eq!(fits.len(), 1);
+    assert_eq!(fits[0].job_id, Some(84));
+    assert_eq!(fits[0].class, None);
+    assert_eq!(fits[0].scope, None);
+    assert_eq!(fits[0].status, JobFitStatus::Unknown);
+    assert_eq!(
+        fits[0].unknown_reason,
+        Some(JobFitUnknownReason::JobCoordinatesUnavailable)
     );
 }
 

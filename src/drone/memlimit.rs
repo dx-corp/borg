@@ -421,7 +421,7 @@ impl LeaseCgroup {
     /// Kill whatever is left in the cgroup (the job and any container under
     /// it) and remove it with its children. Best effort: a cgroup that cannot
     /// be removed now is reused by the same lease id or left empty.
-    pub fn remove(self) {
+    pub fn remove(self) -> bool {
         // cgroupfs has no file creation, so this only ever writes the
         // kernel's own interface file (5.14+).
         let kill = self.dir.join("cgroup.kill");
@@ -429,11 +429,12 @@ impl LeaseCgroup {
             let _ = fs::write(kill, "1");
         }
         for _ in 0..20 {
-            if remove_tree(&self.dir) || !self.dir.exists() {
-                return;
+            if remove_tree(&self.dir) || matches!(self.dir.try_exists(), Ok(false)) {
+                return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        false
     }
 
     #[cfg(test)]

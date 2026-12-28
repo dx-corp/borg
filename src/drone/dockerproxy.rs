@@ -1223,12 +1223,13 @@ impl LeaseEndpoint {
     }
 
     /// Stop serving, close every connection and remove the socket.
-    pub async fn stop(mut self) {
+    pub async fn stop(mut self) -> bool {
         let _ = self.stop.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-        let _ = std::fs::remove_file(&self.socket);
+        let stopped = match self.task.take() {
+            Some(task) => task.await.is_ok(),
+            None => false,
+        };
+        std::fs::remove_file(&self.socket).is_ok() && stopped
     }
 }
 

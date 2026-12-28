@@ -182,7 +182,7 @@ pub fn cleanup_docker(exec: &dyn Exec, docker: &str, scope: Scope<'_>) -> Docker
                         }
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => report.errors.push(format!("failed to list {kind:?}")),
                 Err(e) => {
                     report.errors.push(format!("{docker}: {e}"));
                     return report;

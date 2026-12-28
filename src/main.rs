@@ -1374,6 +1374,60 @@ fn render_run_history(response: &borg::api::RunHosts) -> String {
     }
     let _ = writeln!(
         output,
+        "Job fit evidence: {} direct repo/run/job rows",
+        response.job_fit_evidence.len()
+    );
+    if response.job_fit_evidence_truncated {
+        let _ = writeln!(output, "  result is truncated by the API row cap");
+    }
+    if let Some(at) = response.job_fit_pass_at {
+        let _ = writeln!(output, "  latest shadow probe pass at={at}");
+    }
+    if response.job_fit_pass_truncated {
+        let _ = writeln!(output, "  latest pass did not probe every queued job");
+    }
+    if response.job_fit_evidence.is_empty() {
+        let _ = writeln!(
+            output,
+            "  unknown; no direct job-fit observations were retained"
+        );
+    }
+    for fit in &response.job_fit_evidence {
+        let job_id = fit
+            .job_id
+            .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+        let _ = write!(
+            output,
+            "  {} job {} ({:?}/{:?}): status={:?}",
+            fit.repo, job_id, fit.class, fit.scope, fit.status
+        );
+        if let Some(at) = fit.observed_at {
+            let _ = write!(output, " at={at}");
+        }
+        if let Some(requested) = fit.requested {
+            let _ = write!(output, " requested_mem={}MiB", requested.mem_mib);
+        }
+        if let Some(requested_disk_mib) = fit.requested_disk_mib {
+            let _ = write!(output, " requested_disk={}MiB", requested_disk_mib);
+        }
+        if let Some(reason) = fit.unknown_reason {
+            let _ = write!(output, " unknown_reason={reason:?}");
+        }
+        if let Some(complete) = fit.candidate_search_complete {
+            let _ = write!(
+                output,
+                " candidates={}/{} complete={complete}",
+                fit.retained_candidates.unwrap_or_default(),
+                fit.total_candidates.unwrap_or_default()
+            );
+        }
+        if !fit.rejection_reasons.is_empty() {
+            let _ = write!(output, " blockers={:?}", fit.rejection_reasons);
+        }
+        let _ = writeln!(output);
+    }
+    let _ = writeln!(
+        output,
         "Placement evidence: {} class/scope groups",
         response.placement_evidence.len()
     );
@@ -1385,7 +1439,7 @@ fn render_run_history(response: &borg::api::RunHosts) -> String {
     } else {
         let _ = writeln!(
             output,
-            "  association is class/scope window only; decision-time job attribution is unavailable"
+            "  placement rows remain class/scope window-only; job fit rows above use direct job identity"
         );
         for evidence in &response.placement_evidence {
             let _ = write!(

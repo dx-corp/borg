@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn static_job_start_cursor_records_one_stable_identity_at_a_time() {
+    let make_job = |id| {
+        serde_json::from_value::<WorkflowJob>(serde_json::json!({
+            "id": id,
+            "run_id": 700,
+            "status": "in_progress",
+            "created_at": "2026-12-27T00:00:00Z",
+            "started_at": "2026-12-27T00:01:00Z"
+        }))
+        .unwrap()
+    };
+    let observed = [
+        ("example-org/app", make_job(81)),
+        ("example-org/app", make_job(82)),
+    ];
+    let first = next_started_job_fit(&observed, None).unwrap();
+    assert_eq!(first.cursor.job_id, 81);
+    let second = next_started_job_fit(&observed, Some(&first.cursor)).unwrap();
+    assert_eq!(second.cursor.job_id, 82);
+}
+
 #[tokio::test]
 async fn stale_tick_cannot_delete_a_successor_epoch_runner() {
     use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};

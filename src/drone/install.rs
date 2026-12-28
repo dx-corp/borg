@@ -434,6 +434,12 @@ impl Installer<'_> {
                         if !self.cmd("systemctl", &["is-enabled", "--quiet", unit])? {
                             self.must("systemctl", &["enable", "--now", unit])?;
                             self.note("ran", format_args!("systemctl enable --now {unit}"));
+                            changed = true;
+                        } else if !self.cmd("systemctl", &["is-active", "--quiet", unit])? {
+                            // Enabled at boot is not the same as watching now.
+                            self.must("systemctl", &["start", unit])?;
+                            self.note("ran", format_args!("systemctl start {unit}"));
+                            changed = true;
                         }
                     }
                 }
@@ -1119,9 +1125,11 @@ pub fn install(opts: &InstallOptions, exec: &dyn Exec) -> Result<Vec<String>, In
     let config_path = i.layout.config();
     config_changed |= i.write_file(&config_path, config.as_bytes(), 0o600, Some(&run_as))?;
 
-    if !opts.no_self_update {
-        i.install_updater()?;
-    }
+    let updater_changed = if !opts.no_self_update {
+        i.install_updater()?
+    } else {
+        false
+    };
     i.install_service(config_changed)?;
 
     let mut lines = i.lines;
@@ -1129,7 +1137,7 @@ pub fn install(opts: &InstallOptions, exec: &dyn Exec) -> Result<Vec<String>, In
     let _ = write!(
         summary,
         "{}",
-        if i.changed {
+        if i.changed || updater_changed {
             if opts.dry_run {
                 "dry run: changes listed above were not applied"
             } else {
@@ -1443,6 +1451,34 @@ mod tests {
         assert!(
             !text.contains("created") && !text.contains("updated") && !text.contains("ran "),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn reinstall_starts_an_enabled_but_inactive_update_watcher_without_restarting_the_drone() {
+        let e = env();
+        install(&opts(&e), &with_downloads(exec())).unwrap();
+        let x = Arc::new(exec());
+        x.fail("systemctl is-active --quiet borg-update.path");
+        let lines = install(&opts(&e), &with_downloads(Arc::clone(&x)))
+            .unwrap()
+            .join("\n");
+        let calls = calls(&x);
+        assert!(calls.contains(&"systemctl is-enabled --quiet borg-update.path".to_owned()));
+        assert!(calls.contains(&"systemctl is-active --quiet borg-update.path".to_owned()));
+        assert!(calls.contains(&"systemctl start borg-update.path".to_owned()));
+        assert!(!calls.contains(&"systemctl restart borg-drone.service".to_owned()));
+        assert!(!calls.contains(&"systemctl start borg-docker-heal.path".to_owned()));
+        assert!(lines.contains("done: changes applied"), "{lines}");
+
+        let failed = Arc::new(exec());
+        failed.fail("systemctl is-active --quiet borg-update.path");
+        failed.fail("systemctl start borg-update.path");
+        let error = install(&opts(&e), &with_downloads(Arc::clone(&failed))).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("systemctl start borg-update.path")
         );
     }
 

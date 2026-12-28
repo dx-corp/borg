@@ -20,7 +20,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePoolOptions};
 use sqlx::{ConnectOptions, Connection, QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::allocator::{DroneState, HostCaps};
-use crate::api::CacheStat;
+use crate::api::{CacheStat, UpdateOutcome};
 use crate::classes::{Class, Scope, Trust};
 use crate::envcontract::EnvFacts;
 use crate::health::{Action, Hold};
@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS drones (
     quarantined    INTEGER NOT NULL DEFAULT 0,
     quarantine_reason TEXT,
     version        TEXT,
+    last_update_outcome TEXT,
+    last_update_received_at_ms INTEGER,
     extra_labels   TEXT,
     bids           TEXT, -- unused: drones no longer bid
     quarantine_source TEXT,
@@ -99,6 +101,21 @@ CREATE TABLE IF NOT EXISTS placement_history (
     CHECK ((kind = 'runner' AND client IS NULL) OR (kind = 'unit' AND client IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS placement_history_key ON placement_history(kind, key, id);
+-- Latest direct allocator-input fit per queued GitHub job; never joined by time overlap.
+CREATE TABLE IF NOT EXISTS job_fit_history (
+    repo TEXT NOT NULL,
+    run_id INTEGER NOT NULL,
+    job_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY (repo, run_id, job_id)
+);
+CREATE INDEX IF NOT EXISTS job_fit_history_run ON job_fit_history(run_id, repo, job_id);
+CREATE TABLE IF NOT EXISTS job_fit_pass_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    at INTEGER NOT NULL,
+    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1))
+);
 CREATE TABLE IF NOT EXISTS clients (
     name       TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
@@ -215,6 +232,7 @@ CREATE INDEX IF NOT EXISTS job_telemetry_finished ON job_telemetry(finished_at);
 CREATE TABLE IF NOT EXISTS github_job_queue (
     repo TEXT NOT NULL,
     job_id INTEGER NOT NULL,
+    run_id INTEGER,
     created_at INTEGER NOT NULL,
     first_seen_at INTEGER,
     lease_id TEXT,
@@ -350,6 +368,15 @@ pub enum StoreError {
     AuthorityNotReady,
 }
 
+const MAX_JOB_FIT_HISTORY_ROWS: i64 = 20_000;
+const MAX_JOB_FIT_EVIDENCE_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobFitPassState {
+    pub at: i64,
+    pub truncated: bool,
+}
+
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_MIGRATION_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_WAL_RETRY_WINDOW: Duration = Duration::from_secs(10);
@@ -420,6 +447,7 @@ pub struct DroneRow {
     pub quarantine_reason: Option<String>,
     /// The borg version the drone last reported, if it reports one.
     pub version: Option<String>,
+    pub last_update_outcome: Option<UpdateOutcome>,
     pub extra_labels: Vec<String>,
     /// The trust the drone last reported.
     pub trust: Trust,
@@ -723,6 +751,160 @@ pub(crate) fn enum_from<T: DeserializeOwned>(s: &str) -> Result<T, StoreError> {
 }
 
 impl Store {
+    /// Keep the latest bounded, direct fit observation for each GitHub job.
+    /// This table is diagnostic-only and never participates in allocation.
+    pub async fn record_job_fit_history(
+        &self,
+        records: &[crate::allocator::JobFitObservation],
+        at: i64,
+        truncated: bool,
+        retention_secs: u64,
+    ) -> Result<(), StoreError> {
+        self.record_job_fit_history_with_start(records, None, at, truncated, retention_secs)
+            .await
+    }
+
+    /// Record one observed start alongside the bounded fit pass, when available.
+    pub async fn record_job_fit_history_with_start(
+        &self,
+        records: &[crate::allocator::JobFitObservation],
+        started_job: Option<(&str, u64, u64, i64)>,
+        at: i64,
+        truncated: bool,
+        retention_secs: u64,
+    ) -> Result<(), StoreError> {
+        if records.len() > crate::allocator::MAX_JOB_FIT_PROBES_PER_PASS {
+            return Err(StoreError::Corrupt(
+                "job fit batch exceeds diagnostic bounds".into(),
+            ));
+        }
+
+        let mut encoded = Vec::with_capacity(records.len());
+        for record in records {
+            if record.repo.is_empty() || record.repo.len() > 256 {
+                return Err(StoreError::Corrupt(
+                    "job fit repository exceeds diagnostic bounds".into(),
+                ));
+            }
+            let evidence = to_text(record)?;
+            if evidence.len() > MAX_JOB_FIT_EVIDENCE_BYTES {
+                return Err(StoreError::Corrupt(
+                    "job fit evidence exceeds diagnostic bounds".into(),
+                ));
+            }
+            encoded.push(evidence);
+        }
+
+        let retention = i64::try_from(retention_secs).unwrap_or(i64::MAX);
+        let cutoff = at.saturating_sub(retention);
+        let mut tx = self.pool.begin().await?;
+        for (record, evidence) in records.iter().zip(encoded) {
+            let run_id = i64::try_from(record.run_id)
+                .map_err(|_| StoreError::Corrupt("job fit run id exceeds SQLite bounds".into()))?;
+            let job_id = i64::try_from(record.job_id)
+                .map_err(|_| StoreError::Corrupt("job fit job id exceeds SQLite bounds".into()))?;
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+                "INSERT INTO job_fit_history (repo, run_id, job_id, at, evidence) VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT(repo, run_id, job_id) DO UPDATE SET at = excluded.at, evidence = excluded.evidence \
+                 WHERE excluded.at >= job_fit_history.at",
+            )
+            .bind(&record.repo)
+            .bind(run_id)
+            .bind(job_id)
+            .bind(record.at)
+            .bind(evidence)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some((repo, run_id, job_id, started_at)) = started_job {
+            let run_id = i64::try_from(run_id).map_err(|_| {
+                StoreError::Corrupt("job start run id exceeds SQLite bounds".into())
+            })?;
+            let job_id = i64::try_from(job_id)
+                .map_err(|_| StoreError::Corrupt("job start id exceeds SQLite bounds".into()))?;
+            // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+            sqlx::query(
+                "UPDATE github_job_queue SET run_id = COALESCE(run_id, ?), started_at = ? \
+                 WHERE repo = ? AND job_id = ? AND started_at IS NULL \
+                   AND (run_id = ? OR run_id IS NULL)",
+            )
+            .bind(run_id)
+            .bind(started_at)
+            .bind(repo)
+            .bind(job_id)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query(
+            "INSERT INTO job_fit_pass_state (id, at, truncated) VALUES (1, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET at = excluded.at, truncated = excluded.truncated \
+             WHERE excluded.at >= job_fit_pass_state.at",
+        )
+        .bind(at)
+        .bind(i64::from(truncated))
+        .execute(&mut *tx)
+        .await?;
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query("DELETE FROM job_fit_history WHERE at < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query(
+            "DELETE FROM job_fit_history WHERE rowid NOT IN \
+             (SELECT rowid FROM job_fit_history ORDER BY at DESC, repo, run_id, job_id LIMIT ?)",
+        )
+        .bind(MAX_JOB_FIT_HISTORY_ROWS)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Latest diagnostic pass, used to suppress stale waiting-job snapshots.
+    pub(crate) async fn latest_job_fit_pass(&self) -> Result<Option<JobFitPassState>, StoreError> {
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        let row = sqlx::query("SELECT at, truncated FROM job_fit_pass_state WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(|row| {
+            Ok(JobFitPassState {
+                at: row.try_get("at")?,
+                truncated: row.try_get::<i64, _>("truncated")? != 0,
+            })
+        })
+        .transpose()
+    }
+
+    /// Exact job-identity lookup for `GET /runs/{run_id}`; no timestamp join.
+    pub async fn job_fit_history_for_run(
+        &self,
+        run_id: u64,
+        limit: i64,
+    ) -> Result<(Vec<crate::allocator::JobFitObservation>, bool), StoreError> {
+        let run_id = i64::try_from(run_id)
+            .map_err(|_| StoreError::Corrupt("job fit run id exceeds SQLite bounds".into()))?;
+        let limit = limit.clamp(1, MAX_JOB_FIT_HISTORY_ROWS);
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        let rows = sqlx::query(
+            "SELECT evidence FROM job_fit_history WHERE run_id = ? ORDER BY repo, job_id LIMIT ?",
+        )
+        .bind(run_id)
+        .bind(limit.saturating_add(1))
+        .fetch_all(&self.pool)
+        .await?;
+        let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
+        let observations = rows
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|row| from_text(&row.try_get::<String, _>("evidence")?))
+            .collect::<Result<Vec<crate::allocator::JobFitObservation>, StoreError>>()?;
+        Ok((observations, truncated))
+    }
+
     /// Historical placement cannot be derived from current heartbeats. Keep it
     /// in this existing store, bounded by rows and serialized bytes, pruning in
     /// the same transaction as insertion. Unit ownership is checked against its
@@ -1076,6 +1258,8 @@ impl Store {
             "ALTER TABLE drones ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE drones ADD COLUMN quarantine_reason TEXT",
             "ALTER TABLE drones ADD COLUMN version TEXT",
+            "ALTER TABLE drones ADD COLUMN last_update_outcome TEXT",
+            "ALTER TABLE drones ADD COLUMN last_update_received_at_ms INTEGER",
             "ALTER TABLE drones ADD COLUMN extra_labels TEXT",
             "ALTER TABLE drones ADD COLUMN bids TEXT",
             "ALTER TABLE drones ADD COLUMN quarantine_source TEXT",
@@ -1129,6 +1313,7 @@ impl Store {
             "ALTER TABLE leases ADD COLUMN job_workflow_id INTEGER",
             "ALTER TABLE leases ADD COLUMN job_workflow TEXT",
             "ALTER TABLE leases ADD COLUMN job_name TEXT",
+            "ALTER TABLE github_job_queue ADD COLUMN run_id INTEGER",
         ] {
             // sqlx-runtime-query: DDL is selected from a runtime migration list, not a query macro literal
             if let Err(e) = sqlx::query(ddl).execute(&mut *tx).await
@@ -1137,6 +1322,14 @@ impl Store {
                 return Err(e.into());
             }
         }
+        // Create after migrations so databases from older versions already
+        // have the identity columns.
+        // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS github_job_queue_run ON github_job_queue(run_id, repo, job_id)",
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1400,6 +1593,21 @@ impl Store {
         cache_stats: &[CacheStat],
         now: i64,
     ) -> Result<(), StoreError> {
+        self.record_heartbeat_with_update(name, capacity, caps, accepting, cache_stats, (now, None))
+            .await
+    }
+
+    /// Store the validated update outcome atomically with the heartbeat. A
+    /// slower older request cannot overwrite a newer received observation.
+    pub(crate) async fn record_heartbeat_with_update(
+        &self,
+        name: &str,
+        capacity: &Capacity,
+        caps: &HostCaps,
+        accepting: bool,
+        cache_stats: &[CacheStat],
+        (now, update): (i64, Option<&UpdateOutcome>),
+    ) -> Result<(), StoreError> {
         // A fresh Queen rebuilds operational drone rows from authenticated
         // heartbeats; the token mapping itself was already loaded from GCS.
         // sqlx-runtime-query: this standalone crate has no checked-in .sqlx metadata or build-time database
@@ -1411,10 +1619,17 @@ impl Store {
         .execute(&self.pool)
         .await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE drones SET last_heartbeat = ?1,
             first_heartbeat = CASE WHEN last_heartbeat IS NULL THEN ?1 ELSE first_heartbeat END,
-            capacity = ?2, caps = ?3, accepting = ?4, cache_stats = ?5 WHERE name = ?6",
+            capacity = ?2, caps = ?3, accepting = ?4, cache_stats = ?5,
+            last_update_outcome = CASE WHEN ?8 IS NOT NULL AND
+                (last_update_received_at_ms IS NULL OR ?8 > last_update_received_at_ms)
+                THEN ?7 ELSE last_update_outcome END,
+            last_update_received_at_ms = CASE WHEN ?8 IS NOT NULL AND
+                (last_update_received_at_ms IS NULL OR ?8 > last_update_received_at_ms)
+                THEN ?8 ELSE last_update_received_at_ms END
+            WHERE name = ?6",
         )
         .bind(now)
         .bind(to_text(capacity)?)
@@ -1422,8 +1637,13 @@ impl Store {
         .bind(i64::from(accepting))
         .bind(to_text(&cache_stats)?)
         .bind(name)
+        .bind(update.map(to_text).transpose()?)
+        .bind(update.map(|r| r.received_at_unix_ms))
         .execute(&self.pool)
         .await?;
+        if update.is_some() && written.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
         Ok(())
     }
 
@@ -1508,7 +1728,7 @@ impl Store {
     pub async fn drones(&self) -> Result<Vec<DroneRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT name, enrolled_at, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, extra_labels, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
+            "SELECT name, enrolled_at, last_heartbeat, first_heartbeat, capacity, caps, accepting, cache_stats, quarantined, quarantine_reason, version, last_update_outcome, extra_labels, quarantine_source, quarantined_at, probation_since, quarantine_strikes, health_cleared_at, version_since, reclaim, env_facts, trust, runs_units, silent_from, silent_until, suspect_until FROM drones ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1538,6 +1758,11 @@ impl Store {
                     quarantined: r.get::<i64, _>("quarantined") != 0,
                     quarantine_reason: r.get("quarantine_reason"),
                     version: r.get("version"),
+                    last_update_outcome: r
+                        .get::<Option<String>, _>("last_update_outcome")
+                        .as_deref()
+                        .map(from_text)
+                        .transpose()?,
                     extra_labels: labels
                         .as_deref()
                         .map(from_text)
