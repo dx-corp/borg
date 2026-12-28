@@ -2742,9 +2742,12 @@ budget, so an owner can say "this PC gives at most 8 vCPUs and 24 GiB".
 5. The exit code, duration and peak memory of the job are reported to the
    queen. A lease with a cgroup reports two peaks: `peak_rss_mib`, its working
    set, which counts the active page cache, and `peak_held_mib`, which leaves
-   out cached files no process maps. Without the second, no reading raises
-   a job above the heavy class. The first lease to report it brings its job back to the class size, or to what it held where that is
-   more; `job_memory.min_samples` of them size the job by it alone.
+   out cached files no process maps. Before any held reading, an RSS-only
+   reading does not raise a job above the heavy class except for an OOM kill.
+   Earlier RSS-only observations lose influence once held readings arrive;
+   RSS-only observations that finish at or after the first held reading still
+   contribute to reservations, including after `job_memory.min_samples` held
+   readings. A mixed rollout cannot silently discard a newer, larger peak.
 
 ### Host caches
 

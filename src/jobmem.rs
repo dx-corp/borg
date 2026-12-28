@@ -57,9 +57,11 @@
 //! caches more, is learned as needing more, and is given more again. On
 //! 2026-12-28 the PR test shards reserved 36 to 64 GiB this way, and few
 //! drones could host one. `peak_held_mib` leaves that cache out. The first
-//! lease to report it stops the older readings raising the job above its
-//! class size; once `min_samples` do, only those teach the job. Until then
-//! they raise no job above the heavy class. Every heavy runner is minted for
+//! lease to report it caps earlier RSS-only readings; after `min_samples`
+//! held readings those earlier observations no longer teach the job. RSS-only
+//! observations finishing at or after the first held reading still count:
+//! an older drone may have run a genuinely larger job during rollout. Before
+//! any held reading, the heavy-class ceiling remains. Every heavy runner is minted for
 //! the largest queued job, so one such reading had all of them reserve 42 GiB:
 //! hetzner-ci-1 was booked full while it used 18 of 125 GiB, and the jobs
 //! that would have reported a better reading waited for a runner.
@@ -353,6 +355,8 @@ pub fn build_job_memory(
         peaks: Vec<u64>,
         /// The peaks outside the droppable page cache, where reported.
         held: Vec<u64>,
+        first_held_finish: Option<i64>,
+        rss_only: Vec<(i64, u64)>,
         /// Of `peaks`, those that may raise the job above its class size,
         /// where some may not ([`summed_rss`]).
         unsummed: Vec<u64>,
@@ -414,6 +418,8 @@ pub fn build_job_memory(
         let acc = by.entry(key).or_insert(Acc {
             peaks: Vec::new(),
             held: Vec::new(),
+            first_held_finish: None,
+            rss_only: Vec::new(),
             unsummed: Vec::new(),
             summed: false,
             oom_kills: 0,
@@ -428,7 +434,15 @@ pub fn build_job_memory(
         {
             acc.workflow = Some((sample.finished_at, name.clone()));
         }
-        acc.held.extend(sample.peak_held_mib);
+        if let Some(held) = sample.peak_held_mib {
+            acc.held.push(held);
+            acc.first_held_finish = Some(
+                acc.first_held_finish
+                    .map_or(sample.finished_at, |first| first.min(sample.finished_at)),
+            );
+        } else if let Some(peak) = sample.peak_rss_mib {
+            acc.rss_only.push((sample.finished_at, peak));
+        }
         if let Some(peak) = sample.peak_rss_mib {
             acc.peaks.push(peak);
             if summed {
@@ -454,21 +468,30 @@ pub fn build_job_memory(
     let heavy_mem = classes.spec(Class::Heavy).mem_mib;
     let mut jobs = BTreeMap::new();
     for (key, mut acc) in by {
-        // Readings with cache in them cannot raise the job above its class
-        // size once one without it exists, nor above the heavy class before:
-        // what the job was seen to hold can, and so can an OOM kill. With
-        // enough readings without cache only those count, and nothing caps
-        // them.
+        // Keep same-second completions because their order is unknown.
+        let current_rss = acc.rss_only.iter().filter_map(|&(finished, peak)| {
+            acc.first_held_finish
+                .filter(|&first| finished >= first)
+                .map(|_| peak)
+        });
+        // With no held evidence, retain the heavy-class ceiling. Once held
+        // evidence exists, cap the influence of earlier RSS-only readings
+        // at the largest current observation (with margin) or an OOM kill.
+        // After quorum, omit earlier RSS-only readings, but keep fresh
+        // unknown observations alongside the held readings.
         let cap = if acc.held.len() >= min.max(1) {
             acc.peaks = std::mem::take(&mut acc.held);
+            acc.peaks.extend(current_rss);
             acc.summed = false;
             u64::MAX
         } else {
             let seen = acc
                 .held
                 .iter()
+                .copied()
+                .chain(current_rss)
                 .max()
-                .map_or(heavy_mem, |&held| scaled(held, s.margin_pct));
+                .map_or(heavy_mem, |peak| scaled(peak, s.margin_pct));
             seen.max(acc.oom_need).max(classes.spec(key.class).mem_mib)
         };
         acc.peaks.sort_unstable();
@@ -933,11 +956,109 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_rss_only_run_still_sets_the_floor_during_a_mixed_rollout() {
+        let name = "mixed-rollout";
+        let class = Class::Heavy;
+        let classes = Classes::default();
+        let class_mem = classes.spec(class).mem_mib;
+        let older = vec![
+            JobSample {
+                finished_at: 900,
+                ..cached_sample(name, class, 50_000)
+            };
+            12
+        ];
+        let held = |finished_at| JobSample {
+            finished_at,
+            peak_held_mib: Some(6_144),
+            ..sample(name, class, 38_000)
+        };
+        let fresh = cached_sample(name, class, 28_672);
+        let reservation = |samples: &[JobSample]| learn(samples).reserve_for(job(name, class));
+
+        // Keep the old heavy-class ceiling when there is no held observation.
+        assert_eq!(reservation(&older), Some(rounded(class_mem)));
+        for (count, expected) in [(1, 35_840), (5, 35_840), (40, 28_672)] {
+            let mut mixed = older.clone();
+            mixed.push(JobSample {
+                finished_at: 980,
+                ..fresh.clone()
+            });
+            mixed.extend((0..count).map(|_| held(980)));
+            // Same-second and unordered completion evidence is not historical.
+            assert_eq!(reservation(&mixed), Some(expected), "{count} held samples");
+        }
+
+        let mut mixed = older.clone();
+        mixed.extend((0..40).map(|_| held(980)));
+        mixed.push(JobSample {
+            finished_at: 990,
+            ..fresh
+        });
+        let profiles = learn(&mixed);
+        assert_eq!(profiles.reserve_for(job(name, class)), Some(28_672));
+        assert_eq!(
+            mint_mem(&profiles, &classes, [(Scope::Main, job(name, class))])
+                .get(&(class, Scope::Main)),
+            Some(&28_672)
+        );
+        // A previous real over-limit peak must not be hidden by a nominal
+        // cgroup cap; some drones do not enforce it.
+        assert_eq!(
+            bound_reserve(
+                &profiles,
+                class_mem,
+                (Some(class_mem), None),
+                job(name, class)
+            ),
+            Some(28_672)
+        );
+
+        let mut large_held = vec![held(980); 5];
+        large_held[0].peak_held_mib = Some(36_864);
+        large_held.push(JobSample {
+            finished_at: 990,
+            ..cached_sample(name, class, 1_024)
+        });
+        assert_eq!(reservation(&large_held), Some(46_080));
+
+        // Keep #37053's different OOM treatment for RSS-only versus held
+        // measurements even when the older reading is excluded from learning.
+        let mut killed = older;
+        killed.extend((0..5).map(|_| held(980)));
+        killed.push(JobSample {
+            finished_at: 910,
+            oom_killed: true,
+            ..cached_sample(name, class, 28_672)
+        });
+        assert_eq!(reservation(&killed), Some(28_672));
+        killed.push(JobSample {
+            oom_killed: true,
+            ..held(990)
+        });
+        assert_eq!(reservation(&killed), Some(28_672));
+        killed.push(JobSample {
+            peak_held_mib: Some(15_000),
+            oom_killed: true,
+            ..held(990)
+        });
+        assert_eq!(reservation(&killed), Some(30_016));
+    }
+
+    #[test]
     fn page_cache_stops_teaching_a_job_once_its_runs_report_without_it() {
         let shard = "merge-gate-tests (rest-1-of-4)";
         let class = Class::Heavy;
         // Every run fills its limit with cache and holds a few GiB.
-        let cached = |n: usize| vec![cached_sample(shard, class, 37_447); n];
+        let cached = |n: usize| {
+            vec![
+                JobSample {
+                    finished_at: 900,
+                    ..cached_sample(shard, class, 37_447)
+                };
+                n
+            ]
+        };
         let held = |n: usize, peak| {
             vec![
                 JobSample {
