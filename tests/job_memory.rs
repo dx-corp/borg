@@ -237,6 +237,7 @@ async fn pr_only_pending_lease_does_not_grow_to_cover_main_when_pr_leaves() {
             expires_at: now + 600,
             reserve_mib: Some(8512),
             work_disk_mib: None,
+            job_disk_mib: None,
             ..LeaseRow::new(id, DRONE, Class::Medium, Scope::Pr)
         };
         store.insert_lease(&row).await.unwrap();
@@ -686,6 +687,7 @@ async fn the_kill_switch_resets_a_lease_that_was_already_sized() {
             expires_at: now + 600,
             reserve_mib: Some(LEARNED_MIB),
             work_disk_mib: None,
+            job_disk_mib: None,
             ..LeaseRow::new(id, DRONE, Class::Medium, Scope::Main)
         };
         let store = h.queen.store();

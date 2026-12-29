@@ -410,3 +410,61 @@ fn cargo_placement_respects_drone_trust_on_this_host_and_elsewhere() {
         }
     }
 }
+
+#[test]
+fn a_workstation_that_lends_light_slots_still_sends_its_heavy_checks_away() {
+    // dev-desktop taking runner leases: light units only, and no heavy slot.
+    let lending = json!({"drones": [
+        {"hostname": "dev-desktop", "kind": "lxc", "runs_units": true, "accepting": true,
+         "fresh": true, "disallowed_unit_classes": ["medium", "heavy"],
+         "theoretical_slots": {"light": 4, "medium": 0, "heavy": 0}},
+        {"hostname": "gha-heavy", "kind": "lxc", "runs_units": true, "accepting": true,
+         "fresh": true, "theoretical_slots": {"light": 8, "medium": 3, "heavy": 1}},
+    ]});
+    let from = |status: &Value, class| {
+        placeable_here_or_elsewhere_in(status, "dev-desktop", "linux-x86_64", class, Scope::Pr)
+    };
+    // Its own slot serves a light check; another drone's serves a heavy one.
+    assert!(from(&lending, Class::Light).is_ok());
+    assert!(from(&lending, Class::Heavy).is_ok());
+    assert!(placeable_in(&lending, "dev-desktop", Class::Heavy, Scope::Pr).is_err());
+
+    // While its people build it advertises no room at all, and a light
+    // check goes away too.
+    let busy = json!({"drones": [
+        {"hostname": "dev-desktop", "kind": "lxc", "runs_units": true, "accepting": true,
+         "fresh": true, "disallowed_unit_classes": ["medium", "heavy"],
+         "theoretical_slots": {"light": 0, "medium": 0, "heavy": 0}},
+        {"hostname": "gha-heavy", "kind": "lxc", "runs_units": true, "accepting": true,
+         "fresh": true, "theoretical_slots": {"light": 8, "medium": 3, "heavy": 1}},
+    ]});
+    assert!(from(&busy, Class::Light).is_ok());
+
+    // With no other drone for the class the build stays here, and both
+    // reasons are given.
+    let alone = json!({"drones": [
+        {"hostname": "dev-desktop", "kind": "lxc", "runs_units": true, "accepting": true,
+         "fresh": true, "disallowed_unit_classes": ["medium", "heavy"],
+         "theoretical_slots": {"light": 4, "medium": 0, "heavy": 0}},
+        {"hostname": "wsl-host", "kind": "wsl", "runs_units": true, "accepting": true,
+         "fresh": true, "disallowed_unit_classes": ["medium", "heavy"],
+         "theoretical_slots": {"light": 8, "medium": 2, "heavy": 1}},
+    ]});
+    let why = from(&alone, Class::Heavy).unwrap_err();
+    assert!(
+        why.starts_with("the queen cannot place heavy work on this host")
+            && why.contains(", and no other linux-x86_64 drone can take heavy work"),
+        "{why}"
+    );
+    // A Mac's status names no platform to match, so its work never leaves.
+    assert!(
+        placeable_here_or_elsewhere_in(
+            &lending,
+            "dev-desktop",
+            "macos-aarch64",
+            Class::Heavy,
+            Scope::Pr
+        )
+        .is_err()
+    );
+}

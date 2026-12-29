@@ -14,9 +14,24 @@ use crate::store::{LeaseRow, LeaseStatus};
 /// A lease row as the allocator sees it; its disk labels set its floor and
 /// its job's learned reservation, if it has one, its memory. Once it runs,
 /// what its job has written is in the drone's free reading, so only the rest
-/// of what the labels ask for is still its own.
+/// of what was asked for is still its own.
+///
+/// What was asked for is the running job's own `borg-disk-<N>g`, once the
+/// queen has seen that job ([`LeaseRow::job_disk_mib`]), not the runner's.
+/// GitHub hands a runner any job whose labels it carries, so a runner minted
+/// for a disk-labelled job also takes the unlabelled jobs of its class, and
+/// most do while older unlabelled jobs are queued. Such a job holds what it
+/// holds on any other runner, the running reserve. On 2026-12-29 the six
+/// 48-vCPU cloud drones each refused every class for disk with 100 to 150
+/// GiB free and 10 to 30 vCPU idle: their running jobs had asked for no disk
+/// and were charged the 48 GiB of the runners that took them.
 pub(crate) fn as_active(l: &LeaseRow) -> ActiveLease {
-    let asked = disk_labels_mib(&l.labels);
+    let minted = disk_labels_mib(&l.labels);
+    // Until the job is known the runner's label stands: the larger hold.
+    let asked = match (l.state, l.job_disk_mib) {
+        (LeaseStatus::Running, Some(job)) => (job > 0).then_some(job),
+        _ => minted,
+    };
     ActiveLease {
         drone_id: l.drone.clone(),
         class: l.class,
@@ -409,6 +424,7 @@ mod tests {
             expires_at: i64::MAX,
             reserve_mib: None,
             work_disk_mib: None,
+            job_disk_mib: None,
         }
     }
 
@@ -428,6 +444,34 @@ mod tests {
         assert_eq!(hold(LeaseStatus::Running, gib(50)), gib(22));
         assert_eq!(hold(LeaseStatus::Running, gib(80)), gib(0));
         assert_eq!(hold(LeaseStatus::Running, None), None);
+    }
+
+    #[test]
+    fn a_running_lease_holds_what_its_job_asked_for_not_what_its_runner_was_minted_with() {
+        // A runner minted for a `borg-disk-48g` job. GitHub hands it any
+        // heavy job, and the drone has seen 2 GiB written under the lease.
+        let hold = |state, job_disk_mib| {
+            as_active(&LeaseRow {
+                labels: vec!["borg-disk-48g".into()],
+                work_disk_mib: Some(2 * 1024),
+                job_disk_mib,
+                ..row("rust", Class::Heavy, state)
+            })
+            .disk_mib
+        };
+        let gib = |n: u64| Some(n * 1024);
+        // The queen has not seen its job yet: the runner's label stands.
+        assert_eq!(hold(LeaseStatus::Running, None), gib(46));
+        // The job asked for the same 48 GiB: what it has not written.
+        assert_eq!(hold(LeaseStatus::Running, gib(48)), gib(46));
+        // A smaller ask of its own is what the job keeps.
+        assert_eq!(hold(LeaseStatus::Running, gib(32)), gib(30));
+        // The job asked for no disk: it keeps its class's running reserve
+        // alone, like the same job on a runner without the label.
+        assert_eq!(hold(LeaseStatus::Running, Some(0)), None);
+        // Not started, the runner can still take the job it was minted for.
+        assert_eq!(hold(LeaseStatus::Pending, Some(0)), gib(48));
+        assert_eq!(hold(LeaseStatus::Standby, None), gib(48));
     }
 
     fn unmet(class: Class) -> Unmet {

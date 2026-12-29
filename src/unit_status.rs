@@ -490,18 +490,47 @@ pub async fn placeable_elsewhere(
     )
 }
 
-/// [`placeable_in`] against the live queen. Without a hostname from the
-/// drone (an older drone) nothing is known, which is not a refusal.
-pub async fn placeable_here(
+/// Whether a unit from the host whose drone reports `hostname`, and takes
+/// fleet work, can be placed: on that drone ([`placeable_in`]) or, when the
+/// queen gives it no slot for `class`, on another drone of `platform`
+/// ([`placeable_elsewhere_in`]). A shared workstation that lends the fleet a
+/// few light slots runs light units only (`units.drone_classes`) and
+/// advertises no room while its own people build, so its heavy checks still
+/// go to the drones that take them instead of building on the workstation.
+pub fn placeable_here_or_elsewhere_in(
+    status: &Value,
+    hostname: &str,
+    platform: &str,
+    class: Class,
+    scope: Scope,
+) -> Result<(), String> {
+    let Err(here) = placeable_in(status, hostname, class, scope) else {
+        return Ok(());
+    };
+    placeable_elsewhere_in(status, Some(hostname), platform, class, scope)
+        .map_err(|elsewhere| format!("{here}, and {elsewhere}"))
+}
+
+/// [`placeable_here_or_elsewhere_in`] against the live queen. Without a
+/// hostname from the drone (an older drone) nothing is known, which is not a
+/// refusal.
+pub async fn placeable_here_or_elsewhere(
     queen: &str,
     hostname: Option<&str>,
+    platform: &str,
     class: Class,
     scope: Scope,
 ) -> Result<(), String> {
     let Some(hostname) = hostname else {
         return Ok(());
     };
-    placeable_in(&queen_status(queen).await?, hostname, class, scope)
+    placeable_here_or_elsewhere_in(
+        &queen_status(queen).await?,
+        hostname,
+        platform,
+        class,
+        scope,
+    )
 }
 
 /// Ask the queen (when given), explain this client's queued units, and ask

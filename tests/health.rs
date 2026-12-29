@@ -56,6 +56,7 @@ impl Fleet {
             expires_at: 0,
             reserve_mib: None,
             work_disk_mib: None,
+            job_disk_mib: None,
         };
         let t = JobTelemetry {
             job_name: "job".into(),
@@ -91,6 +92,7 @@ impl Fleet {
             expires_at: 0,
             reserve_mib: None,
             work_disk_mib: None,
+            job_disk_mib: None,
         };
         let t = JobTelemetry {
             job_name: format!("job (shard {offset})"),

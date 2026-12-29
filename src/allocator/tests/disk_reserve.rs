@@ -218,3 +218,84 @@ fn a_running_lease_keeps_what_its_job_asked_for_and_has_not_written() {
     // A job that wrote all it asked for still keeps the reserve.
     assert_eq!(running(Some(0)).disk_hold_on(&drone), 4 * 1024);
 }
+
+/// gcp-shared-q1c962d8 at 2026-12-29 08:59 UTC: 46 vCPU and 184 GiB of
+/// budget, 137,755 MiB of work disk free, six heavy jobs running. None of the
+/// six asked for disk. `label_held` of them are charged the 48 GiB of a
+/// runner minted for a `borg-disk-48g` job, less the 2.5 GiB written under
+/// the lease's own directory.
+fn stranded_shared(label_held: usize) -> (DroneState, Vec<ActiveLease>) {
+    let drone = DroneState {
+        vcpu: 46,
+        mem_mib: 188_416,
+        work_free_mib: Some(137_755),
+        disk_reserve_mib: Class::ALL.into_iter().map(|c| (c, 4 * 1024)).collect(),
+        ..disk_bound_main_1()
+    };
+    let running = |disk_mib| ActiveLease {
+        disk_mib,
+        mem_mib: Some(14 * 1024),
+        ..lease("borg-main-1", Class::Heavy, Scope::Pr, LeaseState::Running)
+    };
+    let leases = (0..6)
+        .map(|i| running((i < label_held).then_some(48 * 1024 - 2560)))
+        .collect();
+    (drone, leases)
+}
+
+#[test]
+fn a_job_that_asked_for_no_disk_does_not_strand_the_drone_that_runs_it() {
+    let classes = live_classes();
+    let mint = MintMem::new();
+    let sizes = (&classes, &mint);
+    let slots = |drone: &DroneState, leases: &[ActiveLease]| {
+        Class::ALL.map(|class| admissible_slots(drone, leases, class, sizes))
+    };
+    // Charged what the runners that took them were minted with, three of
+    // the six hold more than the disk has free: nothing starts, of any
+    // class, beside 22 idle vCPU and 100 GiB of idle memory.
+    let (drone, leases) = stranded_shared(3);
+    assert_eq!(disk_held_mib(&drone, &leases), 152_064);
+    assert_eq!(slots(&drone, &leases), [0, 0, 0]);
+    for class in Class::ALL {
+        assert_eq!(slot_limit(&drone, &leases, class, sizes), SlotLimit::Disk);
+    }
+    // Holding the running reserve, as the same jobs do on any other runner,
+    // they leave 113,179 MiB: three heavy floors, and eleven light or medium
+    // ones. Disk is still the first thing a new lease runs out of.
+    let (drone, leases) = stranded_shared(0);
+    assert_eq!(disk_held_mib(&drone, &leases), 6 * 4096);
+    assert_eq!(slots(&drone, &leases), [11, 11, 3]);
+    assert_eq!(
+        slot_limit(&drone, &leases, Class::Heavy, sizes),
+        SlotLimit::Disk
+    );
+    // With disk to spare a heavy lease runs out of vCPU first (five slots,
+    // as many as memory holds), and under an owner's cap of six leases, of
+    // the cap.
+    let roomy = DroneState {
+        work_free_mib: Some(400 * 1024),
+        ..drone
+    };
+    assert_eq!(slots(&roomy, &leases), [22, 11, 5]);
+    assert_eq!(
+        slot_limit(&roomy, &leases, Class::Heavy, sizes),
+        SlotLimit::Cpu
+    );
+    let capped = DroneState {
+        max_leases: Some(6),
+        ..roomy
+    };
+    assert_eq!(
+        slot_limit(&capped, &leases, Class::Heavy, sizes),
+        SlotLimit::Cap
+    );
+    let draining = DroneState {
+        accepting: false,
+        ..capped
+    };
+    assert_eq!(
+        slot_limit(&draining, &leases, Class::Heavy, sizes),
+        SlotLimit::NotAccepting
+    );
+}

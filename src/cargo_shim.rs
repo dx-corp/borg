@@ -961,15 +961,23 @@ async fn run_fleet(
     if queen.is_none() || token.is_none() {
         return Err("no queen or client token is configured".to_owned());
     }
-    // A unit runs on this host's drone when it takes fleet work. When it
-    // does not (a shared workstation whose drone only admits local builds),
+    // A unit runs on this host's drone when it takes fleet work and has a
+    // slot for the class. When it does not (a shared workstation whose
+    // drone only admits local builds, or lends the fleet light slots only),
     // another drone of this platform may; with neither, a unit would only
     // wait out its pickup limit, so the fleet is asked only for a running
     // unit to join or a receipt to reuse.
     let socket = admission::default_socket();
     let placement = match (admission::status(&socket).await, queen.as_deref()) {
         (Ok(drone), Some(queen)) if drone.fleet_ready() => {
-            crate::unit_status::placeable_here(queen, drone.hostname.as_deref(), class, scope).await
+            crate::unit_status::placeable_here_or_elsewhere(
+                queen,
+                drone.hostname.as_deref(),
+                &crate::run::local_platform(),
+                class,
+                scope,
+            )
+            .await
         }
         (Ok(drone), Some(queen)) => crate::unit_status::placeable_elsewhere(
             queen,

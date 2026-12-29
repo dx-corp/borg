@@ -26,7 +26,7 @@ use time::OffsetDateTime;
 mod authority;
 mod burst;
 mod capacity;
-use capacity::usable_free_slots;
+use capacity::{DroneLimits, usable_free_slots};
 mod handoff;
 mod heartbeat_fence;
 mod job_memory;
@@ -1003,6 +1003,9 @@ pub struct DroneStatus {
     /// node memory pool and closed admission / that would fit if it were empty.
     pub free_slots: BTreeMap<Class, u32>,
     pub theoretical_slots: BTreeMap<Class, u32>,
+    /// `limited_by` and `disk_held_mib`: what holds `free_slots` down.
+    #[serde(flatten)]
+    pub(crate) limits: DroneLimits,
     pub active_leases: u32,
     /// Work units placed on the drone (leased or running). They hold capacity
     /// like leases but are not counted in `active_leases`.
@@ -1355,6 +1358,7 @@ async fn build_status_with_unit_client(
         let mut budget = None;
         let mut free_slots_here = BTreeMap::new();
         let mut theoretical_here = BTreeMap::new();
+        let mut limits = DroneLimits::default();
         if let (true, Some(cap)) = (fresh, &d.capacity) {
             let mut state = d.allocator_state(cap, now);
             state.set_disk_rule(&cfg.env_contract);
@@ -1393,6 +1397,8 @@ async fn build_status_with_unit_client(
                 );
                 *free_by_class.entry(class).or_default() += free;
             }
+            let seen = (&disk, &snap.reserved_for[..], &free_slots_here);
+            limits = DroneLimits::of(&state, &held, (&cfg.classes, &mint), seen);
             budget = Some((state.mem_mib, state.vcpu, room));
             states.push(state);
         }
@@ -1435,6 +1441,7 @@ async fn build_status_with_unit_client(
             free_vcpu: budget.as_ref().map(|b| b.2.vcpu),
             free_slots: free_slots_here,
             theoretical_slots: theoretical_here,
+            limits,
             active_leases: u32::try_from(active_leases).unwrap_or(u32::MAX),
             active_units: u32::try_from(active_units).unwrap_or(u32::MAX),
             caches: d.cache_stats.clone(),
@@ -1505,7 +1512,9 @@ async fn build_status_with_unit_client(
             continue;
         };
         for (class, free) in &mut d.free_slots {
-            *free = (*free).min(live.get(class).copied().unwrap_or(0));
+            *free = d
+                .limits
+                .admit(*class, *free, live.get(class).copied().unwrap_or(0));
             *free_by_class.entry(*class).or_default() += *free;
         }
     }

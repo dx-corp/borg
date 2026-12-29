@@ -1259,6 +1259,7 @@ impl Queen {
                 reserve_mib: (grant.mem_mib != self.cfg.classes.spec(grant.class).mem_mib)
                     .then_some(grant.mem_mib),
                 work_disk_mib: None,
+                job_disk_mib: None,
             };
             let minted_at = OffsetDateTime::now_utc().unix_timestamp();
             if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
@@ -1730,6 +1731,7 @@ impl Queen {
                         expires_at: i64::MAX,
                         reserve_mib: None,
                         work_disk_mib: None,
+                        job_disk_mib: None,
                     };
                     let minted_at = OffsetDateTime::now_utc().unix_timestamp();
                     if let Err(e) = self.store.insert_minted_lease(&row, Some(minted_at)).await {
@@ -2247,6 +2249,18 @@ impl Queen {
         Ok(placed)
     }
 
+    /// Keep what the job `lease`'s runner picked up asked for in free work
+    /// disk, so the running lease holds that and not what its runner was
+    /// minted with (`coverage::as_active`). An answer without labels says
+    /// nothing, and leaves the runner's label standing.
+    async fn note_job_disk(&self, lease: &LeaseRow, job: &WorkflowJob) -> Result<(), QueenError> {
+        if let Some(labels) = job.labels.as_deref() {
+            let asked = crate::classes::disk_labels_mib(labels).unwrap_or(0);
+            self.store.set_lease_job_disk(&lease.id, asked).await?;
+        }
+        Ok(())
+    }
+
     /// Fill the existing telemetry owner from GitHub's job records. The durable
     /// binding is needed because a workflow can finish between queue polls; a
     /// transient cache would lose that final outcome on a queen restart.
@@ -2287,6 +2301,7 @@ impl Queen {
                 self.store
                     .bind_lease_host_job(&lease, repo, job.run_id, job.id, &job.name, requested)
                     .await?;
+                self.note_job_disk(&lease, job).await?;
                 let workflow = (job.workflow_id, job.workflow_name.as_deref());
                 self.store
                     .set_lease_job(&lease.id, repo, workflow, &job.name)
@@ -2342,6 +2357,7 @@ impl Queen {
             self.store
                 .bind_lease_host_job(&lease, &repo, job.run_id, job.id, &job.name, requested)
                 .await?;
+            self.note_job_disk(&lease, &job).await?;
             let workflow = (job.workflow_id, job.workflow_name.as_deref());
             self.store
                 .set_lease_job(&lease.id, &repo, workflow, &job.name)
