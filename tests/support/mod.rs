@@ -1278,6 +1278,7 @@ impl Harness {
                 expires_at: at + 600,
                 reserve_mib: None,
                 work_disk_mib: None,
+                job_disk_mib: None,
             })
             .await
             .unwrap();

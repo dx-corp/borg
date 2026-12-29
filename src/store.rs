@@ -568,6 +568,13 @@ pub struct LeaseRow {
     /// Work disk its job has written so far, MiB, as its drone last reported
     /// it; `None` from a drone that does not report it.
     pub work_disk_mib: Option<u64>,
+    /// Free work disk the job its runner picked up asked for
+    /// (`borg-disk-<N>g`), MiB; 0 when that job asked for none. `None` until
+    /// the queen has seen the job. GitHub hands a runner any job whose labels
+    /// it carries, so a runner minted for a disk-labelled job also takes the
+    /// unlabelled jobs of its class: once it runs, the lease holds what its
+    /// job asked for, not what it was minted with.
+    pub job_disk_mib: Option<u64>,
 }
 
 impl LeaseRow {
@@ -589,6 +596,7 @@ impl LeaseRow {
             expires_at: 0,
             reserve_mib: None,
             work_disk_mib: None,
+            job_disk_mib: None,
         }
     }
 }
@@ -1315,6 +1323,9 @@ impl Store {
             // Work disk the running job has written so far, as its drone last
             // reported it; NULL from a drone that does not report it.
             "ALTER TABLE leases ADD COLUMN work_disk_mib INTEGER",
+            // Free work disk the job the runner picked up asked for; 0 when
+            // it asked for none, NULL until the queen has seen the job.
+            "ALTER TABLE leases ADD COLUMN job_disk_mib INTEGER",
             // The GitHub job the lease's runner took, as job memory names a
             // job: repository, workflow id and job name, with the workflow's
             // display name. NULL until the queen has seen the job with its
@@ -2574,6 +2585,13 @@ impl Store {
             work_disk_mib: r
                 .get::<Option<i64>, _>("work_disk_mib")
                 .and_then(|v| u64::try_from(v).ok()),
+            // Only the reads of one lease or the active ones select it; any
+            // other row leaves the job unknown.
+            job_disk_mib: r
+                .try_get::<Option<i64>, _>("job_disk_mib")
+                .ok()
+                .flatten()
+                .and_then(|v| u64::try_from(v).ok()),
         })
     }
 
@@ -2581,7 +2599,7 @@ impl Store {
     pub async fn active_leases(&self) -> Result<Vec<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(
-            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, work_disk_mib FROM leases WHERE state IN ('standby', 'pending', 'running') ORDER BY created_at, id",
+            "SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, work_disk_mib, job_disk_mib FROM leases WHERE state IN ('standby', 'pending', 'running') ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2590,7 +2608,7 @@ impl Store {
 
     pub async fn lease(&self, id: &str) -> Result<Option<LeaseRow>, StoreError> {
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let row = sqlx::query("SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, work_disk_mib FROM leases WHERE id = ?")
+        let row = sqlx::query("SELECT id, drone, class, scope, labels, runner_name, runner_id, jit_config, state, created_at, expires_at, reserve_mib, work_disk_mib, job_disk_mib FROM leases WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -2827,6 +2845,19 @@ impl Store {
                 .execute(&self.pool)
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Record the free work disk the job a lease's runner picked up asked for
+    /// (`asked_mib`; 0 when it asked for none). A runner takes one job, so
+    /// this is written once and then left alone.
+    pub async fn set_lease_job_disk(&self, id: &str, asked_mib: u64) -> Result<(), StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        sqlx::query("UPDATE leases SET job_disk_mib = ?1 WHERE id = ?2 AND job_disk_mib IS NOT ?1")
+            .bind(i64::try_from(asked_mib).unwrap_or(i64::MAX))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

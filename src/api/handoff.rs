@@ -154,6 +154,7 @@ mod tests {
             expires_at: 0,
             reserve_mib: None,
             work_disk_mib: None,
+            job_disk_mib: None,
         }
     }
 

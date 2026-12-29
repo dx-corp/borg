@@ -150,3 +150,75 @@ pub(crate) fn admissible_slots(
     free_slots(drone, &room, class, &class_mint_spec(classes, mint, class))
         .min(DiskLedger::new(drone, held).slots(drone.disk_need(class)))
 }
+
+/// What leaves a class its free slots on a drone: the first thing a new lease
+/// of the class would run out of there. `/status` names it per drone and
+/// class, so a drone that takes nothing with vCPU and memory idle says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SlotLimit {
+    /// vCPU left after the leases it holds.
+    Cpu,
+    /// Memory left after the leases it holds, or a budget under the class
+    /// size.
+    Memory,
+    /// Work disk left after what its leases hold ([`DiskLedger`]), or a
+    /// reading below the class's floor.
+    Disk,
+    /// The owner's lease cap, or its cap on the class.
+    Cap,
+    /// The drone has room and is held for a starving job of another class.
+    Reservation,
+    /// Live readings admit less than the budget does: memory in use, the
+    /// node's memory pool, or CPU and memory pressure.
+    Admission,
+    /// The build environment contract, or Docker the class needs.
+    Environment,
+    /// The drone takes no new leases (draining, yielding or cordoned).
+    NotAccepting,
+}
+
+/// The scarcest of what [`admissible_slots`] takes the least of for `class`
+/// on `drone` beside `held`: vCPU, memory, disk or a cap, the first of them
+/// on a tie.
+pub(crate) fn slot_limit(
+    drone: &DroneState,
+    held: &[ActiveLease],
+    class: Class,
+    (classes, mint): (&Classes, &MintMem),
+) -> SlotLimit {
+    if !drone.accepting {
+        return SlotLimit::NotAccepting;
+    }
+    let spec = drone.sized(&class_mint_spec(classes, mint, class));
+    if spec.docker && !drone.docker {
+        return SlotLimit::Environment;
+    }
+    if drone.mem_mib < classes.spec(class).mem_mib {
+        return SlotLimit::Memory;
+    }
+    let room = free_room(drone, held, classes);
+    let by_cap = room
+        .leases_left
+        .into_iter()
+        .chain(room.class_left.get(&class).copied())
+        .min()
+        .map_or(u64::MAX, u64::from);
+    let by_disk = DiskLedger::new(drone, held).slots(drone.disk_need(class));
+    [
+        (u64::from(room.vcpu / spec.vcpu.max(1)), SlotLimit::Cpu),
+        (room.mem_mib / spec.mem_mib.max(1), SlotLimit::Memory),
+        (u64::from(by_disk), SlotLimit::Disk),
+        (by_cap, SlotLimit::Cap),
+    ]
+    .into_iter()
+    .min_by_key(|&(slots, _)| slots)
+    .map_or(SlotLimit::Cpu, |(_, limit)| limit)
+}
+
+/// Work disk the leases `held` on `drone` hold against new starts, MiB.
+pub(crate) fn disk_held_mib(drone: &DroneState, held: &[ActiveLease]) -> u64 {
+    held.iter()
+        .filter(|l| l.drone_id == drone.id)
+        .fold(0u64, |sum, l| sum.saturating_add(l.disk_hold_on(drone)))
+}

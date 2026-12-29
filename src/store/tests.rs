@@ -16,6 +16,7 @@ fn lease(id: &str, drone: &str) -> LeaseRow {
         expires_at: 400,
         reserve_mib: None,
         work_disk_mib: None,
+        job_disk_mib: None,
     }
 }
 
@@ -652,6 +653,26 @@ async fn work_disk_is_recorded_for_the_leases_their_own_drone_runs() {
         .collect();
     // "b" started and has not been sampled; "c" belongs to another drone.
     assert_eq!(recorded, [("a", Some(5000)), ("b", Some(0)), ("c", None)]);
+}
+
+#[tokio::test]
+async fn the_disk_a_lease_job_asked_for_is_kept_once_its_job_is_known() {
+    let s = store_with("d1").await;
+    for id in ["a", "b", "c"] {
+        s.insert_lease(&lease(id, "d1")).await.unwrap();
+    }
+    s.set_lease_job_disk("a", 48 * 1024).await.unwrap();
+    // A job that asked for none is known too, and differs from one not seen.
+    s.set_lease_job_disk("b", 0).await.unwrap();
+    s.set_lease_job_disk("b", 0).await.unwrap();
+    let rows = s.active_leases().await.unwrap();
+    let asked: Vec<_> = rows
+        .iter()
+        .map(|l| (l.id.as_str(), l.job_disk_mib))
+        .collect();
+    assert_eq!(asked, [("a", Some(49_152)), ("b", Some(0)), ("c", None)]);
+    let one = s.lease("a").await.unwrap().expect("lease a");
+    assert_eq!(one.job_disk_mib, Some(49_152));
 }
 
 #[tokio::test]

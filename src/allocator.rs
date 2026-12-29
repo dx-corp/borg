@@ -2910,7 +2910,7 @@ fn allocate_inner(
 }
 
 mod disk;
-pub(crate) use disk::{DiskLedger, admissible_slots};
+pub(crate) use disk::{DiskLedger, SlotLimit, admissible_slots, disk_held_mib, slot_limit};
 mod fit;
 use fit::{FitLadders, PendingCoverage};
 pub use fit::{FitSkip, FitStep, MintFit, MintFits, SKIP_BOUND_SECS};
