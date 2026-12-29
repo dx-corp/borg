@@ -813,7 +813,8 @@ rust/tools/borg/scripts/install-cargo-shim.sh --zshenv
 ```
 
 **Install on a shared Linux host (dev-desktop).** Its drone runs as `borg`
-and takes no leases (`accept_leases: false`); its `local_admission` block
+and lends the fleet four light slots under owner caps (`docs/operations/borg.md`,
+"dev-desktop: a workstation that lends light slots"); its `local_admission` block
 sizes the budget for 16 CPUs and 48 GiB (heavy 18 GiB, medium 8 GiB, light
 3 GiB), with the socket at
 `/var/lib/borg/admission.sock` (mode 0660, group `borg`). Put that block in
