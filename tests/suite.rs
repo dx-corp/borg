@@ -12,6 +12,7 @@ mod board;
 mod breaker;
 mod burst;
 mod capacity;
+mod checks;
 mod config_fetch;
 mod contract;
 mod control;

@@ -1,0 +1,28 @@
+# A small check list for the borg tests. The repository's own list is
+# config/borg/pr-checks.toml.
+
+[[check]]
+id = "plan"
+argv = ["sh", "-c", "echo plan"]
+class = "light"
+
+[[check]]
+id = "fmt"
+argv = ["sh", "-c", "echo fmt"]
+class = "light"
+paths = ["rust/**"]
+timeout_secs = 600
+
+[[check]]
+id = "clippy"
+argv = ["sh", "-c", "echo clippy"]
+class = "light"
+paths = ["rust/**"]
+needs = ["fmt"]
+
+[[check]]
+id = "docs"
+argv = ["sh", "-c", "echo docs"]
+class = "light"
+paths = ["docs/**", "*.md"]
+required = false

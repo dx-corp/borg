@@ -17,6 +17,7 @@ pub mod bid;
 pub mod board;
 pub mod burst;
 pub mod cargo_shim;
+pub mod checks;
 pub mod classes;
 pub mod client_registration;
 pub mod config;
