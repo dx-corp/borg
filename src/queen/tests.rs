@@ -639,6 +639,7 @@ fn queued_unit(class: Class, scope: Scope, state: UnitState, awaiting_bundle: bo
         scope,
         supersede_key: None,
         record: false,
+        background: false,
     }
 }
 

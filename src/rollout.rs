@@ -36,9 +36,15 @@
 //!    reason ([`RolloutState::canary_replacements`]).
 //! 2. **Waves.** Then `waves_pct` percent of the eligible fleet at a time
 //!    (default 25, 50, 100). A wave passes after `soak_secs` and `wave_jobs`
-//!    jobs on the new version, with all checks agreeing. After the last wave the
-//!    rollout is complete and every drone, including new ones, is told the
-//!    target.
+//!    jobs on the new version, with all checks agreeing. A wave is told when
+//!    that share of the drones that can update now is told: a member that
+//!    left the fleet, went silent or is held is not counted. After the last
+//!    wave the rollout is complete. A drone still on another version is then
+//!    told the target under the same capacity rules as in a wave, and keeps
+//!    its version meanwhile ([`RolloutState::deferred`]); every other drone,
+//!    including new ones, is told the target. The last wave does not wait
+//!    for a busy drone that is the last in service for a scope or a label:
+//!    nothing bounds that wait, so it is told after completion, once idle.
 //!
 //! Checks, evaluated every pass against a control group (the drones still on the
 //! previous version, same period):
@@ -73,7 +79,11 @@
 //! waited `pause_when_queued_secs`, no drone that can run that class is told,
 //! for at most `max_pause_secs` of a stage, except a drone holding no active
 //! runner lease or work unit: it has nothing to drain and updates at once. The canary stage is
-//! unchanged.
+//! unchanged. Every drone a pass does not tell is named in `waiting` with its
+//! reason. The same rules hold once the rollout is complete; there, a told
+//! drone that does not update within `update_timeout_secs` of going idle (or
+//! still takes work that long after it was told) is no longer waited for,
+//! since a complete rollout halts nothing.
 //!
 //! Any failing check **halts** the rollout and **rolls back**: every drone is
 //! told the previous version. A halted rollout stays halted until an operator
@@ -377,6 +387,12 @@ pub struct RolloutState {
     /// downgrade, and take no work.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub released: BTreeMap<String, String>,
+    /// Once the rollout is complete: drones not yet told the target, and
+    /// the version each runs. Each is told to keep that version until a pass
+    /// can tell it the target within the capacity rules of a wave; a
+    /// drone not named here, a new one included, is told the target.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred: BTreeMap<String, String>,
     pub halted_reason: Option<String>,
 }
 
@@ -498,7 +514,9 @@ pub struct Advance {
 /// canary the version it runs.
 pub fn desired_for<'a>(state: &'a RolloutState, name: &str) -> &'a str {
     match state.phase {
-        Phase::Complete => &state.target,
+        // A drone the capacity rules still hold back keeps the version it
+        // runs; every other drone, a new one included, gets the target.
+        Phase::Complete => state.deferred.get(name).unwrap_or(&state.target),
         Phase::Halted => &state.previous,
         Phase::Canary | Phase::Wave => {
             if state.members.iter().any(|m| m == name) {
@@ -670,8 +688,40 @@ fn last_label_carrier<'a>(
     })
 }
 
-/// Tell drones the target, by name, until the wave has `want` members, as far
-/// as capacity allows (see the module docs). Returns why it stopped short.
+/// A drone that could be told the target and was not, this pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refusal {
+    name: String,
+    why: String,
+    /// It waits for its own work to end or for another host to take that
+    /// work (the last drone in service for a scope or a label), not for the
+    /// drones now updating. Nothing bounds that wait, so the last wave does
+    /// not hold the rollout for it: the drone is told once the rollout is
+    /// complete, under the same rules ([`settle`]).
+    until_idle: bool,
+}
+
+/// How many of the drones that can update now (fresh and schedulable) are
+/// told the target. A member that left the fleet, went silent or is held is
+/// not one of them: [`wave_want`] does not count it either. Counting every
+/// name in `members` let a wave pass for told with drones untold: on
+/// 2026-12-30 two deleted burst drones and one just quarantined made 12
+/// members of a fleet of 12, and three busy owned hosts were never told.
+fn told(st: &RolloutState, drones: &[DroneView]) -> usize {
+    drones
+        .iter()
+        .filter(|d| d.fresh && !d.held && st.members.contains(&d.name))
+        .count()
+}
+
+/// Tell drones the target, by name, until `want` of the drones that can
+/// update now are told, as far as capacity allows (see the module docs).
+/// `skip` names drones never told here. Returns the drones it did not tell
+/// and why, in name order.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fleet, its queues and the stage are each one input of the capacity rules"
+)]
 fn tell_within_capacity(
     st: &mut RolloutState,
     s: &RolloutSettings,
@@ -680,7 +730,8 @@ fn tell_within_capacity(
     now: i64,
     queued: &[QueueAge],
     want: usize,
-) -> Option<String> {
+    skip: &BTreeSet<String>,
+) -> Vec<Refusal> {
     let paused: BTreeSet<Class> = match s.pause_when_queued_secs {
         Some(after) if now.saturating_sub(st.stage_started_at) < secs(s.max_pause_secs) => queued
             .iter()
@@ -692,13 +743,22 @@ fn tell_within_capacity(
     let mut candidates: Vec<&DroneView> = drones
         .iter()
         .filter(|d| d.fresh && !d.held && !st.members.contains(&d.name))
+        .filter(|d| !skip.contains(&d.name))
         .collect();
     candidates.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut why = None;
+    let mut refused = Vec::new();
+    let mut count = told(st, drones);
     for d in candidates {
-        if st.members.len() >= want {
+        if count >= want {
             break;
         }
+        let mut refuse = |why: String, until_idle: bool| {
+            refused.push(Refusal {
+                name: d.name.clone(),
+                why,
+                until_idle,
+            });
+        };
         let on_target = d
             .version
             .as_deref()
@@ -714,28 +774,31 @@ fn tell_within_capacity(
                 .find(|c| runs(c))
                 .filter(|_| d.has_active_leases)
             {
-                why.get_or_insert(format!(
+                let why = format!(
                     "{} waits: {} jobs have queued for {}s or more",
                     d.name,
                     c.as_str(),
                     s.pause_when_queued_secs.unwrap_or_default()
-                ));
+                );
+                refuse(why, false);
                 continue;
             }
             if let Some((c, scope)) = last_of_scope(st, drones, target, d) {
-                why.get_or_insert(format!(
+                let why = format!(
                     "{} waits: it is the last drone in service for {} {} jobs",
                     d.name,
                     c.as_str(),
                     scope.as_str()
-                ));
+                );
+                refuse(why, true);
                 continue;
             }
             if let Some(label) = last_label_carrier(st, drones, target, d) {
-                why.get_or_insert(format!(
+                let why = format!(
                     "{} waits: it is the last drone in service carrying {label}",
                     d.name
-                ));
+                );
+                refuse(why, true);
                 continue;
             }
             let (total, lost, in_flight) = out_of_service(st, drones, target);
@@ -752,18 +815,124 @@ fn tell_within_capacity(
                 })
                 .flatten();
             if let Some((c, _)) = over {
-                why.get_or_insert(format!(
+                let why = format!(
                     "{} waits: telling it now would take more than {}% of {} capacity out of service",
                     d.name,
                     s.max_unavailable_pct,
                     c.as_str()
-                ));
+                );
+                refuse(why, false);
                 continue;
             }
         }
         st.members.push(d.name.clone());
+        count += 1;
     }
-    why
+    refused
+}
+
+/// One pass over a complete rollout: tell the drones still on another
+/// version the target, within the same capacity rules as a wave
+/// ([`tell_within_capacity`]), and record the ones that wait in
+/// [`RolloutState::deferred`], each with the version it keeps. Returns why
+/// any still wait.
+///
+/// Before this, completion told every drone at once. On 2026-12-30 three busy
+/// owned hosts that no wave had told (see [`told`]), most of the heavy
+/// capacity, stopped taking work in the same minute, with a fourth still
+/// draining, while pull request units had queued for 19 minutes.
+///
+/// A complete rollout halts nothing, so a told drone that does not update
+/// must not hold the others back for good. One that has held no work for
+/// `update_timeout_secs` and still runs another version, or that still takes
+/// work that long after it was told (its updater gave up on this target), is
+/// no longer counted as updating; it stays told.
+fn settle(
+    st: &mut RolloutState,
+    s: &RolloutSettings,
+    drones: &[DroneView],
+    target: &str,
+    now: i64,
+    queued: &[QueueAge],
+    events: &mut Vec<String>,
+) -> Option<String> {
+    let on_target = |d: &DroneView| {
+        d.version
+            .as_deref()
+            .is_some_and(|v| same_release(v, target))
+    };
+    track_drains(st, drones, target, now, secs(s.drain_timeout_secs));
+    // Nothing is cordoned once the rollout is complete: a told drone stops
+    // taking work by itself, and one whose updater gave up must go on.
+    st.cordoned.clear();
+    st.released.clear();
+    // Told drones that are heard and still run another version.
+    let pending: Vec<&DroneView> = drones
+        .iter()
+        .filter(|d| st.members.contains(&d.name))
+        .filter(|d| d.fresh && !d.held && !d.maintenance && !on_target(d))
+        .collect();
+    // Since when each has held no work without updating. Kept while it
+    // takes work again: it had its chance to update.
+    st.update_started_at
+        .retain(|n, _| pending.iter().any(|d| d.name == *n));
+    for d in pending.iter().filter(|d| !d.has_active_leases) {
+        st.update_started_at.entry(d.name.clone()).or_insert(now);
+    }
+    let timeout = secs(s.update_timeout_secs);
+    let overdue = |since: Option<&i64>| since.is_some_and(|t| now.saturating_sub(*t) > timeout);
+    let stuck: BTreeSet<String> = pending
+        .iter()
+        .filter(|d| {
+            overdue(st.update_started_at.get(&d.name))
+                || (d.in_service && overdue(st.drain_started_at.get(&d.name)))
+        })
+        .map(|d| d.name.clone())
+        .collect();
+    // The capacity rules see a stuck drone as any other drone: in service or
+    // not as it reports, and not on its way to the target.
+    let mut view = st.clone();
+    view.members.retain(|m| !stuck.contains(m));
+    let refused = tell_within_capacity(
+        &mut view,
+        s,
+        drones,
+        target,
+        now,
+        queued,
+        usize::MAX,
+        &stuck,
+    );
+    for name in view.members {
+        if !st.members.contains(&name) {
+            events.push(format!(
+                "rollout of {target}: {name} told after completion, as capacity allows"
+            ));
+            st.members.push(name);
+        }
+    }
+    // A silent drone is judged when it is heard again and keeps its version
+    // until then. A held one takes no work, so telling it takes nothing out
+    // of service: it is told, as before. A drone that reports no version has
+    // none to keep.
+    st.deferred = drones
+        .iter()
+        .filter(|d| !st.members.contains(&d.name) && !on_target(d))
+        .filter(|d| !d.fresh || refused.iter().any(|r| r.name == d.name))
+        .filter_map(|d| Some((d.name.clone(), d.version.clone()?)))
+        .collect();
+    let mut waits: Vec<String> = refused.into_iter().map(|r| r.why).collect();
+    waits.extend(stuck.iter().map(|n| {
+        format!("{n} was told {target} and has not updated; other drones no longer wait for it")
+    }));
+    (!waits.is_empty()).then(|| waits.join("; "))
+}
+
+/// Why each drone that was not told waits, for `waiting` in `/status`: every
+/// one of them, so that no drone is passed over without its reason shown.
+fn reasons(refused: &[Refusal]) -> Option<String> {
+    let all: Vec<&str> = refused.iter().map(|r| r.why.as_str()).collect();
+    (!all.is_empty()).then(|| all.join("; "))
 }
 
 /// Drones a wave of `pct` percent tells: that share of the drones that can
@@ -1023,7 +1192,21 @@ pub fn advance(
                 ));
             }
             events.push(format!("rollout of {target} started (from {previous})"));
-            let released = superseded_builds(old.as_ref(), previous, drones);
+            let mut released = superseded_builds(old.as_ref(), previous, drones);
+            // A drone the completed rollout had not told yet never ran its
+            // target, which is now `previous`: it keeps the build it runs
+            // until a wave tells it this target. Told `previous`, every such
+            // drone would drain at once, for a build already replaced.
+            if let Some(o) = old.as_ref().filter(|o| o.phase == Phase::Complete) {
+                for (name, version) in &o.deferred {
+                    let runs = drones
+                        .iter()
+                        .any(|d| d.name == *name && d.version.as_deref() == Some(version.as_str()));
+                    if runs && !same_release(version, previous) {
+                        released.insert(name.clone(), version.clone());
+                    }
+                }
+            }
             RolloutState {
                 target: target.to_owned(),
                 previous: previous.to_owned(),
@@ -1039,6 +1222,7 @@ pub fn advance(
                 canary_replacements: BTreeMap::new(),
                 canary_idle_tried: Vec::new(),
                 released,
+                deferred: BTreeMap::new(),
                 halted_reason: None,
             }
         }
@@ -1051,10 +1235,15 @@ pub fn advance(
         new_group: Observed::default(),
         control_group: Observed::default(),
     };
-    if matches!(st.phase, Phase::Complete | Phase::Halted) {
+    if st.phase == Phase::Complete {
+        let waiting = settle(&mut st, s, drones, target, now, queued, &mut events);
+        return done(st, events, waiting);
+    }
+    if st.phase == Phase::Halted {
         st.drain_started_at.clear();
         st.cordoned.clear();
         st.released.clear();
+        st.deferred.clear();
         return done(st, events, None);
     }
 
@@ -1367,6 +1556,7 @@ pub fn advance(
         st.drain_started_at.clear();
         st.cordoned.clear();
         st.released.clear();
+        st.deferred.clear();
         events.push(format!(
             "rollout of {target} HALTED, rolled back to {}: {reason}",
             st.previous
@@ -1405,18 +1595,28 @@ pub fn advance(
             // until all of them are told.
             let want = wave_want(drones, s.waves_pct[st.wave]);
             let before = st.members.len();
-            let short = tell_within_capacity(&mut st, s, drones, target, now, queued, want);
+            let refused = tell_within_capacity(
+                &mut st,
+                s,
+                drones,
+                target,
+                now,
+                queued,
+                want,
+                &BTreeSet::new(),
+            );
             // This pass's update and heartbeat checks ran before these drones
             // were told, so the wave waits a pass to check them too.
             let added = st.members.len() > before;
-            let told = st.members.len() >= want;
+            // The last wave does not wait for a drone that waits for its own
+            // work to end: it is told once the rollout is complete.
+            let last = st.wave + 1 >= s.waves_pct.len();
+            let parked = refused.iter().filter(|r| last && r.until_idle).count();
+            let reached = told(&st, drones);
+            let told = reached + parked >= want;
             if wait.is_none() && !told {
-                wait = Some(short.unwrap_or_else(|| {
-                    format!(
-                        "wave {}: {} of {want} drones told",
-                        st.wave + 1,
-                        st.members.len()
-                    )
+                wait = Some(reasons(&refused).unwrap_or_else(|| {
+                    format!("wave {}: {reached} of {want} drones told", st.wave + 1)
                 }));
             } else if wait.is_none() && added {
                 wait = Some(format!(
@@ -1446,10 +1646,21 @@ pub fn advance(
         };
         if next >= s.waves_pct.len() {
             st.phase = Phase::Complete;
-            st.drain_started_at.clear();
-            st.cordoned.clear();
-            st.released.clear();
-            events.push(format!("rollout of {target} complete"));
+            // In this same pass, so that no heartbeat is answered from a
+            // complete rollout that has not yet said which drones wait.
+            let mut told_now = Vec::new();
+            wait = settle(&mut st, s, drones, target, now, queued, &mut told_now);
+            if st.deferred.is_empty() {
+                events.push(format!("rollout of {target} complete"));
+            } else {
+                let names: Vec<&str> = st.deferred.keys().map(String::as_str).collect();
+                events.push(format!(
+                    "rollout of {target} complete; {} drone(s) keep their version until capacity allows: {}",
+                    names.len(),
+                    names.join(", ")
+                ));
+            }
+            events.extend(told_now);
         } else {
             // Only drones that can update now: a silent one would only stall
             // the wave until it timed out. The rest of the wave is told on
@@ -1458,7 +1669,7 @@ pub fn advance(
             st.phase = Phase::Wave;
             st.wave = next;
             st.stage_started_at = now;
-            wait = tell_within_capacity(
+            wait = reasons(&tell_within_capacity(
                 &mut st,
                 s,
                 drones,
@@ -1466,15 +1677,13 @@ pub fn advance(
                 now,
                 queued,
                 wave_want(drones, pct),
-            );
+                &BTreeSet::new(),
+            ));
             events.push(format!(
                 "rollout of {target}: wave {} ({pct}%), {} drone(s) told",
                 next + 1,
                 st.members.len()
             ));
-        }
-        if st.phase == Phase::Complete {
-            wait = None;
         }
     }
     Advance {

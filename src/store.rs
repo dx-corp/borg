@@ -117,6 +117,27 @@ CREATE TABLE IF NOT EXISTS job_fit_pass_state (
     at INTEGER NOT NULL,
     truncated INTEGER NOT NULL CHECK (truncated IN (0, 1))
 );
+-- Branch and pull-request heads as last read by the head watcher, and the
+-- log of what changed between reads (see heads.rs).
+CREATE TABLE IF NOT EXISTS watched_repos (
+    repo      TEXT PRIMARY KEY,
+    seeded_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watched_heads (
+    repo       TEXT NOT NULL,
+    ref        TEXT NOT NULL,
+    sha        TEXT NOT NULL,
+    changed_at INTEGER NOT NULL,
+    PRIMARY KEY (repo, ref)
+);
+CREATE TABLE IF NOT EXISTS head_changes (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo    TEXT NOT NULL,
+    ref     TEXT NOT NULL,
+    old_sha TEXT,
+    new_sha TEXT,
+    at      INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS clients (
     name       TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
@@ -1338,6 +1359,7 @@ impl Store {
             // The job's peak outside the droppable page cache; NULL from a
             // drone that does not report it.
             "ALTER TABLE leases ADD COLUMN peak_held_mib INTEGER",
+            "ALTER TABLE units ADD COLUMN background INTEGER NOT NULL DEFAULT 0",
         ] {
             // sqlx-runtime-query: DDL is selected from a runtime migration list, not a query macro literal
             if let Err(e) = sqlx::query(ddl).execute(&mut *tx).await

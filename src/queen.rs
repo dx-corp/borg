@@ -313,6 +313,7 @@ pub struct Queen {
     janitor: Option<Janitor>,
     requeuer: Option<Requeuer>,
     host_lost: Option<HostLostRerunner>,
+    heads: Option<crate::heads::HeadWatcher>,
     mirror_auth: Option<MirrorAuth>,
     git_copy: Option<crate::git_copy::GitCopy>,
     profile_cache: std::sync::Mutex<Option<(i64, Vec<ClassProfile>)>>,
@@ -480,7 +481,9 @@ fn age_secs(now: OffsetDateTime, then: OffsetDateTime) -> u64 {
 
 impl Queen {
     pub fn new(cfg: QueenConfig, store: Store, github: GithubClient) -> Self {
+        let heads = cfg.heads.clone().map(crate::heads::HeadWatcher::new);
         Self {
+            heads,
             cfg,
             local_leader: None,
             shared_leadership: None,
@@ -600,6 +603,41 @@ impl Queen {
 
     pub fn mirror_auth(&self) -> Option<&MirrorAuth> {
         self.mirror_auth.as_ref()
+    }
+
+    pub fn heads(&self) -> Option<&crate::heads::HeadWatcher> {
+        self.heads.as_ref()
+    }
+
+    /// One head-watcher pass, when the watcher is configured and this queen
+    /// leads. A source that cannot be read is shown in `/status`, not
+    /// returned.
+    pub async fn heads_pass(&self, now: OffsetDateTime) -> Result<(), QueenError> {
+        let Some(heads) = &self.heads else {
+            return Ok(());
+        };
+        if !self.is_leader() {
+            return Ok(());
+        }
+        let wants_github = heads
+            .settings()
+            .urls
+            .iter()
+            .any(|u| u.starts_with("https://github.com/"));
+        let auth = match &self.mirror_auth {
+            Some(mirror) if wants_github => match mirror.credential().await {
+                Ok(c) => Some(crate::heads::github_auth_config(c.token.expose())),
+                Err(e) => {
+                    tracing::warn!("head watcher: no GitHub git credential: {e}");
+                    None
+                }
+            },
+            _ => None,
+        };
+        heads
+            .pass(&self.store, auth.as_deref(), now.unix_timestamp())
+            .await?;
+        Ok(())
     }
 
     pub fn with_git_copy(mut self, git_copy: crate::git_copy::GitCopy) -> Self {
@@ -1141,6 +1179,19 @@ impl Queen {
         {
             tracing::warn!("unit placement failed: {e}");
         }
+        // Runner jobs still waiting take back the room background units hold.
+        let waiting = runner_unmet
+            .iter()
+            .fold(0u32, |n, d| n.saturating_add(d.count));
+        if waiting > 0 {
+            match self.store.yield_background_units(waiting).await {
+                Ok(ids) if !ids.is_empty() => {
+                    tracing::info!("background units yield to runner demand: {ids:?}");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("background unit yield failed: {e}"),
+            }
+        }
         let unit_leases = self.unit_leases().await;
         placement_leases = placed(
             &self.cfg.classes,
@@ -1157,7 +1208,7 @@ impl Queen {
         // drained its drone as `no_demand` while units waited.
         let queued_units = match self.store.units_in(&[UnitState::Queued]).await {
             Ok(mut units) => {
-                units.retain(|u| self.cfg.units.may_start_cloud(u.scope));
+                units.retain(|u| !u.background && self.cfg.units.may_start_cloud(u.scope));
                 units
             }
             Err(e) => {
@@ -1953,12 +2004,15 @@ impl Queen {
         if !self.cfg.units.enabled {
             return Ok(Vec::new());
         }
+        // Background units take no reserved share and wait while any runner
+        // demand is unmet.
+        let hold_background = policy.share.is_some() || !policy.larger.is_empty();
         let queued: Vec<Unit> = self
             .store
             .units_in(&[UnitState::Queued])
             .await?
             .into_iter()
-            .filter(|u| !u.awaiting_bundle)
+            .filter(|u| !(u.awaiting_bundle || u.background && hold_background))
             .collect();
         if queued.is_empty() {
             return Ok(Vec::new());
@@ -2117,6 +2171,7 @@ impl Queen {
                         .is_some_and(|after| age >= after);
                     let after_cursor = cursors.get(&u.scope).is_none_or(|last| &u.client > last);
                     (
+                        u.background,
                         u.scope,
                         std::cmp::Reverse(starving),
                         starving.then_some(std::cmp::Reverse(u.class)),
@@ -2132,7 +2187,11 @@ impl Queen {
             let i = remaining.remove(next);
             let u = &queued[i];
             let key = (u.platform.as_str(), u.rust_toolchain.as_deref());
-            let group = groups[&key].clone();
+            let mut group = groups[&key].clone();
+            if u.background {
+                // Never a paid cloud machine, whatever `units.cloud` says.
+                group.retain(|d| !self.cfg.drone_expiry.is_burst(&d.id));
+            }
             let backlog: Vec<Demand> = backlogs[&key]
                 .iter()
                 .filter(|(_, count)| **count > 0)
@@ -2183,6 +2242,10 @@ impl Queen {
                 &backlog,
             );
             for r in allocation.reserved_for {
+                // Background work holds no drone back for itself.
+                if u.background {
+                    continue;
+                }
                 if !reservations.iter().any(|old| old.drone_id == r.drone_id) {
                     reservations.push(r.clone());
                     placed.push(r);

@@ -750,6 +750,9 @@ pub struct QueenConfig {
     /// [`crate::control`].
     #[serde(default)]
     pub control: Option<ControlSettings>,
+    /// Absent (the default) disables the head watcher; see [`crate::heads`].
+    #[serde(default)]
+    pub heads: Option<crate::heads::HeadsSettings>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -962,6 +965,13 @@ impl QueenConfig {
         let bad = |msg: &str| Err(ConfigError::Invalid(msg.to_owned()));
         if let Some(leadership) = &self.leadership {
             leadership.validate().map_err(ConfigError::Invalid)?;
+        }
+        if let Some(problem) = self
+            .heads
+            .as_ref()
+            .and_then(crate::heads::HeadsSettings::problem)
+        {
+            return Err(ConfigError::Invalid(problem));
         }
         if let Some(lead) = &self.local_leader {
             lead.validate()

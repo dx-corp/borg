@@ -22,6 +22,7 @@ mod explain_cli;
 mod git_copy;
 mod github_quota;
 mod github_quota_cli;
+mod heads;
 mod health;
 mod hostdiag_wire;
 mod hostlost;

@@ -239,7 +239,19 @@ pub struct SubmitUnit {
     /// The result is wanted as a record: this unit is never superseded.
     #[serde(default)]
     pub record: bool,
+    /// Background work (a shadow run nobody waits for). It never takes the
+    /// reserved unit share, is not placed while any runner demand is unmet,
+    /// gives its drone back when runner demand appears (see
+    /// [`YIELDED`]), and never runs on or starts a paid cloud machine, even
+    /// with `units.cloud`. Not part of the key: an ordinary submission of
+    /// the same work joins it and makes it ordinary.
+    #[serde(default)]
+    pub background: bool,
 }
+
+/// Why a background unit was stopped: runner demand needed its room. Such a
+/// unit goes back to the queue instead of failing.
+pub const YIELDED: &str = "yielded to runner demand";
 
 /// Longest `supersede_key`.
 pub const MAX_SUPERSEDE_KEY: usize = 128;
@@ -360,6 +372,7 @@ pub struct Unit {
     pub scope: Scope,
     pub supersede_key: Option<String>,
     pub record: bool,
+    pub background: bool,
 }
 
 /// The proof a unit succeeded for exactly this tree.
@@ -512,6 +525,7 @@ fn unit_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Unit, StoreError> {
             .map_err(|e| StoreError::Corrupt(e.to_string()))?,
         supersede_key: r.get("supersede_key"),
         record: r.get::<i64, _>("record") != 0,
+        background: r.get::<i64, _>("background") != 0,
     })
 }
 
@@ -598,7 +612,7 @@ impl Store {
         now: i64,
     ) -> Result<Vec<String>, StoreError> {
         let sql = format!(
-            "SELECT id FROM units WHERE client = ? AND supersede_key = ? AND record = 0 AND id != ? AND state IN {ACTIVE} AND cancel_requested = 0 ORDER BY created_at, id"
+            "SELECT id FROM units WHERE client = ? AND supersede_key = ? AND record = 0 AND id != ? AND state IN {ACTIVE} AND (cancel_requested = 0 OR failure = '{YIELDED}') ORDER BY created_at, id"
         );
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
         let rows = sqlx::query(&sql)
@@ -689,10 +703,10 @@ impl Store {
     ) -> Result<Submitted, StoreError> {
         let key = s.key();
         if let Some(existing) = self.find_reusable(&key, s.force, receipt_ttl, now).await? {
-            return Ok(existing);
+            return self.joined(existing, s.background).await;
         }
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let inserted = sqlx::query("INSERT INTO units (id, key, repo, tree_sha, argv, platform, toolchain, rust_toolchain, class, timeout_secs, client, state, attempt, created_at, awaiting_bundle, scope, supersede_key, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)")
+        let inserted = sqlx::query("INSERT INTO units (id, key, repo, tree_sha, argv, platform, toolchain, rust_toolchain, class, timeout_secs, client, state, attempt, created_at, awaiting_bundle, scope, supersede_key, record, background) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?)")
             .bind(id)
             .bind(&key)
             .bind(&s.repo)
@@ -709,6 +723,7 @@ impl Store {
             .bind(s.scope.as_str())
             .bind(s.supersede_key.as_deref())
             .bind(i64::from(s.record))
+            .bind(i64::from(s.background))
             .execute(&self.pool)
             .await;
         match inserted {
@@ -716,7 +731,7 @@ impl Store {
             // Another submission won the race for the same key: join it.
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                 if let Some(existing) = self.find_reusable(&key, s.force, receipt_ttl, now).await? {
-                    return Ok(existing);
+                    return self.joined(existing, s.background).await;
                 }
             }
             Err(e) => return Err(e.into()),
@@ -726,6 +741,62 @@ impl Store {
             .await?
             .ok_or_else(|| StoreError::Corrupt("unit vanished".into()))?;
         Ok(Submitted::New(unit))
+    }
+
+    /// An ordinary submission that joins a background unit makes it ordinary:
+    /// someone waits for it now.
+    async fn joined(&self, found: Submitted, background: bool) -> Result<Submitted, StoreError> {
+        let Submitted::Joined(mut unit) = found else {
+            return Ok(found);
+        };
+        if unit.background && !background {
+            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+            sqlx::query("UPDATE units SET background = 0 WHERE id = ?")
+                .bind(&unit.id)
+                .execute(&self.pool)
+                .await?;
+            unit.background = false;
+        }
+        Ok(Submitted::Joined(unit))
+    }
+
+    /// Ask running background units to give their room back, newest first,
+    /// at most `limit`. Each is flagged, its drone stops it, and its result
+    /// returns it to the queue ([`Store::requeue_yielded`]). A unit placed
+    /// but not yet started is asked once it runs. Returns the ids.
+    pub async fn yield_background_units(&self, limit: u32) -> Result<Vec<String>, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let rows = sqlx::query("SELECT id FROM units WHERE background = 1 AND state = 'running' AND cancel_requested = 0 ORDER BY started_at DESC, id LIMIT ?")
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            let id: String = r.get("id");
+            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+            let changed = sqlx::query("UPDATE units SET cancel_requested = 1, failure = ? WHERE id = ? AND state = 'running' AND background = 1 AND cancel_requested = 0")
+                .bind(YIELDED)
+                .bind(&id)
+                .execute(&self.pool)
+                .await?;
+            if changed.rows_affected() > 0 {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return a unit that yielded to the queue; the placement it gave up
+    /// does not count as an attempt. False when the unit did not yield (it
+    /// was cancelled or superseded meanwhile, or already ended).
+    pub async fn requeue_yielded(&self, id: &str) -> Result<bool, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let r = sqlx::query("UPDATE units SET state = 'queued', drone = NULL, leased_at = NULL, started_at = NULL, cancel_requested = 0, failure = NULL, attempt = MAX(attempt - 1, 0) WHERE id = ? AND state = 'running' AND cancel_requested = 1 AND failure = ?")
+            .bind(id)
+            .bind(YIELDED)
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() > 0)
     }
 
     /// An identical unit that is running or succeeded recently, if any (what a
@@ -839,10 +910,14 @@ impl Store {
             self.delete_unit_bundle(id).await?;
             return Ok(true);
         }
-        const FLAG: &str =
-            "UPDATE units SET cancel_requested = 1 WHERE id = ? AND state = 'running'";
+        // A cancel outranks a yield: the unit must not return to the queue.
+        const FLAG: &str = "UPDATE units SET cancel_requested = 1, failure = CASE WHEN failure = ? THEN NULL ELSE failure END WHERE id = ? AND state = 'running'";
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let flagged = sqlx::query(FLAG).bind(id).execute(&self.pool).await?;
+        let flagged = sqlx::query(FLAG)
+            .bind(YIELDED)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(flagged.rows_affected() > 0)
     }
 
@@ -1175,6 +1250,7 @@ mod tests {
             scope: Scope::Pr,
             supersede_key: None,
             record: false,
+            background: false,
         }
     }
 
@@ -1280,6 +1356,15 @@ mod tests {
             SubmitUnit {
                 supersede_key: Some("pr-1".into()),
                 record: true,
+                ..submit()
+            }
+            .key(),
+            k
+        );
+        // Background work is the same work.
+        assert_eq!(
+            SubmitUnit {
+                background: true,
                 ..submit()
             }
             .key(),
@@ -1522,6 +1607,102 @@ mod tests {
         assert_eq!(s.prune_units(150).await.unwrap(), 1);
         assert_eq!(s.prune_units(300).await.unwrap(), 1);
         assert!(s.unit_counts().await.unwrap().values().all(|&n| n == 0));
+    }
+
+    #[tokio::test]
+    async fn background_units_yield_requeue_and_become_ordinary_when_joined() {
+        let s = store().await;
+        s.enroll("d1", "h", 0).await.unwrap();
+        let shadow = |tree: char| SubmitUnit {
+            tree_sha: tree.to_string().repeat(40),
+            background: true,
+            ..submit()
+        };
+        // u1 and u2 run, u4 is placed and not started, u3 is ordinary.
+        for (id, tree) in [("u1", 'a'), ("u2", 'b'), ("u4", 'd')] {
+            s.submit_unit(&shadow(tree), "c", id, 60, 1000, 100)
+                .await
+                .unwrap();
+        }
+        let ordinary = SubmitUnit {
+            tree_sha: "c".repeat(40),
+            ..submit()
+        };
+        s.submit_unit(&ordinary, "c", "u3", 60, 1000, 100)
+            .await
+            .unwrap();
+        assert!(s.unit("u1").await.unwrap().unwrap().background);
+        assert!(!s.unit("u3").await.unwrap().unwrap().background);
+        for id in ["u1", "u2", "u3", "u4"] {
+            assert!(s.lease_unit(id, "d1", 101).await.unwrap());
+        }
+        s.ack_units("d1", &["u1".into(), "u3".into()], 104)
+            .await
+            .unwrap();
+        s.ack_units("d1", &["u2".into()], 105).await.unwrap();
+
+        // Newest start first; the ordinary unit and the one not started are
+        // never asked.
+        assert_eq!(s.yield_background_units(1).await.unwrap(), ["u2"]);
+        assert_eq!(s.yield_background_units(5).await.unwrap(), ["u1"]);
+        assert!(s.yield_background_units(5).await.unwrap().is_empty());
+        assert!(s.requeue_yielded("u2").await.unwrap());
+        // A flagged unit is on its drone's cancel list and goes back when it stops.
+        assert_eq!(s.cancel_requests("d1").await.unwrap(), ["u1"]);
+        let u1 = s.unit("u1").await.unwrap().unwrap();
+        assert_eq!(
+            (u1.state, u1.failure.as_deref()),
+            (UnitState::Running, Some(YIELDED))
+        );
+        assert!(s.requeue_yielded("u1").await.unwrap());
+        let u1 = s.unit("u1").await.unwrap().unwrap();
+        assert_eq!(
+            (
+                u1.state,
+                u1.drone,
+                u1.attempt,
+                u1.cancel_requested,
+                u1.failure
+            ),
+            (UnitState::Queued, None, 0, false, None)
+        );
+        assert!(!s.requeue_yielded("u1").await.unwrap());
+        assert!(!s.requeue_yielded("u3").await.unwrap());
+
+        // A cancel after a yield wins: the unit does not return to the queue.
+        s.lease_unit("u1", "d1", 110).await.unwrap();
+        s.ack_units("d1", &["u1".into()], 111).await.unwrap();
+        assert_eq!(s.yield_background_units(5).await.unwrap(), ["u1"]);
+        assert!(s.cancel_unit("u1", 112).await.unwrap());
+        assert!(!s.requeue_yielded("u1").await.unwrap());
+        assert_eq!(
+            s.unit("u1").await.unwrap().unwrap().state,
+            UnitState::Running
+        );
+
+        // An ordinary submission of queued background work joins it and
+        // makes it ordinary; a background one leaves an ordinary unit alone.
+        let wanted = SubmitUnit {
+            background: false,
+            ..shadow('b')
+        };
+        let Submitted::Joined(joined) = s
+            .submit_unit(&wanted, "c2", "u9", 60, 1000, 120)
+            .await
+            .unwrap()
+        else {
+            panic!("the same work joins")
+        };
+        assert_eq!((joined.id.as_str(), joined.background), ("u2", false));
+        assert!(!s.unit("u2").await.unwrap().unwrap().background);
+        let again = SubmitUnit {
+            background: true,
+            ..ordinary
+        };
+        s.submit_unit(&again, "c2", "u10", 60, 1000, 121)
+            .await
+            .unwrap();
+        assert!(!s.unit("u3").await.unwrap().unwrap().background);
     }
 
     #[tokio::test]

@@ -227,6 +227,7 @@ async fn finished(s: &Store, id: &str, run: RunOf<'_>) {
         scope: run.scope,
         supersede_key: None,
         record: false,
+        background: false,
     };
     s.submit_unit(&submit, "c", id, 60, 1000, run.at)
         .await
