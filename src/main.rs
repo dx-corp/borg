@@ -85,6 +85,9 @@ enum Command {
     /// What other agents are working on, testing or already know is broken.
     /// Advice only: nothing waits for it.
     Board(borg::board::cli::Args),
+    /// Plan the pull-request checks a tree declares, or run them on the
+    /// fleet and show each result.
+    Checks(borg::checks::cli::Args),
     /// Prepare a hash-only registration request; does not grant fleet access.
     RegisterClient {
         #[arg(long)]
@@ -1173,6 +1176,13 @@ async fn run_queen(path: &Path) -> Result<()> {
         );
         queen = queen.with_mirror_auth(mirror);
     }
+    if let Some(settings) = queen.config().git_copy.clone() {
+        let root = settings.root.clone();
+        let copy = borg::git_copy::GitCopy::open(settings)
+            .with_context(|| format!("open git copy at {}", root.display()))?;
+        tracing::info!("git copy enabled at {}", root.display());
+        queen = queen.with_git_copy(copy);
+    }
     let mut shutdown = Box::pin(wait_for_shutdown());
     let mut shared_runtime = None;
     let leadership = if let Some((settings, advertise_url, lease_store, authority_store)) =
@@ -1888,6 +1898,12 @@ async fn borg_main() -> Result<std::process::ExitCode> {
                 borg::board::cli::main(a, token).await,
             ));
         }
+        Command::Checks(a) => {
+            let token = client_token(a.token_file());
+            return Ok(std::process::ExitCode::from(
+                borg::checks::cli::main(a, token).await,
+            ));
+        }
         command => dispatch(command).await?,
     }
     Ok(std::process::ExitCode::SUCCESS)
@@ -1896,7 +1912,7 @@ async fn borg_main() -> Result<std::process::ExitCode> {
 async fn dispatch(command: Command) -> Result<()> {
     match command {
         Command::Explain(a) => explain(a).await,
-        Command::Run(_) | Command::Cargo { .. } | Command::Board(_) => Ok(()),
+        Command::Run(_) | Command::Cargo { .. } | Command::Board(_) | Command::Checks(_) => Ok(()),
         Command::Status(a) => status(a).await,
         Command::RegisterClient {
             name,

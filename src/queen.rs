@@ -314,6 +314,7 @@ pub struct Queen {
     requeuer: Option<Requeuer>,
     host_lost: Option<HostLostRerunner>,
     mirror_auth: Option<MirrorAuth>,
+    git_copy: Option<crate::git_copy::GitCopy>,
     profile_cache: std::sync::Mutex<Option<(i64, Vec<ClassProfile>)>>,
     /// Learned per-job memory, between refreshes; see [`crate::jobmem`].
     job_memory_cache: std::sync::Mutex<crate::jobmem::Cached>,
@@ -491,6 +492,7 @@ impl Queen {
             requeuer: None,
             host_lost: None,
             mirror_auth: None,
+            git_copy: None,
             profile_cache: std::sync::Mutex::new(None),
             job_memory_cache: std::sync::Mutex::new(None),
             runs_seen: std::sync::Mutex::default(),
@@ -598,6 +600,15 @@ impl Queen {
 
     pub fn mirror_auth(&self) -> Option<&MirrorAuth> {
         self.mirror_auth.as_ref()
+    }
+
+    pub fn with_git_copy(mut self, git_copy: crate::git_copy::GitCopy) -> Self {
+        self.git_copy = Some(git_copy);
+        self
+    }
+
+    pub fn git_copy(&self) -> Option<&crate::git_copy::GitCopy> {
+        self.git_copy.as_ref()
     }
 
     pub fn count_unit_join(&self) {

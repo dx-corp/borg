@@ -1,4 +1,5 @@
-//! The lease messages drones and the queen exchange: a grant and its result.
+//! The messages drones and the queen exchange: a lease grant, its result, and
+//! the heartbeat response that carries grants.
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +8,7 @@ use crate::drone::memlimit::LeaseMemory;
 use crate::hostdiag::LeaseHostReport;
 use crate::secret::Secret;
 use crate::telemetry::JobTelemetry;
+use crate::units::UnitGrant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseGrant {
@@ -108,4 +110,65 @@ mod tests {
         let explicit: ResultRequest = serde_json::from_value(payload).unwrap();
         assert_eq!(explicit.oom_killed, Some(false));
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    /// Leader epoch that fenced the grants in this response.
+    #[serde(default)]
+    pub epoch: u64,
+    /// Existing Queen disk floor; older Queens omit it and drones use 10 GiB.
+    #[serde(default = "crate::envcontract::default_min_disk_free_bytes")]
+    pub min_free_disk_bytes: u64,
+    /// The free space this drone's reclaim keeps: the largest disk floor of
+    /// the classes its hardware can host (`reclaim_floor_bytes` in
+    /// `envcontract`). Sent to a drone that is set up to take leases even while
+    /// it is not accepting them: a heavy host under the disk floor needs the
+    /// heavy floor most then. Absent for a reclaim-only drone and from older
+    /// queens; the drone then reclaims to `min_free_disk_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim_floor_bytes: Option<u64>,
+    pub leases: Vec<LeaseGrant>,
+    /// Work units to run (resent until acknowledged in `active_units`).
+    #[serde(default)]
+    pub units: Vec<UnitGrant>,
+    /// Units the client cancelled; stop them.
+    #[serde(default)]
+    pub cancel_units: Vec<String>,
+    /// The borg version this drone should run, from the rollout gate (or the
+    /// configured target when the rollout is not gated). Absent: no
+    /// instruction, keep the current version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_version: Option<String>,
+    /// Leases the queen preempted for higher-priority demand; stop their jobs
+    /// (resent until the lease ends).
+    #[serde(default)]
+    pub cancel_leases: Vec<String>,
+    /// Standby deploy runners to hold unstarted (resent until the drone lists
+    /// them in `held_standby`).
+    #[serde(default)]
+    pub standby: Vec<LeaseGrant>,
+    /// Held standby leases to start now: deploy jobs are queued for them.
+    #[serde(default)]
+    pub start_standby: Vec<String>,
+    /// Held standby leases that ended on the queen's side; forget them.
+    #[serde(default)]
+    pub drop_standby: Vec<String>,
+    /// A short-lived read-only token for the git mirrors, present on every
+    /// heartbeat while the queen has `mirror_auth` configured. Keep it in
+    /// memory only and never log it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_credential: Option<crate::mirror_auth::MirrorCredential>,
+    /// The read token for the queen's git copy ([`crate::git_copy`]), present
+    /// while the copy is configured. The drone fetches from
+    /// `<queen url>/git/<owner>/<name>.git` with it before it tries GitHub.
+    /// It grants reads only. Keep it in memory and never log it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_copy_token: Option<crate::secret::Secret>,
+    /// What each lease this drone runs reserves now: the drone's local
+    /// admission ledger follows it. A lease with no size holds its class's
+    /// memory, which is every lease with `job_memory` off. Absent from older
+    /// queens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lease_reserve: Vec<LeaseReserve>,
 }

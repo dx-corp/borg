@@ -6,6 +6,18 @@
 //! A work unit's repository gets a mirror on first use when it is not
 //! configured (same path, remote and credential rules), and the timer keeps
 //! it current from then on; see [`GitMirrors::unit_mirror`].
+//!
+//! **Where a mirror fetches from.** The queen's git copy
+//! ([`crate::git_copy`]) first, once a heartbeat has delivered its read
+//! token, then the configured remote (GitHub). The copy is on our own
+//! network, and it still answers when GitHub does not. A copy that fails is
+//! skipped for [`COPY_RETRY_AFTER`], so an outage of the copy costs one
+//! failed attempt a minute, not one per fetch.
+//!
+//! **Freshness is by object, not by clock.** A unit names the tree or commit
+//! it needs. A mirror that already holds it is used as it is, with no fetch.
+//! One that does not fetches exactly that object, and only when no source
+//! serves it by id does it fall back to fetching every branch.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +36,12 @@ use crate::mirror_auth::MirrorCredential;
 const MIN_REFRESH_GAP: Duration = Duration::from_secs(15);
 /// Upper bound for one mirror refresh (the first clone of a large repository included).
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Upper bound for fetching one object by id from the queen's git copy.
+/// Past it the copy counts as down and the next source is tried.
+const COPY_OBJECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// After the copy failed, fetch from the configured remote only for this long.
+const COPY_RETRY_AFTER: Duration = Duration::from_secs(60);
+const BRANCHES: &str = "+refs/heads/*:refs/heads/*";
 const PREFIX: &str = "BORG_GIT_MIRROR_";
 
 /// Environment variable naming the mirror of `owner/repo`: upper-cased with
@@ -117,23 +135,51 @@ fn base64(input: &[u8]) -> String {
 /// The `-c` value that authenticates a fetch from GitHub over https as an
 /// App installation. Passed per command, so the token is never written to the
 /// mirror's config or the stored remote URL.
-fn auth_header_config(token: &str) -> String {
+pub(crate) fn auth_header_config(token: &str) -> String {
     let basic = base64(format!("x-access-token:{token}").as_bytes());
     format!("{EXTRAHEADER}AUTHORIZATION: basic {basic}")
 }
 
-fn run_git(exec: &dyn Exec, git: &str, args: &[&str], deadline: Instant) -> Result<(), String> {
+/// The `-c` value that authenticates a fetch from the queen's git copy.
+fn copy_header_config(token: &str) -> String {
+    format!("{EXTRAHEADER}Authorization: Bearer {token}")
+}
+
+/// Whether `oid` is safe as a git argument: 40 or 64 hex digits.
+fn valid_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+enum GitFailure {
+    /// git ran and exited non-zero.
+    Failed(String),
+    /// git could not be started or ran out of time.
+    Unreachable(String),
+}
+
+impl GitFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Failed(m) | Self::Unreachable(m) => m,
+        }
+    }
+}
+
+fn run_git(exec: &dyn Exec, git: &str, args: &[&str], deadline: Instant) -> Result<(), GitFailure> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
-        return Err(format!(
+        return Err(GitFailure::Unreachable(format!(
             "`git {}` not started: refresh deadline passed",
             redacted(args)
-        ));
+        )));
     }
     match exec.run_timed(git, args, left) {
         Ok(out) if out.success => Ok(()),
-        Ok(_) => Err(format!("`git {}` failed", redacted(args))),
-        Err(e) => Err(format!("{git}: {e}")),
+        Ok(_) => Err(GitFailure::Failed(format!(
+            "`git {}` failed",
+            redacted(args)
+        ))),
+        Err(e) => Err(GitFailure::Unreachable(format!("{git}: {e}"))),
     }
 }
 
@@ -143,15 +189,42 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
-/// Create the mirror if needed, point it at `url`, and fetch every branch and
-/// tag into it. Idempotent, so an interrupted first clone heals on the next run.
-fn refresh_mirror(
+/// One place a mirror fetches from.
+struct Source {
+    /// `None` is the configured remote, fetched as `origin`.
+    copy_url: Option<String>,
+    auth: Option<String>,
+}
+
+impl Source {
+    fn name(&self) -> &'static str {
+        if self.copy_url.is_some() {
+            "the queen's git copy"
+        } else {
+            "origin"
+        }
+    }
+}
+
+/// What one pass over a mirror did.
+#[derive(Default)]
+struct Synced {
+    /// Every branch and tag was fetched from some source.
+    refreshed: bool,
+    /// The copy could not be reached or could not serve a full fetch.
+    copy_failed: bool,
+    errors: Vec<String>,
+}
+
+/// Create the mirror if needed and point it at `url`. Idempotent: a mirror
+/// whose creation was interrupted (a `HEAD` without `objects` or `refs`) is
+/// initialized again, which keeps whatever it already holds.
+fn prepare_mirror(
     exec: &dyn Exec,
     fs_ops: &dyn FsOps,
     git: &str,
     path: &Path,
     url: &str,
-    auth: Option<&str>,
     deadline: Instant,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -160,30 +233,32 @@ fn refresh_mirror(
             .map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     let p = path.to_string_lossy();
-    if !path.join("HEAD").exists() {
-        run_git(exec, git, &["init", "--bare", "--quiet", &p], deadline)?;
+    let step =
+        |args: &[&str]| run_git(exec, git, args, deadline).map_err(|e| e.message().to_owned());
+    let half_made = path.join("HEAD").exists()
+        && !(path.join("objects").is_dir() && path.join("refs").is_dir());
+    if !path.join("HEAD").exists() || half_made {
+        step(&["init", "--bare", "--quiet", &p])?;
     }
-    run_git(
-        exec,
-        git,
-        &["-C", &p, "config", "remote.origin.url", url],
-        deadline,
-    )?;
-    run_git(
-        exec,
-        git,
-        &[
-            "-C",
-            &p,
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/heads/*",
-        ],
-        deadline,
-    )?;
+    step(&["-C", &p, "config", "remote.origin.url", url])?;
+    step(&["-C", &p, "config", "remote.origin.fetch", BRANCHES])?;
     // Objects only accumulate: a job borrowing them via alternates must never
     // see them pruned underneath it.
-    run_git(exec, git, &["-C", &p, "config", "gc.auto", "0"], deadline)?;
+    step(&["-C", &p, "config", "gc.auto", "0"])
+}
+
+/// Run one fetch against `source`: `what` is everything after `fetch`'s
+/// flags (the remote and any refspecs or object ids).
+fn fetch_from(
+    exec: &dyn Exec,
+    git: &str,
+    path: &Path,
+    source: &Source,
+    flags: &[&str],
+    what: &[&str],
+    deadline: Instant,
+) -> Result<(), GitFailure> {
+    let p = path.to_string_lossy();
     let mut args = vec![
         "-C",
         &p,
@@ -192,11 +267,104 @@ fn refresh_mirror(
         "-c",
         "http.lowSpeedTime=60",
     ];
-    if let Some(header) = auth {
-        args.extend(["-c", header]);
+    if let Some(header) = &source.auth {
+        args.extend(["-c", header.as_str()]);
     }
-    args.extend(["fetch", "--prune", "--tags", "--force", "--quiet", "origin"]);
+    args.push("fetch");
+    args.extend(flags);
+    args.push(source.copy_url.as_deref().unwrap_or("origin"));
+    args.extend(what);
     run_git(exec, git, &args, deadline)
+}
+
+fn has_object(exec: &dyn Exec, git: &str, path: &Path, oid: &str) -> bool {
+    let p = path.to_string_lossy();
+    exec.run(
+        git,
+        &["-C", &p, "cat-file", "-e", &format!("{oid}^{{tree}}")],
+    )
+    .is_ok_and(|out| out.success)
+}
+
+/// Bring a mirror up to date from `sources`, in order.
+///
+/// With `want`, fetch exactly that object from the first source that serves
+/// it and stop there. Otherwise, or when no source serves it by id and
+/// `full` allows, fetch every branch and tag from the first source that
+/// answers. A source that fails never stops the next one from being tried.
+#[allow(clippy::too_many_arguments)]
+fn sync_mirror(
+    exec: &dyn Exec,
+    fs_ops: &dyn FsOps,
+    git: &str,
+    path: &Path,
+    url: &str,
+    sources: &[Source],
+    want: Option<&str>,
+    full: bool,
+    deadline: Instant,
+) -> Synced {
+    let mut done = Synced::default();
+    if let Err(e) = prepare_mirror(exec, fs_ops, git, path, url, deadline) {
+        done.errors.push(e);
+        return done;
+    }
+    if let Some(oid) = want {
+        for source in sources {
+            let limit = if source.copy_url.is_some() {
+                deadline.min(Instant::now() + COPY_OBJECT_TIMEOUT)
+            } else {
+                deadline
+            };
+            let flags = ["--no-tags", "--quiet"];
+            match fetch_from(exec, git, path, source, &flags, &[oid], limit) {
+                Ok(()) if has_object(exec, git, path, oid) => return done,
+                Ok(()) => {}
+                // The usual cause is a source that does not have the object
+                // yet. The next source is asked.
+                Err(GitFailure::Failed(_)) => {}
+                Err(GitFailure::Unreachable(e)) => {
+                    done.copy_failed |= source.copy_url.is_some();
+                    done.errors.push(format!("{}: {e}", source.name()));
+                }
+            }
+        }
+    }
+    if !full {
+        return done;
+    }
+    for source in sources {
+        if done.copy_failed && source.copy_url.is_some() {
+            continue;
+        }
+        let flags = ["--prune", "--tags", "--force", "--quiet"];
+        let what: &[&str] = if source.copy_url.is_some() {
+            &[BRANCHES]
+        } else {
+            &[]
+        };
+        match fetch_from(exec, git, path, source, &flags, what, deadline) {
+            Ok(()) => {
+                done.refreshed = true;
+                return done;
+            }
+            Err(e) => {
+                done.copy_failed |= source.copy_url.is_some();
+                done.errors
+                    .push(format!("{}: {}", source.name(), e.message()));
+            }
+        }
+    }
+    done
+}
+
+/// The queen's git copy as this drone reaches it.
+struct CopyAccess {
+    /// `<queen url>/git`.
+    base: String,
+    /// The `-c` value carrying the read token.
+    header: String,
+    failed_at: Option<Instant>,
 }
 
 struct Mirror {
@@ -231,6 +399,8 @@ pub struct GitMirrors {
     https: bool,
     /// The queen's latest token; memory only, replaced on each heartbeat.
     credential: std::sync::Mutex<Option<MirrorCredential>>,
+    /// The queen's git copy, once a heartbeat named it; memory only.
+    copy: std::sync::Mutex<Option<CopyAccess>>,
     /// Leases that were handed a mirror / ran without one.
     served: AtomicU64,
     missed: AtomicU64,
@@ -258,6 +428,7 @@ impl GitMirrors {
             remote_base: cfg.remote_base.clone(),
             https: cfg.remote_base.starts_with("https://"),
             credential: std::sync::Mutex::new(None),
+            copy: std::sync::Mutex::new(None),
             served: AtomicU64::new(0),
             missed: AtomicU64::new(0),
         }
@@ -297,19 +468,85 @@ impl GitMirrors {
             .then(|| auth_header_config(c.token.expose()))
     }
 
-    async fn refresh(&self, mirror: &Mirror, force: bool) {
-        let mut last = mirror.refreshed.lock().await;
-        if !force && last.is_some_and(|t| t.elapsed() < MIN_REFRESH_GAP) {
+    /// Fetch from the queen's git copy at `<queen_url>/git` before the
+    /// configured remote, authenticated with `token`. Called on every
+    /// heartbeat that carries the token; a changed queen URL or token
+    /// replaces what is held and clears a remembered failure.
+    pub fn set_copy(&self, queen_url: &str, token: &str) {
+        let base = format!("{}/git", queen_url.trim_end_matches('/'));
+        let header = copy_header_config(token);
+        let Ok(mut held) = self.copy.lock() else {
+            return;
+        };
+        if held
+            .as_ref()
+            .is_some_and(|c| c.base == base && c.header == header)
+        {
             return;
         }
-        let (exec, fs_ops, git, path, url, auth) = (
+        *held = Some(CopyAccess {
+            base,
+            header,
+            failed_at: None,
+        });
+    }
+
+    /// Where `mirror` fetches from, in order: the queen's git copy unless it
+    /// failed in the last [`COPY_RETRY_AFTER`], then the configured remote.
+    fn sources(&self, mirror: &Mirror) -> Vec<Source> {
+        let mut sources = Vec::with_capacity(2);
+        if let Ok(held) = self.copy.lock()
+            && let Some(copy) = held.as_ref()
+            && copy
+                .failed_at
+                .is_none_or(|at| at.elapsed() >= COPY_RETRY_AFTER)
+        {
+            sources.push(Source {
+                copy_url: Some(remote_url(&copy.base, &mirror.repo)),
+                auth: Some(copy.header.clone()),
+            });
+        }
+        sources.push(Source {
+            copy_url: None,
+            auth: self.auth_for(&mirror.repo),
+        });
+        sources
+    }
+
+    fn note_copy(&self, failed: bool) {
+        if let Ok(mut held) = self.copy.lock()
+            && let Some(copy) = held.as_mut()
+        {
+            if failed {
+                copy.failed_at = Some(Instant::now());
+            } else if copy
+                .failed_at
+                .is_some_and(|at| at.elapsed() >= COPY_RETRY_AFTER)
+            {
+                copy.failed_at = None;
+            }
+        }
+    }
+
+    /// One pass over `mirror` while the caller holds its lock (`last`).
+    /// `want` is an object the caller needs; see [`sync_mirror`].
+    async fn sync(
+        &self,
+        mirror: &Mirror,
+        last: &mut Option<Instant>,
+        want: Option<&str>,
+        full: bool,
+    ) {
+        let (exec, fs_ops, git, path, url, sources, want) = (
             Arc::clone(&self.exec),
             Arc::clone(&self.fs_ops),
             self.git.clone(),
             mirror.path.clone(),
             mirror.url.clone(),
-            self.auth_for(&mirror.repo),
+            self.sources(mirror),
+            want.map(str::to_owned),
         );
+        let tried_copy = sources.iter().any(|s| s.copy_url.is_some());
         // The deadline is enforced on git itself: a timed-out fetch is
         // killed with its process group, and the refresh waits for that
         // while it still holds the mirror's lock. Before 2026-11-27 the wait
@@ -317,21 +554,40 @@ impl GitMirrors {
         // the next pass started a second full fetch of the same mirror.
         let deadline = Instant::now() + REFRESH_TIMEOUT;
         let job = tokio::task::spawn_blocking(move || {
-            refresh_mirror(
+            sync_mirror(
                 exec.as_ref(),
                 fs_ops.as_ref(),
                 &git,
                 &path,
                 &url,
-                auth.as_deref(),
+                &sources,
+                want.as_deref(),
+                full,
                 deadline,
             )
         });
         match job.await {
-            Ok(Ok(())) => *last = Some(Instant::now()),
-            Ok(Err(e)) => tracing::warn!("git mirror {} refresh failed: {e}", mirror.repo),
+            Ok(done) => {
+                if tried_copy {
+                    self.note_copy(done.copy_failed);
+                }
+                if done.refreshed {
+                    *last = Some(Instant::now());
+                }
+                for e in &done.errors {
+                    tracing::warn!("git mirror {}: {e}", mirror.repo);
+                }
+            }
             Err(e) => tracing::warn!("git mirror {} refresh task failed: {e}", mirror.repo),
         }
+    }
+
+    async fn refresh(&self, mirror: &Mirror, force: bool) {
+        let mut last = mirror.refreshed.lock().await;
+        if !force && last.is_some_and(|t| t.elapsed() < MIN_REFRESH_GAP) {
+            return;
+        }
+        self.sync(mirror, &mut last, None, true).await;
     }
 
     /// Only wait for the initial population. An existing mirror can supply
@@ -374,14 +630,25 @@ impl GitMirrors {
         &self.git
     }
 
-    /// The bare mirror of a work unit's `repo`, refreshed first: always with
-    /// `force`, else unless it was refreshed in the last 15 seconds. A
-    /// repository that is not configured gets a mirror on first use, kept
+    /// The bare mirror of a work unit's `repo`, made to hold the object
+    /// `want` (a tree or commit id) when a source has it.
+    ///
+    /// Without `force`, a mirror that already holds `want` is returned as it
+    /// is, with no fetch: what the unit asked for decides freshness, not how
+    /// long ago the mirror was refreshed. Otherwise `want` is fetched by id,
+    /// from the queen's git copy first and then the configured remote. Only
+    /// when neither serves it by id are all branches fetched (with `force`,
+    /// else unless that happened in the last 15 seconds).
+    ///
+    /// The mirror's lock is held throughout, so two units that need the same
+    /// new commit fetch it once: the second finds it present.
+    ///
+    /// A repository that is not configured gets a mirror on first use, kept
     /// current by the timer from then on. `None` for a name that is not a
-    /// plain `owner/name`. The mirror may still lack objects (a failed fetch);
-    /// the caller checks for the objects it needs.
-    pub async fn unit_mirror(&self, repo: &str, force: bool) -> Option<PathBuf> {
-        if !valid_repo(repo) {
+    /// plain `owner/name` or a `want` that is not an object id. The mirror
+    /// may still lack the object (no source has it); the caller checks.
+    pub async fn unit_mirror(&self, repo: &str, want: &str, force: bool) -> Option<PathBuf> {
+        if !valid_repo(repo) || !valid_oid(want) {
             return None;
         }
         let mirror = match self.mirrors.iter().find(|m| m.repo == repo) {
@@ -393,8 +660,29 @@ impl GitMirrors {
                 }))
             }
         };
-        self.refresh(&mirror, force).await;
+        let mut last = mirror.refreshed.lock().await;
+        if !force && self.holds(&mirror, want).await {
+            return Some(mirror.path.clone());
+        }
+        let full = force || !last.is_some_and(|t| t.elapsed() < MIN_REFRESH_GAP);
+        self.sync(&mirror, &mut last, Some(want), full).await;
         Some(mirror.path.clone())
+    }
+
+    /// Whether the mirror exists and holds `oid`.
+    async fn holds(&self, mirror: &Mirror, oid: &str) -> bool {
+        if !mirror.path.join("HEAD").is_file() {
+            return false;
+        }
+        let (exec, git, path, oid) = (
+            Arc::clone(&self.exec),
+            self.git.clone(),
+            mirror.path.clone(),
+            oid.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || has_object(exec.as_ref(), &git, &path, &oid))
+            .await
+            .unwrap_or(false)
     }
 
     /// Advertise only mirrors with a real branch ref. `git init --bare`
@@ -465,23 +753,41 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let x = Arc::new(FakeExec::default());
         let m = GitMirrors::new(&cfg(&[]), root.path(), x.clone(), Arc::new(LocalFs));
-        assert!(m.unit_mirror("../escape", false).await.is_none());
-        assert!(x.calls().is_empty(), "an unsafe name runs nothing");
+        let oid = "a".repeat(40);
+        assert!(m.unit_mirror("../escape", &oid, false).await.is_none());
+        assert!(
+            m.unit_mirror("example-org/app", "main", false)
+                .await
+                .is_none()
+        );
+        assert!(x.calls().is_empty(), "an unsafe name or id runs nothing");
 
-        let path = m.unit_mirror("example-org/app", false).await.unwrap();
-        assert_eq!(path, mirror_path(root.path(), "example-org/app"));
+        let path = mirror_path(root.path(), "example-org/app");
         let p = path.display().to_string();
+        // No source serves the object by id, so every branch is fetched.
+        x.fail(&format!("git -C {p} cat-file -e {oid}^{{tree}}"));
+        assert_eq!(
+            m.unit_mirror("example-org/app", &oid, false).await.unwrap(),
+            path
+        );
         assert_eq!(x.calls()[0], format!("git init --bare --quiet {p}"));
         assert!(
             x.calls()[1].ends_with("https://git.example.test/example-org/app.git"),
             "{:?}",
             x.calls()
         );
-        let after_first = x.calls().len();
-        m.unit_mirror("example-org/app", false).await.unwrap();
-        assert_eq!(x.calls().len(), after_first, "rate limited without force");
-        m.unit_mirror("example-org/app", true).await.unwrap();
-        assert!(x.calls().len() > after_first, "force refreshes");
+        let by_id = format!("fetch --no-tags --quiet origin {oid}");
+        let all = "fetch --prune --tags --force --quiet origin";
+        let count = |needle: &str| x.calls().iter().filter(|c| c.contains(needle)).count();
+        assert_eq!((count(&by_id), count(all)), (1, 1));
+        m.unit_mirror("example-org/app", &oid, false).await.unwrap();
+        assert_eq!(
+            (count(&by_id), count(all)),
+            (2, 1),
+            "the object is asked for again, all branches are rate limited"
+        );
+        m.unit_mirror("example-org/app", &oid, true).await.unwrap();
+        assert_eq!((count(&by_id), count(all)), (3, 2), "force fetches all");
 
         let before_timer = x.calls().len();
         m.refresh_all().await;
@@ -825,5 +1131,261 @@ mod tests {
             )]
         );
         assert_eq!(m.hit_counts(), (1, 1));
+    }
+
+    /// Real git: an "upstream" and a "queen copy" as local bare repositories.
+    struct Fixture {
+        root: tempfile::TempDir,
+        work: PathBuf,
+    }
+
+    fn run_status(dir: &Path, args: &[&str]) -> bool {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "fixed git commands on a temporary test repository"
+        )]
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        out.status.success()
+    }
+
+    fn run(dir: &Path, args: &[&str]) -> String {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "fixed git commands on a temporary test repository"
+        )]
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=ci@example.test", "-c", "user.name=CI"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let work = root.path().join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            run(&work, &["init", "--quiet", "-b", "main", "."]);
+            let fixture = Self { root, work };
+            for bare in [fixture.upstream(), fixture.copy()] {
+                std::fs::create_dir_all(&bare).unwrap();
+                run(&bare, &["init", "--bare", "--quiet", "-b", "main", "."]);
+                run(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+            }
+            fixture
+        }
+
+        fn upstream(&self) -> PathBuf {
+            self.root.path().join("upstream/example-org/app.git")
+        }
+
+        /// Where `set_copy(<root>/queen, ..)` makes mirrors look.
+        fn copy(&self) -> PathBuf {
+            self.root.path().join("queen/git/example-org/app.git")
+        }
+
+        /// A new commit on `main`, pushed to each of `to`. Returns its id.
+        fn commit(&self, message: &str, to: &[PathBuf]) -> String {
+            run(
+                &self.work,
+                &["commit", "--allow-empty", "-m", message, "--quiet"],
+            );
+            for bare in to {
+                run(
+                    &self.work,
+                    &["push", "--quiet", bare.to_str().unwrap(), "+main:main"],
+                );
+            }
+            run(&self.work, &["rev-parse", "HEAD"])
+        }
+
+        fn mirrors(&self, exec: Arc<dyn Exec>) -> GitMirrors {
+            let cfg = GitCaches {
+                remote_base: self.root.path().join("upstream").display().to_string(),
+                ..GitCaches::default()
+            };
+            let m = GitMirrors::new(
+                &cfg,
+                &self.root.path().join("cache"),
+                exec,
+                Arc::new(LocalFs),
+            );
+            m.set_copy(&self.root.path().join("queen").display().to_string(), "t");
+            m
+        }
+
+        fn mirror(&self) -> PathBuf {
+            mirror_path(&self.root.path().join("cache"), "example-org/app")
+        }
+
+        fn mirror_has(&self, oid: &str) -> bool {
+            let dir = self.mirror();
+            run_status(&dir, &["cat-file", "-e", &format!("{oid}^{{commit}}")])
+        }
+    }
+
+    /// The system executor, recording each command line.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    impl Recording {
+        fn fetches(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.contains(" fetch "))
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl Exec for Recording {
+        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<crate::drone::exec::Output> {
+            self.0.lock().unwrap().push(args.join(" "));
+            crate::drone::exec::SystemExec.run(program, args)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_copy_is_asked_first_and_a_held_commit_needs_no_fetch() {
+        let f = Fixture::new();
+        let both = f.commit("one", &[f.upstream(), f.copy()]);
+        // Only the copy has this one, so a mirror that gets it used the copy.
+        let ours = f.commit("two", &[f.copy()]);
+        let exec = Arc::new(Recording::default());
+        let m = f.mirrors(exec.clone());
+
+        m.unit_mirror("example-org/app", &ours, false)
+            .await
+            .unwrap();
+        assert!(f.mirror_has(&ours) && f.mirror_has(&both));
+        let fetches = exec.fetches();
+        assert_eq!(fetches.len(), 1, "{fetches:?}");
+        assert!(fetches[0].contains("queen/git/example-org/app.git"));
+        assert!(fetches[0].ends_with(&ours), "fetched by id: {}", fetches[0]);
+
+        m.unit_mirror("example-org/app", &both, false)
+            .await
+            .unwrap();
+        assert_eq!(exec.fetches().len(), 1, "a held commit is not fetched");
+    }
+
+    #[tokio::test]
+    async fn a_commit_missing_from_the_copy_comes_from_the_remote() {
+        let f = Fixture::new();
+        f.commit("one", &[f.upstream(), f.copy()]);
+        let newer = f.commit("two", &[f.upstream()]);
+        let exec = Arc::new(Recording::default());
+        let m = f.mirrors(exec.clone());
+
+        m.unit_mirror("example-org/app", &newer, false)
+            .await
+            .unwrap();
+        assert!(f.mirror_has(&newer));
+        let fetches = exec.fetches();
+        assert_eq!(fetches.len(), 2, "{fetches:?}");
+        assert!(fetches[0].contains("queen/git/"), "{fetches:?}");
+        assert!(
+            fetches[1].ends_with(&format!("origin {newer}")),
+            "{fetches:?}"
+        );
+        // A copy that merely lacks a commit is not treated as down.
+        assert_eq!(m.sources(&m.on_demand_list()[0]).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_copy_serves_units_while_the_remote_is_down() {
+        let f = Fixture::new();
+        let one = f.commit("one", &[f.upstream(), f.copy()]);
+        std::fs::rename(
+            f.root.path().join("upstream"),
+            f.root.path().join("upstream-gone"),
+        )
+        .unwrap();
+        let m = f.mirrors(Arc::new(Recording::default()));
+        m.unit_mirror("example-org/app", &one, false).await.unwrap();
+        assert!(f.mirror_has(&one));
+        // The timer's refresh also succeeds from the copy alone.
+        let two = f.commit("two", &[f.copy()]);
+        m.refresh_all().await;
+        assert!(f.mirror_has(&two));
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_is_down_is_skipped_for_a_while() {
+        let f = Fixture::new();
+        let one = f.commit("one", &[f.upstream()]);
+        std::fs::remove_dir_all(f.root.path().join("queen")).unwrap();
+        let exec = Arc::new(Recording::default());
+        let m = f.mirrors(exec.clone());
+        // The timer's pass finds the copy gone and uses the remote.
+        m.unit_mirror("example-org/app", &one, false).await.unwrap();
+        m.refresh_all().await;
+        assert!(f.mirror_has(&one));
+        assert_eq!(
+            m.sources(&m.on_demand_list()[0]).len(),
+            1,
+            "the copy is left out after it failed"
+        );
+        let before = exec.fetches().len();
+        let two = f.commit("two", &[f.upstream()]);
+        m.unit_mirror("example-org/app", &two, false).await.unwrap();
+        assert!(f.mirror_has(&two));
+        let after = exec.fetches();
+        assert_eq!(after.len(), before + 1, "{after:?}");
+        assert!(!after[before].contains("queen/git/"), "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_copy_and_a_half_written_mirror_both_recover() {
+        let f = Fixture::new();
+        let one = f.commit("one", &[f.upstream(), f.copy()]);
+        // The copy: its only pack is cut short and its refs point nowhere.
+        for entry in std::fs::read_dir(f.copy().join("objects")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).unwrap();
+            }
+        }
+        std::fs::create_dir_all(f.copy().join("objects/pack")).unwrap();
+        std::fs::write(f.copy().join("objects/pack/pack-0000.pack"), b"PACK").unwrap();
+        // The mirror: what a killed first `git init` and fetch leave behind.
+        let mirror = f.mirror();
+        std::fs::create_dir_all(mirror.join("objects/pack")).unwrap();
+        std::fs::write(mirror.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(mirror.join("objects/pack/tmp_pack_killed"), b"PACK\0\0").unwrap();
+
+        let m = f.mirrors(Arc::new(Recording::default()));
+        m.unit_mirror("example-org/app", &one, false).await.unwrap();
+        assert!(f.mirror_has(&one), "the remote filled the repaired mirror");
+    }
+
+    #[tokio::test]
+    async fn two_units_that_need_the_same_new_commit_fetch_it_once() {
+        let f = Fixture::new();
+        let one = f.commit("one", &[f.upstream(), f.copy()]);
+        let exec = Arc::new(Recording::default());
+        let m = Arc::new(f.mirrors(exec.clone()));
+        let (a, b) = tokio::join!(
+            m.unit_mirror("example-org/app", &one, false),
+            m.unit_mirror("example-org/app", &one, false)
+        );
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert!(f.mirror_has(&one));
+        assert_eq!(exec.fetches().len(), 1, "{:?}", exec.fetches());
     }
 }

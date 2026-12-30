@@ -60,6 +60,7 @@ pub async fn serve_with_grace(
     let mut stopping = stop_rx.clone();
     let stop_rx_janitor = stop_rx.clone();
     let stop_rx_host_lost = stop_rx.clone();
+    let stop_rx_git_copy = stop_rx.clone();
     let ticker = {
         let queen = Arc::clone(&queen);
         tokio::spawn(async move {
@@ -86,6 +87,7 @@ pub async fn serve_with_grace(
         })
     };
     let host_lost_task = crate::hostlost::spawn_passes(Arc::clone(&queen), stop_rx_host_lost);
+    let git_copy_task = crate::git_copy::spawn_follow(Arc::clone(&queen), stop_rx_git_copy);
     let janitor_task = queen.janitor().map(|_| {
         let queen = Arc::clone(&queen);
         let mut stop_rx = stop_rx_janitor;
@@ -127,6 +129,7 @@ pub async fn serve_with_grace(
     let mut tasks = vec![ticker];
     tasks.extend(janitor_task);
     tasks.extend(host_lost_task);
+    tasks.extend(git_copy_task);
     let aborts: Vec<_> = tasks.iter().map(|t| t.abort_handle()).collect();
     let drain = async move {
         let served = served.await;
