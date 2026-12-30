@@ -132,6 +132,17 @@ impl SelfUpdate {
             || fs::read_to_string(self.failed_path()).is_ok_and(|t| t.trim() == desired)
     }
 
+    /// Whether `desired` already failed or rolled back here and no request is
+    /// in flight, so [`SelfUpdate::handle`] would answer [`Handled::Blocked`].
+    /// A drone that holds jobs must keep taking work for such a target: it
+    /// never updates to it, so waiting for the jobs to end frees nothing.
+    /// On 2026-12-29 borg-deploy-pve50 failed one update and then ran one
+    /// batch of deploy jobs at a time for over eleven hours, 7 of its 8 vCPU
+    /// free and refused, until the next target.
+    pub fn gave_up_on(&self, desired: &str) -> bool {
+        !request_path(&self.state_dir).exists() && self.failed_before(desired)
+    }
+
     /// Act on the queen's `desired_version`. Any other version is a target,
     /// older ones included. At most one update is in flight: while a request
     /// file exists nothing further is written.
@@ -265,6 +276,19 @@ mod tests {
         // Still not retried once the queen has the report.
         assert_eq!(su.handle("2.0.0", "1.0.0").unwrap(), Handled::Blocked);
         assert_eq!(su.handle("2.1.0", "1.0.0").unwrap(), Handled::Requested);
+    }
+
+    #[test]
+    fn a_drone_gives_up_on_a_failed_target_only_with_no_request_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let su = SelfUpdate::new(dir.path().to_owned());
+        assert!(!su.gave_up_on("2.0.0"), "nothing failed yet");
+        assert_eq!(su.handle("2.0.0", "1.0.0").unwrap(), Handled::Requested);
+        fs::write(su.failed_path(), "2.0.0").unwrap();
+        assert!(!su.gave_up_on("2.0.0"), "the updater still has the request");
+        fs::remove_file(request_path(dir.path())).unwrap();
+        assert!(su.gave_up_on("2.0.0"));
+        assert!(!su.gave_up_on("2.1.0"), "a newer target is tried");
     }
 
     #[test]

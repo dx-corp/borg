@@ -969,8 +969,10 @@ impl Drone {
                 return false;
             }
             Plan::FinishJobsFirst => {
-                // No new jobs meanwhile.
-                self.update_wanted.store(true, Ordering::Relaxed);
+                // No new jobs meanwhile, unless this target already failed
+                // here: it is not retried, so there is nothing to drain for.
+                let drains = desired.is_none_or(|d| !su.gave_up_on(d));
+                self.update_wanted.store(drains, Ordering::Relaxed);
                 return false;
             }
             Plan::UpdateNow => desired.unwrap_or(own),

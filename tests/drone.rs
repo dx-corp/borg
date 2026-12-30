@@ -1029,6 +1029,43 @@ async fn an_idle_drone_asks_for_the_version_the_queen_wants_and_takes_no_lease()
     );
 }
 
+/// 2026-12-29: borg-deploy-pve50 failed its update to the fleet's target.
+/// The drone never retries a failed target, yet it stopped taking work
+/// whenever it held a job "to update after", so it ran one batch at a time.
+#[tokio::test]
+async fn a_drone_whose_update_failed_keeps_taking_leases_while_it_holds_jobs() {
+    let rig = Rig::with_queen(json!({"rollout_target_version": "9.9.9"})).await;
+    rig.install_runner("while [ ! -e $OUT/go ]; do sleep 0.1; done");
+    let state = rig.path("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("update-failed"), "9.9.9").unwrap();
+    let drone = rig.drone(json!({"state_dir": state}));
+    let mut tasks = JoinSet::new();
+    let accepting = |s: &Value| s["drones"][0]["accepting"].as_bool();
+
+    drone.heartbeat_once(true, &mut tasks).await.unwrap();
+    assert_eq!(
+        request_version(&state),
+        None,
+        "the failed target is not asked for again"
+    );
+    rig.h.queue_job(1, "borg-ci-light-pr", 3);
+    rig.h.tick().await;
+    assert_eq!(drone.heartbeat_once(true, &mut tasks).await.unwrap(), 1);
+
+    // Holding the first job, it still reports that it takes work and starts
+    // the next one.
+    drone.heartbeat_once(true, &mut tasks).await.unwrap();
+    drone.heartbeat_once(true, &mut tasks).await.unwrap();
+    assert_eq!(accepting(&rig.h.status().await), Some(true));
+    rig.h.queue_job(2, "borg-ci-light-pr", 3);
+    rig.h.tick().await;
+    assert_eq!(drone.heartbeat_once(true, &mut tasks).await.unwrap(), 1);
+
+    fs::write(rig.path("out/go"), "").unwrap();
+    drain(&mut tasks).await;
+}
+
 #[tokio::test]
 async fn capability_heartbeat_proves_job_user_execution_and_reuses_probe_timestamps() {
     let rig = Rig::new().await;
