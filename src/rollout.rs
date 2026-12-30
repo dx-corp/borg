@@ -426,7 +426,7 @@ pub struct DroneView {
     /// drone of a class and scope ([`last_of_scope`]).
     pub(crate) trust: Trust,
     /// Takes leases now. A canary must run jobs to prove anything, so a
-    /// reclaim-only drone (dev-desktop) or one that stopped accepting is
+    /// reclaim-only drone or one that stopped accepting is
     /// never picked; it still updates with the waves.
     pub(crate) runs_jobs: bool,
     /// A short-lived, paid cloud drone

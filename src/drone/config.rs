@@ -313,8 +313,10 @@ pub struct DroneConfig {
     /// `false` makes a reclaim-only drone: it heartbeats, self-updates,
     /// reclaims and reports its disk to the queen, but never takes a lease
     /// (it always reports `accepting: false`). For shared build hosts where
-    /// people and agents build by hand, such as dev-desktop, so their
-    /// cleanup is borg's and shows in `/status` and Prometheus.
+    /// people and agents build by hand and no job may run, so their
+    /// cleanup is borg's and shows in `/status` and Prometheus. A host
+    /// that lends the fleet a capped share instead sets the owner caps
+    /// above and `local_admission`.
     #[serde(default = "default_true")]
     pub(crate) accept_leases: bool,
     /// Removal of credentials CI jobs left in home directories; on by
@@ -907,5 +909,146 @@ FOO = "bar"
         assert_eq!(c.load_token().unwrap().expose(), "borg_abc");
         std::fs::write(&path, "\n").unwrap();
         assert!(c.load_token().is_err());
+    }
+
+    /// dev-desktop's blocks of `/etc/borg/drone.json`
+    /// (`config/borg/dev-desktop/settings.json`) as written, and loaded on top
+    /// of the keys every install writes.
+    #[cfg(borg_mono)]
+    fn dev_desktop() -> (serde_json::Value, DroneConfig) {
+        let text = include_str!("../../../../../config/borg/dev-desktop/settings.json");
+        let block: serde_json::Value = serde_json::from_str(text).expect("the file is JSON");
+        let mut whole: serde_json::Value = serde_json::from_str(BASE).unwrap();
+        whole
+            .as_object_mut()
+            .unwrap()
+            .extend(block.as_object().expect("the file is one object").clone());
+        let cfg = DroneConfig::from_json(&whole.to_string())
+            .unwrap_or_else(|e| panic!("config/borg/dev-desktop/settings.json: {e}"));
+        (block, cfg)
+    }
+
+    /// People and agents build on dev-desktop by hand, so the fleet gets a
+    /// share that their builds take back: light leases only (medium and
+    /// heavy jobs need Docker, and its containers there are people's), room
+    /// left for the heaviest local build beside every lease, no new lease
+    /// once a medium or heavy local build holds a token, and the newest
+    /// lease killed before memory is too short for a local token.
+    #[cfg(borg_mono)]
+    #[test]
+    fn dev_desktop_lends_light_slots_that_its_own_builds_take_back() {
+        use crate::classes::Class;
+        let (_, cfg) = dev_desktop();
+        assert!(cfg.accept_leases);
+        let caps = cfg.host_caps();
+        let leases = caps.max_leases.expect("a lease cap");
+        assert_eq!(caps.max_class_leases.get(&Class::Light), Some(&leases));
+        assert_eq!(caps.max_class_leases.get(&Class::Medium), Some(&0));
+        assert_eq!(caps.max_class_leases.get(&Class::Heavy), Some(&0));
+        assert!(caps.max_vcpu.is_some_and(|vcpu| vcpu < 16));
+
+        let budget = cfg.local_admission.resolve(48 * 1024, 16);
+        let reserves = |class: Class| budget.classes[&class].mem_mib;
+        // Each lease reserves a light build's memory in the host's ledger.
+        let lent = u64::from(leases) * reserves(Class::Light);
+        assert!(lent + reserves(Class::Heavy) <= budget.mem_budget_mib);
+        // The drone advertises this cap less what local tokens hold.
+        let share = caps.max_mem_mib.expect("a memory cap");
+        assert!(share <= reserves(Class::Medium));
+        // A lease also holds its class's compiler jobs, which nothing gives
+        // back to a local build that starts beside it: with every lease
+        // running, a heavy local build is still told its class's most.
+        let lease_jobs = leases * budget.classes[&Class::Light].max_jobs;
+        assert!(lease_jobs + budget.classes[&Class::Heavy].max_jobs <= budget.jobs_budget);
+        assert!(
+            cfg.host_memory_guard_mib
+                .is_some_and(|floor| floor >= budget.min_free_mem_mib)
+        );
+    }
+
+    /// The homes and containers on dev-desktop are people's.
+    #[cfg(borg_mono)]
+    #[test]
+    fn dev_desktop_wipes_no_credentials_and_cleans_no_docker_state() {
+        let (block, _) = dev_desktop();
+        assert_eq!(
+            block["credential_wipe"]["enabled"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            block["reclaim"]["docker"]["enabled"],
+            serde_json::json!(false)
+        );
+    }
+
+    #[cfg(borg_mono)]
+    #[test]
+    fn dev_desktop_reclaims_build_output_only_down_to_cargo_slots_floor() {
+        let (block, _) = dev_desktop();
+        assert_eq!(block["reclaim"]["free_floor_gib"], serde_json::json!(25));
+        let roots: Vec<(&str, &str)> = block["reclaim"]["roots"]
+            .as_array()
+            .expect("reclaim.roots is a list")
+            .iter()
+            .map(|root| {
+                (
+                    root["kind"].as_str().expect("a root has a kind"),
+                    root["path"].as_str().expect("a root has a path"),
+                )
+            })
+            .collect();
+        assert!(!roots.is_empty());
+        // Never a home, a data volume or a repository base.
+        for (_, path) in &roots {
+            assert!(
+                !["/home/developer", "/srv/devdata", "/home", "/srv"].contains(path),
+                "{path}"
+            );
+            assert!(!path.contains("/mono"), "{path}");
+        }
+        // Reclaim lists cargo targets below a root, never the root itself,
+        // so the shared target is found through its parent.
+        let cargo: Vec<&str> = roots
+            .iter()
+            .filter(|(kind, _)| *kind == "cargo_target")
+            .map(|(_, path)| *path)
+            .collect();
+        assert!(cargo.contains(&"/home/developer/.cache"), "{cargo:?}");
+        assert!(
+            !cargo.contains(&"/home/developer/.cache/platform-target"),
+            "{cargo:?}"
+        );
+    }
+
+    #[cfg(borg_mono)]
+    #[test]
+    fn dev_desktop_local_admission_fits_the_host_and_its_heaviest_build() {
+        use crate::classes::Class;
+        let (_, cfg) = dev_desktop();
+        let admission = &cfg.local_admission;
+        assert!(admission.enabled);
+        // Where `borg cargo` looks on Linux unless BORG_ADMISSION_SOCKET
+        // says otherwise.
+        assert_eq!(
+            admission.socket.as_deref(),
+            Some(Path::new("/var/lib/borg/admission.sock"))
+        );
+        let host_mib = 48 * 1024;
+        let budget = admission.resolve(host_mib, 16);
+        assert!(budget.mem_budget_mib + budget.min_free_mem_mib < host_mib);
+        assert!(budget.jobs_budget <= 16);
+        let class = |class: Class| budget.classes[&class];
+        // A hub compile peaks at 15 to 20 GiB; a heavy token must hold most
+        // of that and still fit beside a medium.
+        assert!(class(Class::Heavy).mem_mib >= 15 * 1024);
+        assert!(
+            class(Class::Heavy).mem_mib + class(Class::Medium).mem_mib <= budget.mem_budget_mib
+        );
+        assert!(class(Class::Light).mem_mib < class(Class::Medium).mem_mib);
+        assert!(class(Class::Medium).mem_mib < class(Class::Heavy).mem_mib);
+        for reservation in budget.classes.values() {
+            assert!(1 <= reservation.min_jobs && reservation.min_jobs <= reservation.max_jobs);
+            assert!(reservation.max_jobs <= budget.jobs_budget);
+        }
     }
 }
