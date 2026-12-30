@@ -986,6 +986,12 @@ tag), `docker volume rm <name>`, then `docker builder prune -f --filter
 until=<age>` with `--reserved-space <bytes>` (buildx 0.17+) or `--keep-storage
 <bytes>` (older). Nothing is forced and there is no `system prune`.
 
+A volume is emptied in a cleanup container before `docker volume rm`. Docker
+deletes a volume's files while holding the lock that creating a volume needs,
+so removing a large database directly keeps every job on the host from starting
+a container until it is done. A volume that is not empty after five minutes
+stays, and the next cycle continues with it.
+
 | Kind | Removed when | Always kept |
 | --- | --- | --- |
 | Stopped container (`exited`, `created`, `dead`) | finished `stopped_container_max_age_secs` ago (6h) | a container of a lease the drone runs; label `borg.keep` |

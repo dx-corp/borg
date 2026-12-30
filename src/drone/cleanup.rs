@@ -243,6 +243,8 @@ const CLEANUP_IMAGE_DIGEST: &str =
 const ROOT_REMOVE_SCRIPT: &str = r#"cd /work || exit 70
 [ "$(stat -c %d:%i .)" = "$1" ] || exit 71
 exec find "./$2" -xdev -mindepth 1 -delete"#;
+/// What the removal container runs for a volume, which Docker mounts by name.
+const VOLUME_EMPTY_SCRIPT: &str = "cd /work && exec find . -xdev -mindepth 1 -delete";
 
 fn is_sha256(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(|hex| {
@@ -659,44 +661,13 @@ impl RootRemover {
             format!("type=bind,source={source},target={ROOT_REMOVE_MOUNT},bind-recursive=disabled");
         let label = Self::dir_label(work_root, name);
         let root_label = format!("{ROOT_REMOVE_LABEL}.root={}", Self::root_key(work_root));
-        // Not the `borg-` prefix lease cleanup lists.
-        let container = format!("borg.slot-rm.{name}.{:016x}", rand::random::<u64>());
-        let ran = self.exec.run_timed(
-            &self.docker,
-            &[
-                "run",
-                "--rm",
-                "--pull=never",
-                "--network=none",
-                "--user=0:0",
-                "--read-only",
-                "--cap-drop=ALL",
-                // Enter and unlink in directories of any owner and mode,
-                // sticky ones included; nothing else.
-                "--cap-add=DAC_OVERRIDE",
-                "--cap-add=FOWNER",
-                "--security-opt=no-new-privileges",
-                "--name",
-                &container,
-                "--label",
-                &label,
-                "--label",
-                &root_label,
-                "--mount",
-                &mount,
-                "--entrypoint=sh",
-                &image,
-                "-c",
-                ROOT_REMOVE_SCRIPT,
-                "borg-slot-rm",
-                &identity,
-                name,
-            ],
-            ROOT_REMOVE_LIMIT,
-        );
-        // `run_timed` ends the docker client, not the container, and `--rm`
-        // covers only a container that finished.
-        self.none_left(&label)?;
+        let ran = self.run_removal(
+            name,
+            &[&label, &root_label],
+            &mount,
+            &image,
+            &[ROOT_REMOVE_SCRIPT, "borg-slot-rm", &identity, name],
+        )?;
         match ran {
             Ok(out) if out.success => Ok(()),
             Ok(_) => Err(format!(
@@ -707,6 +678,71 @@ impl RootRemover {
             )),
             Err(e) => Err(format!("could not run {}: {e}", self.docker)),
         }
+    }
+
+    /// Delete everything inside a volume no container uses, leaving the
+    /// volume. `docker volume rm` deletes the files while it holds the lock
+    /// every volume needs, so removing a large database that way stopped
+    /// every job on the host from starting a container for minutes. An empty
+    /// volume goes at once. `Ok(false)`: out of time, with files left.
+    pub(super) fn empty_volume(&self, name: &str) -> Result<bool, String> {
+        // The name is one field of a comma-separated `--mount` value.
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(format!("refusing unsafe volume name {name:?}"));
+        }
+        let image = self.trusted_image()?;
+        let mount = format!("type=volume,source={name},target={ROOT_REMOVE_MOUNT},volume-nocopy");
+        let label = format!("{ROOT_REMOVE_LABEL}=volume.{name}");
+        match self.run_removal("volume", &[&label], &mount, &image, &[VOLUME_EMPTY_SCRIPT])? {
+            Ok(out) if out.success => Ok(true),
+            Ok(_) => Err(format!("the cleanup container ({}) failed", self.image)),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(e) => Err(format!("could not run {}: {e}", self.docker)),
+        }
+    }
+
+    /// Run `sh -c <command>` in a removal container over `mount`, and confirm
+    /// that no container with the first label is left. The outer error says
+    /// that one may be.
+    fn run_removal(
+        &self,
+        name: &str,
+        labels: &[&str],
+        mount: &str,
+        image: &str,
+        command: &[&str],
+    ) -> Result<io::Result<Output>, String> {
+        // Not the `borg-` prefix lease cleanup lists.
+        let container = format!("borg.slot-rm.{name}.{:016x}", rand::random::<u64>());
+        let mut args = vec![
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--user=0:0",
+            "--read-only",
+            "--cap-drop=ALL",
+            // Enter and unlink in directories of any owner and mode,
+            // sticky ones included; nothing else.
+            "--cap-add=DAC_OVERRIDE",
+            "--cap-add=FOWNER",
+            "--security-opt=no-new-privileges",
+            "--name",
+            &container,
+        ];
+        args.extend(labels.iter().flat_map(|l| ["--label", *l]));
+        args.extend(["--mount", mount, "--entrypoint=sh", image, "-c"]);
+        args.extend(command);
+        let ran = self.exec.run_timed(&self.docker, &args, ROOT_REMOVE_LIMIT);
+        // `run_timed` ends the docker client, not the container, and `--rm`
+        // covers only a container that finished.
+        if let Some(label) = labels.first() {
+            self.none_left(label)?;
+        }
+        Ok(ran)
     }
 }
 
@@ -914,6 +950,8 @@ pub(crate) mod root_owned {
         pub root_owned: AtomicBool,
         /// The removal container exits non-zero.
         pub container_fails: AtomicBool,
+        /// The removal container runs into its time limit.
+        pub container_slow: AtomicBool,
         /// The docker binary cannot be started.
         pub no_docker: AtomicBool,
         /// Every other docker command, scripted by its full command line.
@@ -976,6 +1014,9 @@ pub(crate) mod root_owned {
                 .unwrap()
                 .push(args.iter().map(|a| (*a).to_owned()).collect());
             let mut out = self.docker.run(program, &args[..1])?;
+            if args[0] == "run" && self.container_slow.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "too slow"));
+            }
             if args[0] == "pull" && out.success {
                 self.docker.on(
                     &image_inspect_key(),

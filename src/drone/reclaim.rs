@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use crate::drone::cleanup::RootRemover;
 use crate::drone::config::DroneConfig;
 use crate::drone::docker_reclaim::{self, DockerCli};
 use crate::drone::exec::Exec;
@@ -1155,6 +1156,7 @@ pub struct Reclaimer {
     anchors: Vec<PathBuf>,
     cmd: Commands,
     docker_bin: String,
+    root: RootRemover,
     /// Leases the drone is running (shared with the drone).
     leases: Arc<Mutex<HashSet<String>>>,
     /// The lease slots (shared with the drone): which are in use says which
@@ -1204,6 +1206,11 @@ impl Reclaimer {
             .job_user
             .as_ref()
             .map_or_else(|| "setpriv".to_owned(), |u| u.priv_bin.clone());
+        let root = RootRemover::new(
+            Arc::clone(&exec),
+            &cfg.docker_bin,
+            cfg.host_invariants.probe_image(),
+        );
         let cmd = Commands::new(exec, setpriv);
         let roots = if settings.roots.is_empty() {
             // Checked as the directory's owner: a private home hides its
@@ -1254,6 +1261,7 @@ impl Reclaimer {
             anchors: vec![cfg.work_root.clone(), cfg.cache_root.clone()],
             cmd,
             docker_bin: cfg.docker_bin.clone(),
+            root,
             leases,
             slots,
             work_root: cfg.work_root.clone(),
@@ -1487,6 +1495,7 @@ impl Reclaimer {
         let cli = DockerCli {
             exec: self.cmd.exec(),
             docker: &self.docker_bin,
+            root: Some(&self.root),
         };
         if !docker_reclaim::available(&cli) {
             return;
