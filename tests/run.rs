@@ -598,11 +598,8 @@ async fn a_pushed_tree_sends_no_bundle_and_a_refused_bundle_does_not_fallback() 
 #[tokio::test]
 async fn an_unreachable_or_refusing_queen_falls_back_to_running_here() {
     let r = repo();
-    // Nothing listens on this port.
-    let dead = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", l.local_addr().unwrap())
-    };
+    let closed = crate::support::ClosedPort::hold();
+    let dead = closed.url();
     assert_eq!(
         run(&opts(&r, Some(dead), &marker(&r)), &mut Vec::new()).await,
         7
@@ -731,10 +728,8 @@ async fn remote_only_requires_configuration_a_resolvable_published_tree_and_a_re
     let mut o = opts(&r, None, &marker(&r));
     o.remote_only = true;
     assert_eq!(run(&o, &mut Vec::new()).await, 125);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    o.queen = Some(dead);
+    let closed = crate::support::ClosedPort::hold();
+    o.queen = Some(closed.url());
     o.token = Some(borg::secret::Secret::new("token"));
     assert_eq!(run(&o, &mut Vec::new()).await, 125);
     o.tree = TreeSource::Explicit("missing-tree".into());

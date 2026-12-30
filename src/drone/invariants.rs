@@ -730,11 +730,16 @@ mod tests {
             host_verdict(&SystemExec, &s).unwrap(),
             format!("host reaches 127.0.0.1:{port}")
         );
-        drop(listener);
-        s.probe_port = port;
+        // A port that refuses connections and stays ours: the local port of
+        // a connected socket. Nothing listens on it, and no other socket can
+        // bind it while the connection is open. The port of a listener just
+        // dropped is free for any other test to take.
+        let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let closed = held.local_addr().unwrap().port();
+        s.probe_port = closed;
         assert_eq!(
             host_verdict(&SystemExec, &s).unwrap(),
-            format!("host also cannot reach 127.0.0.1:{port}")
+            format!("host also cannot reach 127.0.0.1:{closed}")
         );
     }
 

@@ -27,6 +27,9 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+mod queen_process;
+pub use queen_process::{ClosedPort, QueenProcess};
+
 pub const INSTALLATION_TOKEN: &str = "ghs_installation_for_tests";
 pub const MIRROR_TOKEN: &str = "ghs_mirror_for_tests";
 pub const JANITOR_TOKEN: &str = "ghp_janitor_for_tests";

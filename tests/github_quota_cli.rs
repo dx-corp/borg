@@ -1,9 +1,9 @@
 //! Credential-scoped cooldowns through the production queen CLI wiring.
 
-use crate::support::{Harness, JANITOR_TOKEN, ORG};
+use crate::support::{Harness, JANITOR_TOKEN, ORG, QueenProcess};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 fn borg_bin() -> String {
     option_env!("CARGO_BIN_EXE_borg")
@@ -20,19 +20,18 @@ fn borg_bin() -> String {
         })
 }
 
-fn redacted_stderr(h: &Harness, diagnostics: &Path) -> String {
-    std::fs::read_to_string(diagnostics)
-        .unwrap_or_default()
+fn redacted_stderr(h: &Harness, queen: &QueenProcess) -> String {
+    queen
+        .stderr()
         .replace(&h.private_pem, "[private key]")
         .replace(JANITOR_TOKEN, "[janitor token]")
 }
 
 async fn wait_for_status(
     h: &Harness,
-    child: &mut Child,
+    queen: &mut QueenProcess,
     url: &str,
     passes: Option<u64>,
-    diagnostics: &Path,
 ) -> Value {
     let (phase, budget) = match passes {
         None => ("startup/readiness", Duration::from_secs(60)),
@@ -42,9 +41,9 @@ async fn wait_for_status(
     tokio::time::timeout(budget, async {
         loop {
             assert!(
-                child.try_wait().unwrap().is_none(),
+                queen.child.try_wait().unwrap().is_none(),
                 "queen exited during {phase}; target passes: {passes:?}, last observed passes: {last_passes:?}; stderr: {}",
-                redacted_stderr(h, diagnostics)
+                redacted_stderr(h, queen)
             );
             if let Ok(response) = h
                 .http
@@ -68,7 +67,7 @@ async fn wait_for_status(
     .unwrap_or_else(|_| {
         panic!(
             "queen timed out during {phase} after {budget:?}; target passes: {passes:?}, last observed passes: {last_passes:?}; stderr: {}",
-            redacted_stderr(h, diagnostics)
+            redacted_stderr(h, queen)
         )
     })
 }
@@ -115,15 +114,15 @@ async fn exercise_credential_wiring(static_janitor: bool) {
     );
     let key = dir.path().join("app.pem");
     std::fs::write(&key, &h.private_pem).unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
+    // Port 0: the queen binds a port the kernel picks and logs it. A port
+    // reserved here and released for the queen can go to another test first.
     let mut config = json!({
         "github": {
             "org": ORG, "app_id": "12345", "api_base": h.gh_url,
             "private_key_path": key
         },
         "repos": [format!("{ORG}/app")],
-        "db_path": db, "listen": address.to_string(),
+        "db_path": db, "listen": "127.0.0.1:0",
         "warm_floors": [], "poll_interval_secs": 1,
         "supersede_janitor": {
             "interval_secs": 1, "dry_run": false
@@ -137,36 +136,31 @@ async fn exercise_credential_wiring(static_janitor: bool) {
     }
     let path = dir.path().join("queen.json");
     std::fs::write(&path, config.to_string()).unwrap();
-    let diagnostics = dir.path().join("queen.stderr");
-    let stderr = std::fs::File::create(&diagnostics).unwrap();
-    drop(reservation);
     #[allow(
         clippy::disallowed_methods,
         reason = "test fixture: run production CLI with private credentials and isolated configuration"
     )]
-    let mut child = Command::new(borg_bin())
+    let mut command = Command::new(borg_bin());
+    command
         .args(["queen", "run", "--config"])
         .arg(&path)
         .env_remove("BORG_JANITOR_TOKEN")
-        .env("RUST_LOG", "warn")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let url = format!("http://{address}");
+        .stdout(Stdio::null());
+    let mut child = QueenProcess::spawn(command);
     // Store initialization and executable hashing precede the status server.
     // Bound startup separately from progress during the 3600-second cooldown.
-    wait_for_status(&h, &mut child, &url, None, &diagnostics).await;
-    let first = wait_for_status(&h, &mut child, &url, Some(2), &diagnostics).await;
+    let address = child.listening(Duration::from_secs(60)).await;
+    let url = format!("http://{address}");
+    wait_for_status(&h, &mut child, &url, None).await;
+    let first = wait_for_status(&h, &mut child, &url, Some(2)).await;
     let requests = h.state().http_requests.clone();
     // A delayed first observation may already exceed four passes; require
     // two more passes before checking that the cooldown remains effective.
     let next_passes = first["requeue"]["passes"].as_u64().unwrap() + 2;
-    let status = wait_for_status(&h, &mut child, &url, Some(next_passes), &diagnostics).await;
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
+    let status = wait_for_status(&h, &mut child, &url, Some(next_passes)).await;
+    child.child.kill().await.unwrap();
+    child.child.wait().await.unwrap();
 
     assert_eq!(h.state().http_requests[&cleanup_path], 1);
     assert_eq!(h.state().http_requests.get(&run_path), None);

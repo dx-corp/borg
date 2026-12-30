@@ -2164,9 +2164,9 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
     let h = Harness::start_file(json!({}), &db).await;
     let token = h.enroll("d1").await;
 
-    let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen = address.local_addr().unwrap();
-    drop(address);
+    // Port 0: each queen binds a port the kernel picks, once it leads, and
+    // logs it. A port reserved here and released for them can go to another
+    // test first.
     let cfg = dir.path().join("queen.json");
     std::fs::write(
         &cfg,
@@ -2174,7 +2174,7 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
             "github": {"org": support::ORG, "app_id": "12345", "api_base": h.gh_url},
             "repos": h.queen.config().repos,
             "db_path": db,
-            "listen": listen.to_string(),
+            "listen": "127.0.0.1:0",
             "warm_floors": [],
             "poll_interval_secs": 1,
             "local_leader": {"ttl_secs": 4, "renew_secs": 1}
@@ -2187,51 +2187,33 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
             clippy::disallowed_methods,
             reason = "test fixture: run two Cargo-built borg queens against one temporary config to prove failover; owned children killed on drop"
         )]
-        let child = tokio::process::Command::new(crate::admin_cli::borg_bin())
+        let mut command = tokio::process::Command::new(crate::admin_cli::borg_bin());
+        command
             .args(["queen", "run", "--config"])
             .arg(&cfg)
             .env("BORG_APP_PRIVATE_KEY", &h.private_pem)
-            .env_remove("BORG_JANITOR_TOKEN")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        child
+            .env_remove("BORG_JANITOR_TOKEN");
+        support::QueenProcess::spawn(command)
     };
     let mut primary = spawn();
     let store = h.queen.store();
     // The child opens the database, hashes its executable and acquires
     // leadership before it listens. Keep that work outside the mint deadline.
     // A heartbeat through the child proves it can actually serve this drone.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(status) = primary.try_wait().unwrap() {
-                panic!("primary exited before accepting a heartbeat: {status}");
-            }
-            let response = h
-                .http
-                .post(format!("http://{listen}/v1/heartbeat"))
-                .bearer_auth(&token)
-                .json(&json!({"capacity": support::capacity(), "active_leases": [], "runs_units": true}))
-                .send()
-                .await;
-            match response {
-                Ok(response) => {
-                    response.error_for_status().unwrap();
-                    break;
-                }
-                Err(error) if error.is_connect() => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => panic!("primary heartbeat failed: {error}"),
-            }
-        }
-    })
-    .await
-    .expect("primary accepted the first heartbeat");
+    let listen = primary.listening(Duration::from_secs(30)).await;
+    h.http
+        .post(format!("http://{listen}/v1/heartbeat"))
+        .bearer_auth(&token)
+        .json(&json!({"capacity": support::capacity(), "active_leases": [], "runs_units": true}))
+        .send()
+        .await
+        .expect("primary heartbeat")
+        .error_for_status()
+        .unwrap();
     h.queue_job(80, "borg-ci-light-pr", 5);
     let lease = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Some(status) = primary.try_wait().unwrap() {
+            if let Some(status) = primary.child.try_wait().unwrap() {
                 panic!("primary exited before minting: {status}");
             }
             if let Some(lease) = store.active_leases().await.unwrap().into_iter().next() {
@@ -2270,11 +2252,13 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
     })
     .await
     .expect("primary reconciled and renewed with a standby");
-    assert!(standby.try_wait().unwrap().is_none());
+    assert!(standby.child.try_wait().unwrap().is_none());
     assert_eq!(h.state().mints.len(), 1);
 
     let started = Instant::now();
-    primary.kill().await.unwrap();
+    primary.child.kill().await.unwrap();
+    // The standby listens, on its own port, once it leads.
+    let listen = standby.listening(Duration::from_secs(12)).await;
     let status_url = format!("http://{listen}/status");
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
@@ -2309,7 +2293,7 @@ async fn local_standby_adopts_a_running_lease_after_primary_exits() {
         .await
         .unwrap();
     assert!(result.status().is_success());
-    standby.kill().await.unwrap();
+    standby.child.kill().await.unwrap();
 }
 
 /// Jobs the queen counts as queued, from `/status`.
