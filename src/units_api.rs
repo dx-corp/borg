@@ -347,6 +347,13 @@ async fn result(
     let drone = authenticate(&queen, &headers).await?;
     let unit = drone_owns(&queen, &drone, &id).await?;
     if let Some(reported) = &req.failure {
+        // A background unit stopped for runner demand goes back to the queue.
+        if unit.cancel_requested
+            && unit.failure.as_deref() == Some(crate::units::YIELDED)
+            && queen.store().requeue_yielded(&id).await?
+        {
+            return Ok(StatusCode::NO_CONTENT);
+        }
         let reported: String = reported
             .chars()
             .filter(|c| !c.is_control())

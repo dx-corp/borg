@@ -60,6 +60,7 @@ pub async fn serve_with_grace(
     let mut stopping = stop_rx.clone();
     let stop_rx_janitor = stop_rx.clone();
     let stop_rx_host_lost = stop_rx.clone();
+    let stop_rx_heads = stop_rx.clone();
     let stop_rx_git_copy = stop_rx.clone();
     let ticker = {
         let queen = Arc::clone(&queen);
@@ -87,6 +88,27 @@ pub async fn serve_with_grace(
         })
     };
     let host_lost_task = crate::hostlost::spawn_passes(Arc::clone(&queen), stop_rx_host_lost);
+    let heads_task = queen.heads().map(|heads| {
+        let poll = std::time::Duration::from_secs(heads.settings().poll_secs);
+        let queen = Arc::clone(&queen);
+        let mut stop_rx = stop_rx_heads;
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(poll);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                // Cancel-safe for the same reason as the ticker above. A pass
+                // writes one transaction, and its git child dies with it.
+                tokio::select! {
+                    _ = every.tick() => {
+                        if let Err(e) = queen.heads_pass(OffsetDateTime::now_utc()).await {
+                            tracing::warn!("head watcher pass failed: {e}");
+                        }
+                    }
+                    _ = stop_rx.changed() => break,
+                }
+            }
+        })
+    });
     let git_copy_task = crate::git_copy::spawn_follow(Arc::clone(&queen), stop_rx_git_copy);
     let janitor_task = queen.janitor().map(|_| {
         let queen = Arc::clone(&queen);
@@ -129,6 +151,7 @@ pub async fn serve_with_grace(
     let mut tasks = vec![ticker];
     tasks.extend(janitor_task);
     tasks.extend(host_lost_task);
+    tasks.extend(heads_task);
     tasks.extend(git_copy_task);
     let aborts: Vec<_> = tasks.iter().map(|t| t.abort_handle()).collect();
     let drain = async move {

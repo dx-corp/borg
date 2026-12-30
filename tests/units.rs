@@ -2145,3 +2145,96 @@ async fn status_orders_recent_units_across_states_and_breaks_ties_before_limitin
     assert_eq!(status["units"]["counts"]["queued"], 23);
     assert_eq!(status["units"]["counts"]["failed"], 23);
 }
+
+/// Every runner job ends and none waits.
+async fn no_ci(r: &Rig, at: i64) {
+    r.h.state().jobs.clear();
+    retire_ci(r, usize::MAX, r.base.unix_timestamp() + at).await;
+}
+
+#[tokio::test]
+async fn a_background_unit_takes_no_share_waits_for_runner_jobs_and_yields_to_them() {
+    let r = Rig::new(json!({})).await;
+    let d = r.drone("d1").await;
+    sustained_ci(&r);
+    let (code, sub) = r.submit(&r.unit(json!({"background": true}))).await;
+    assert_eq!(code, 201, "{sub}");
+    let unit = sub["unit_id"].as_str().unwrap().to_owned();
+
+    // Runner jobs wait: the unit gets no reserved share and is not placed.
+    r.tick(5).await;
+    assert_eq!(state_of(&r, &unit).await, "queued");
+    assert_eq!(r.h.queen.store().active_leases().await.unwrap().len(), 8);
+
+    // Nothing waits: it runs.
+    no_ci(&r, 6).await;
+    r.tick(10).await;
+    assert_eq!(r.beat(&d, &[]).await["units"][0]["unit_id"], unit.as_str());
+    r.beat(&d, &[&unit]).await;
+    r.tick(12).await;
+    let u = r.h.queen.store().unit(&unit).await.unwrap().unwrap();
+    assert_eq!((u.state.as_str(), u.cancel_requested), ("running", false));
+
+    // More runner jobs than the drone has room for: the unit is stopped and
+    // goes back to the queue without losing an attempt.
+    sustained_ci(&r);
+    r.tick(15).await;
+    assert_eq!(r.beat(&d, &[&unit]).await["cancel_units"], json!([unit]));
+    let stopped =
+        r.h.http
+            .post(format!("{}/v1/units/{unit}/result", r.h.url))
+            .bearer_auth(&d)
+            .json(&json!({"exit_code": -1, "duration_secs": 2, "failure": "cancelled"}))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(stopped.status().as_u16(), 204);
+    let u = r.h.queen.store().unit(&unit).await.unwrap().unwrap();
+    assert_eq!(
+        (u.state.as_str(), u.attempt, u.cancel_requested, u.failure),
+        ("queued", 0, false, None)
+    );
+    r.tick(20).await;
+    assert_eq!(state_of(&r, &unit).await, "queued");
+
+    // The jobs are gone: it is placed again.
+    no_ci(&r, 21).await;
+    r.tick(25).await;
+    assert_eq!(state_of(&r, &unit).await, "leased");
+}
+
+#[tokio::test]
+async fn a_background_unit_never_runs_on_a_cloud_machine_until_someone_waits_for_it() {
+    let r = Rig::new(json!({
+        "units": {"enabled": true, "cloud": true},
+        "drone_expiry": {"burst_prefixes": ["gcp-burst-"]},
+    }))
+    .await;
+    let rented = r.drone("gcp-burst-1").await;
+    let (_, sub) = r.submit(&r.unit(json!({"background": true}))).await;
+    let unit = sub["unit_id"].as_str().unwrap().to_owned();
+    r.tick(5).await;
+    assert_eq!(state_of(&r, &unit).await, "queued");
+    assert!(r.beat(&rented, &[]).await["units"][0].is_null());
+
+    // The same work submitted as ordinary work joins it and makes it ordinary.
+    let (_, joined) = r.submit(&r.unit(json!({}))).await;
+    assert_eq!(
+        (joined["outcome"].as_str(), joined["unit_id"].as_str()),
+        (Some("joined"), Some(unit.as_str()))
+    );
+    assert!(
+        !r.h.queen
+            .store()
+            .unit(&unit)
+            .await
+            .unwrap()
+            .unwrap()
+            .background
+    );
+    r.tick(10).await;
+    assert_eq!(
+        r.beat(&rented, &[]).await["units"][0]["unit_id"],
+        unit.as_str()
+    );
+}

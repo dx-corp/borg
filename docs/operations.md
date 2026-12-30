@@ -483,7 +483,7 @@ with `borg queen enroll-client <name>` (prints a token once).
 
 Client API (bearer: client token):
 
-* `POST /v1/units` with `{repo, tree_sha, argv, platform, toolchain, class, timeout_secs?, force?, scope?, supersede_key?, record?}`
+* `POST /v1/units` with `{repo, tree_sha, argv, platform, toolchain, class, timeout_secs?, force?, scope?, supersede_key?, record?, background?}`
   returns `201` `{outcome: "new", unit_id, ...}`, or `200` with `outcome:
   "joined"` (an identical unit is queued or running) or `"receipt"` (an
   identical unit succeeded recently; `receipt` has the proof). The key is
@@ -508,6 +508,16 @@ Client API (bearer: client token):
   `"record": true` (default `false`) is never superseded. The response lists
   the cancelled ids in `superseded`; `/status` `units.superseded` and the
   `borg_units_superseded_total` metric count them since the queen started.
+* `"background": true` (default `false`) marks work nobody waits for, such as
+  a shadow run. A background unit takes none of the reserved unit share, is
+  placed only when no runner job is left waiting after a pass, and is placed
+  after every other unit. When a later pass leaves runner jobs waiting, running
+  background units are stopped through `cancel_units`, newest first, one per
+  waiting job, and return to the queue without using an attempt. A background
+  unit never runs on a cloud machine (`drone_expiry.burst_prefixes`) and never
+  counts as demand for one, even with `units.cloud`. It is not part of the
+  key: an ordinary submission of the same work joins the unit and makes it
+  ordinary.
 * `GET /v1/units/{id}` returns the unit (state `queued|leased|running|done|failed`,
   `exit_code`, `receipt`).
 * `GET /v1/units/{id}/log?from=N&wait=S` returns log bytes from offset `N`,
@@ -576,6 +586,43 @@ capacity left after CI runner demand. Among queued units the order is the one
 runner leases use: `deploy` before `main` before `pr`, older first within a
 scope, and `pr` units are the first held back when a drone is under CPU
 pressure (see [Admission by CPU pressure](#admission-by-cpu-pressure)).
+
+### Head watcher
+
+Optional (`heads`, absent by default). The leader reads a repository's branch
+and pull-request heads with `git ls-remote` every `poll_secs` and keeps what
+changed, so work can start from a push without a GitHub webhook, workflow or
+API call.
+
+```json
+"heads": {
+  "repo": "example-org/app",
+  "urls": ["https://git.example.test/app.git", "https://github.com/example-org/app.git"],
+  "poll_secs": 5
+}
+```
+
+* `urls` are tried in order on every pass and the first that answers is used:
+  put our own git copy first and GitHub second. A `https://github.com/` URL
+  is read with the `mirror_auth` App token when that is configured; the token
+  is passed per command and never stored or logged.
+* `refs` (default `refs/heads/*` and `refs/pull/*/head`) are the patterns
+  asked for. `poll_secs` is 1 to 3600 (default 5). `git` is the binary.
+* The first complete read of a repository stores its heads and logs nothing.
+  After that, every created, moved or deleted ref is one row in a log kept for
+  seven days. The log is in the queen's database, so a head that moved while
+  the queen was down is logged by the first pass after the restart.
+* An answer is applied whole or not at all. A pass in which no URL answers
+  changes nothing: stored heads stay and nothing reads as deleted.
+* `/status` `heads` shows the URL that answered last, `last_ok_at`, the number
+  of heads tracked, changes logged since the queen started, and `last_error`:
+  why the last pass read nothing, or which preferred URL was passed over
+  (`source 1: ...`; URLs are not repeated there).
+* Each pass reads the stored heads of the repository once (one row per ref)
+  and writes only the refs that changed.
+
+Adding `heads` to `config/borg/queen.json` is a live rollout; see
+`docs/operations/borg.md`.
 
 ### The board
 
@@ -1045,6 +1092,20 @@ class and scope (by its trust): it waits, saying so in `waiting`, until
 another drone can take that work or the drone goes idle. Before this, a wave
 drained the only deploy-trusted drone behind one long lease, and every deploy
 job waited.
+
+A wave counts as told when its share of the drones that can update now (fresh
+and not held) is told; a member that was deleted, went silent or is held does
+not count. `waiting` names every drone a pass did not tell, with its reason.
+The last wave does not wait for a busy drone that is the last in service for a
+scope or a label. When the rollout is `complete`, a drone still on another
+version keeps it (`rollout.gate.state.deferred`) until a pass can tell it the
+target within the same rules, `max_unavailable_pct` included; `waiting` shows
+why, and the rollout log records each drone told after completion. Every other
+drone, a new one included, is told the target. A told drone that has not
+updated `update_timeout_secs` after it went idle, or that still takes work
+that long after it was told, no longer holds the others back. The next
+rollout leaves a drone still in `deferred` on the build it runs until a wave
+tells it.
 
 
 With `"rollout": {"follow_queen": true}` and no `rollout_target_version`, the

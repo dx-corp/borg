@@ -1121,7 +1121,7 @@ pub struct Status {
     pub job_memory: crate::jobmem::JobMemoryView,
     /// Build-box reclaim: bytes ever really deleted and the newest audit
     /// entries.
-    pub reclaim: ReclaimSummary,
+    pub reclaim: crate::reclaim::ReclaimSummary,
     pub units: UnitsStatus,
     /// Present when the supersede janitor is enabled.
     pub janitor: Option<crate::janitor::JanitorView>,
@@ -1133,18 +1133,14 @@ pub struct Status {
     pub requeue: Option<crate::requeue::RequeueView>,
     /// Automatic reruns of jobs whose runner host was lost.
     pub host_lost: Option<crate::hostlost::HostLostView>,
+    /// Present when the head watcher is configured.
+    pub heads: Option<crate::heads::HeadsView>,
     /// The newest quarantine and health audit entries.
     pub health_events: Vec<crate::store::HealthLogRow>,
     /// The newest leases cancelled for higher-priority demand.
     pub preemptions: Vec<crate::store::PreemptionRow>,
     /// All-time preemption counts by victim scope and starving scope.
     pub preemption_counts: Vec<(Scope, Scope, u64)>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ReclaimSummary {
-    pub reclaimed_bytes_logged: u64,
-    pub events: Vec<crate::store::ReclaimLogRow>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1649,7 +1645,8 @@ async fn build_status_with_unit_client(
         host_lost: queen
             .host_lost()
             .map(crate::hostlost::HostLostRerunner::view),
-        reclaim: ReclaimSummary {
+        heads: queen.heads().map(crate::heads::HeadWatcher::view),
+        reclaim: crate::reclaim::ReclaimSummary {
             reclaimed_bytes_logged: queen.store().reclaim_bytes_logged().await?,
             events: queen.store().reclaim_log(20).await?,
         },

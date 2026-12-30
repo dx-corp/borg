@@ -477,6 +477,7 @@ async fn a_new_queen_finishes_the_persisted_rollout_before_starting_its_own() {
         canary_replacements: Default::default(),
         canary_idle_tried: Vec::new(),
         released: Default::default(),
+        deferred: Default::default(),
         halted_reason: None,
     };
     r.h.queen
@@ -549,6 +550,7 @@ async fn a_queen_that_just_started_does_not_halt_a_rollout_for_drones_it_could_n
         canary_replacements: Default::default(),
         canary_idle_tried: Vec::new(),
         released: Default::default(),
+        deferred: Default::default(),
         halted_reason: None,
     };
     r.h.queen

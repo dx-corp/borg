@@ -33,6 +33,7 @@ pub mod gcp_secret_manager;
 pub mod gcs_store;
 pub mod git_copy;
 pub mod github;
+pub mod heads;
 pub mod health;
 pub mod hostdiag;
 pub mod hostlost;

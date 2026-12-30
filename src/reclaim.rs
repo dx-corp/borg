@@ -599,6 +599,13 @@ pub struct Cycle {
     pub errors: u32,
 }
 
+/// `/status` `reclaim`: bytes ever really deleted and the newest audit entries.
+#[derive(Debug, Serialize)]
+pub struct ReclaimSummary {
+    pub reclaimed_bytes_logged: u64,
+    pub events: Vec<crate::store::ReclaimLogRow>,
+}
+
 /// Reported to the queen in every heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReclaimStats {

@@ -1044,6 +1044,7 @@ fn previous_comes_from_the_rollout_history_then_the_fleet() {
         canary_replacements: Default::default(),
         canary_idle_tried: Vec::new(),
         released: Default::default(),
+        deferred: Default::default(),
         halted_reason: None,
     };
     // The same rollout keeps the previous it started with, whatever the
@@ -1162,6 +1163,7 @@ fn last_wave(at: i64) -> RolloutState {
         canary_replacements: Default::default(),
         canary_idle_tried: Vec::new(),
         released: Default::default(),
+        deferred: Default::default(),
         halted_reason: None,
     }
 }
@@ -1715,4 +1717,221 @@ fn replacements_are_counted_by_reason() {
     // A new rollout counts from nothing.
     let d = advance(130, &s, OLD, "3.0.0", Some(c.state), &f, &[], &[]);
     assert!(d.state.canary_replacements.is_empty());
+}
+
+/// The fleet on 2026-12-30 in small: six drones already on the target, and
+/// three busy owned hosts no wave has told: `big` with 8 of the 22 heavy
+/// slots, `heavy-1`, and `deploy`, the only deploy-trusted drone.
+fn fleet_with_busy_owned_hosts() -> Vec<DroneView> {
+    let mut f: Vec<DroneView> = (1..=6)
+        .map(|i| {
+            let mut d = drone(&format!("s{i}"), "linux", NEW, 0);
+            d.slots = [(Class::Heavy, 2), (Class::Medium, 8), (Class::Light, 16)].into();
+            d
+        })
+        .collect();
+    let busy = |name: &str, slots: &[(Class, u32)]| {
+        let mut d = drone(name, "linux", OLD, 0);
+        d.has_active_leases = true;
+        d.slots = slots.iter().copied().collect();
+        d
+    };
+    f.push(busy("big", &[(Class::Heavy, 8)]));
+    f.push(busy("heavy-1", &[(Class::Heavy, 2)]));
+    let mut deploy = busy("deploy", &[(Class::Medium, 2), (Class::Light, 4)]);
+    deploy.trust = Trust::Deploy;
+    f.push(deploy);
+    f
+}
+
+/// The last wave, soaked, with `members` told.
+fn last_wave_told(members: &[&str]) -> RolloutState {
+    let mut st = last_wave(0);
+    st.canaries = vec!["s1".into()];
+    st.members = members.iter().map(|m| (*m).to_owned()).collect();
+    st
+}
+
+fn linux_settings() -> RolloutSettings {
+    RolloutSettings {
+        canary_oses: vec!["linux".into()],
+        ..settings()
+    }
+}
+
+#[test]
+fn members_that_left_the_fleet_do_not_make_the_last_wave_told() {
+    // 2026-12-30: the last wave had told 12 drones. Two were burst drones
+    // since deleted and a third was quarantined for deletion, which left 12
+    // drones able to update, three of them never told. 12 names for 12
+    // drones read as a wave fully told: the rollout completed and the three,
+    // most of the heavy capacity, were told in the same pass.
+    let s = linux_settings();
+    let mut f = fleet_with_busy_owned_hosts();
+    let mut quarantined = burst("gcp-c");
+    quarantined.held = true;
+    quarantined.maintenance = true;
+    set_version(std::slice::from_mut(&mut quarantined), &["gcp-c"], NEW, 0);
+    f.push(quarantined);
+    // Nine drones can update; nine names are told, three of them no longer
+    // among the nine.
+    let st = last_wave_told(&[
+        "s1", "s2", "s3", "s4", "s5", "s6", "gcp-a", "gcp-b", "gcp-c",
+    ]);
+    let jobs: Vec<Outcome> = (0..6)
+        .map(|i| job("s1", 500 + i, OutcomeKind::Ok))
+        .collect();
+
+    let a = advance(1000, &s, OLD, NEW, Some(st), &f, &jobs, &[]);
+    assert_eq!(a.state.phase, Phase::Wave, "{:?}", a.events);
+    // One drone may always be in flight: the first by name. The next
+    // heavy-capable one waits for it, and the last deploy drone for its
+    // own work; each says so.
+    assert_eq!(desired_for(&a.state, "big"), NEW);
+    assert_eq!(desired_for(&a.state, "heavy-1"), OLD);
+    assert_eq!(desired_for(&a.state, "deploy"), OLD);
+    let why = a.waiting.as_deref().unwrap();
+    assert!(
+        why.contains("heavy-1 waits: telling it now would take more than 25% of heavy"),
+        "{why}"
+    );
+    assert!(
+        why.contains("deploy waits: it is the last drone in service"),
+        "{why}"
+    );
+
+    // `big` updates: `heavy-1` is told, and checked before anything else.
+    set_version(&mut f, &["big"], NEW, 1010);
+    set_busy(&mut f, "big", false);
+    let b = advance(1020, &s, OLD, NEW, Some(a.state), &f, &jobs, &[]);
+    assert_eq!(b.state.phase, Phase::Wave);
+    assert_eq!(desired_for(&b.state, "heavy-1"), NEW);
+    assert_eq!(desired_for(&b.state, "deploy"), OLD);
+
+    // The last wave does not wait for `deploy`, which waits for its own
+    // work: the rollout completes, and `deploy` still keeps its version,
+    // with the reason shown. A new drone gets the target.
+    let c = advance(1030, &s, OLD, NEW, Some(b.state), &f, &jobs, &[]);
+    assert_eq!(c.state.phase, Phase::Complete, "{:?}", c.waiting);
+    assert!(c.events.iter().any(|e| e.contains("complete")));
+    assert_eq!(desired_for(&c.state, "heavy-1"), NEW);
+    assert_eq!(desired_for(&c.state, "deploy"), OLD);
+    assert_eq!(desired_for(&c.state, "brand-new"), NEW);
+    let why = c.waiting.as_deref().unwrap();
+    assert!(
+        why.contains("deploy waits: it is the last drone in service"),
+        "{why}"
+    );
+
+    // Once its work ends it is told: an idle drone updates at once.
+    set_busy(&mut f, "deploy", false);
+    let d = advance(1040, &s, OLD, NEW, Some(c.state), &f, &jobs, &[]);
+    assert_eq!(d.state.phase, Phase::Complete);
+    assert_eq!(desired_for(&d.state, "deploy"), NEW);
+}
+
+/// A complete rollout whose told drones all run the target.
+fn complete_rollout() -> RolloutState {
+    let mut st = last_wave_told(&["s1", "s2", "s3", "s4", "s5", "s6"]);
+    st.phase = Phase::Complete;
+    st
+}
+
+/// The six drones on the target and two busy hosts still on the old version,
+/// each with 8 of the 28 heavy slots.
+fn fleet_with_two_big_hosts() -> Vec<DroneView> {
+    let mut f = fleet_with_busy_owned_hosts();
+    f.retain(|d| d.name.starts_with('s'));
+    for name in ["big-a", "big-b"] {
+        let mut d = drone(name, "linux", OLD, 0);
+        d.has_active_leases = true;
+        d.slots = [(Class::Heavy, 8)].into();
+        f.push(d);
+    }
+    f
+}
+
+#[test]
+fn a_complete_rollout_tells_the_remaining_drones_within_the_capacity_limit() {
+    // Two big hosts no wave told (quarantined or silent while it ran) are
+    // back on the old version. Completion told both at once: 16 of 28 heavy
+    // slots stopped taking work together.
+    let s = linux_settings();
+    let mut f = fleet_with_two_big_hosts();
+    let a = advance(1000, &s, OLD, NEW, Some(complete_rollout()), &f, &[], &[]);
+    assert_eq!(a.state.phase, Phase::Complete);
+    assert_eq!(desired_for(&a.state, "big-a"), NEW);
+    assert_eq!(desired_for(&a.state, "big-b"), OLD);
+    let why = a.waiting.as_deref().unwrap();
+    assert!(
+        why.contains("big-b waits: telling it now would take more than 25% of heavy"),
+        "{why}"
+    );
+    // The pass is stable while `big-a` drains: nothing more is told.
+    let b = advance(1010, &s, OLD, NEW, Some(a.state.clone()), &f, &[], &[]);
+    assert_eq!(desired_for(&b.state, "big-b"), OLD);
+    // A drone that joins meanwhile is told the target, as before.
+    assert_eq!(desired_for(&b.state, "brand-new"), NEW);
+
+    // `big-a` runs the target: `big-b` is told.
+    set_version(&mut f, &["big-a"], NEW, 1015);
+    set_busy(&mut f, "big-a", false);
+    let c = advance(1020, &s, OLD, NEW, Some(b.state), &f, &[], &[]);
+    assert_eq!(desired_for(&c.state, "big-b"), NEW);
+    set_version(&mut f, &["big-b"], NEW, 1025);
+    let d = advance(1030, &s, OLD, NEW, Some(c.state), &f, &[], &[]);
+    assert_eq!(d.waiting, None);
+    for host in &f {
+        assert_eq!(desired_for(&d.state, &host.name), NEW, "{}", host.name);
+    }
+}
+
+#[test]
+fn a_told_drone_that_never_updates_does_not_hold_the_others_back_after_completion() {
+    // Nothing halts a complete rollout, so the capacity rule must not wait
+    // for good on a drone that cannot update.
+    let s = linux_settings();
+    for gave_up in [false, true] {
+        let mut f = fleet_with_two_big_hosts();
+        let a = advance(1000, &s, OLD, NEW, Some(complete_rollout()), &f, &[], &[]);
+        assert_eq!(desired_for(&a.state, "big-b"), OLD);
+        for d in f.iter_mut().filter(|d| d.name == "big-a") {
+            // Either it drained and its updater does nothing, or its updater
+            // gave up on this target and it goes on taking work.
+            d.has_active_leases = gave_up;
+            d.in_service = gave_up;
+        }
+        let b = advance(1010, &s, OLD, NEW, Some(a.state), &f, &[], &[]);
+        assert_eq!(desired_for(&b.state, "big-b"), OLD, "gave_up {gave_up}");
+        // Past `update_timeout_secs` (60) it is no longer waited for.
+        let c = advance(1080, &s, OLD, NEW, Some(b.state), &f, &[], &[]);
+        assert_eq!(desired_for(&c.state, "big-b"), NEW, "gave_up {gave_up}");
+        assert_eq!(desired_for(&c.state, "big-a"), NEW);
+        let why = c.waiting.as_deref().unwrap();
+        assert!(why.contains("big-a was told"), "{why}");
+    }
+}
+
+#[test]
+fn the_next_rollout_leaves_a_drone_the_last_one_had_not_told_on_its_build() {
+    // `deploy` was still waiting when the next build arrived. That rollout's
+    // previous version is the completed target, which `deploy` never ran:
+    // told it, `deploy` would drain at once for a build already replaced.
+    let s = linux_settings();
+    let f = fleet_with_busy_owned_hosts();
+    let mut st = last_wave_told(&["s1", "s2", "s3", "s4", "s5", "s6", "big", "heavy-1"]);
+    st.phase = Phase::Complete;
+    let a = advance(1000, &s, OLD, NEW, Some(st), &f, &[], &[]);
+    assert_eq!(
+        a.state.deferred.get("deploy").map(String::as_str),
+        Some(OLD)
+    );
+    let b = advance(1010, &s, NEW, "3.0.0", Some(a.state), &f, &[], &[]);
+    assert_eq!(b.state.phase, Phase::Canary);
+    assert!(b.state.deferred.is_empty());
+    assert_eq!(desired_for(&b.state, "deploy"), OLD);
+    // A halt still rolls every drone back.
+    let mut halted = b.state;
+    halted.phase = Phase::Halted;
+    assert_eq!(desired_for(&halted, "deploy"), NEW);
 }
