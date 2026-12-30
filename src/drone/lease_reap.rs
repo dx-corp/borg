@@ -64,19 +64,50 @@ mod linux {
         bytes.last() == Some(&0) && bytes.split(|b| *b == 0).any(|part| part == entry)
     }
 
+    /// What one look at a process found.
+    enum Seen {
+        /// Its environment carries the mark; the handle is that process.
+        Marked(OwnedFd),
+        /// It is gone, unreadable, or its environment does not carry the mark.
+        Unmarked,
+        /// A live program whose environment reads empty. A process in the
+        /// middle of `execve` reads so: the kernel has installed the new
+        /// program and released the old memory, and records where the new
+        /// environment lies only once the program is loaded. A marked
+        /// process that starts another program at that moment would pass
+        /// for unmarked, so the scan looks again.
+        Unsettled,
+    }
+
     // formal: begin borg_lease_pidfd/LeasePidfd.OpenThenRead
-    fn marked_handle(pid: Pid, entry: &[u8]) -> Option<OwnedFd> {
+    fn inspect(pid: Pid, entry: &[u8]) -> Seen {
         // Open the process identity before reading /proc/<numeric PID>. If it
         // exits and that PID is recycled during the read, the old handle can
         // only signal the exited process (ESRCH), never the new occupant.
-        let handle = pidfd_open(pid, PidfdFlags::empty()).ok()?;
+        let Ok(handle) = pidfd_open(pid, PidfdFlags::empty()) else {
+            return Seen::Unmarked;
+        };
         let mut bytes = Vec::new();
-        fs::File::open(format!("/proc/{}/environ", pid.as_raw_pid()))
-            .ok()?
-            .take(MAX_ENV_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() as u64 <= MAX_ENV_BYTES && exact_entry(&bytes, entry)).then_some(handle)
+        let read = fs::File::open(format!("/proc/{}/environ", pid.as_raw_pid()))
+            .and_then(|file| file.take(MAX_ENV_BYTES + 1).read_to_end(&mut bytes));
+        if read.is_err() {
+            return Seen::Unmarked;
+        }
+        if bytes.is_empty() {
+            // A kernel thread and an exited process read empty too; neither
+            // has a program, so neither has this link.
+            let program = fs::read_link(format!("/proc/{}/exe", pid.as_raw_pid()));
+            return if program.is_ok() {
+                Seen::Unsettled
+            } else {
+                Seen::Unmarked
+            };
+        }
+        if bytes.len() as u64 <= MAX_ENV_BYTES && exact_entry(&bytes, entry) {
+            Seen::Marked(handle)
+        } else {
+            Seen::Unmarked
+        }
     }
 
     fn signal_marked_handle(handle: OwnedFd) -> rustix::io::Result<()> {
@@ -101,8 +132,12 @@ mod linux {
         pidfd_open(self_pid, PidfdFlags::empty())?;
         let entry = format!("{LEASE_MARK}={mark}");
         let mut killed = 0u32;
+        // At most three scans: a further one after any that signaled a
+        // process (it may have started others meanwhile) or that met a
+        // process whose environment was not readable yet.
         for _ in 0..3 {
             let mut signaled = 0u32;
+            let mut unsettled = false;
             for file in fs::read_dir("/proc")?.flatten() {
                 let Some(pid) = file
                     .file_name()
@@ -114,16 +149,18 @@ mod linux {
                 else {
                     continue;
                 };
-                if let Some(handle) = marked_handle(pid, entry.as_bytes()) {
-                    match signal_marked_handle(handle) {
+                match inspect(pid, entry.as_bytes()) {
+                    Seen::Marked(handle) => match signal_marked_handle(handle) {
                         Ok(()) => signaled += 1,
                         Err(rustix::io::Errno::SRCH) => {} // Exited after inspection.
                         Err(error) => return Err(error.into()),
-                    }
+                    },
+                    Seen::Unsettled => unsettled = true,
+                    Seen::Unmarked => {}
                 }
             }
             killed += signaled;
-            if signaled == 0 {
+            if signaled == 0 && !unsettled {
                 break;
             }
         }
@@ -133,7 +170,8 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::process::{Child, Command};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
 
         struct ChildGuard(Child);
         impl Drop for ChildGuard {
@@ -145,17 +183,38 @@ mod linux {
             }
         }
 
-        fn child(mark: &str) -> ChildGuard {
+        /// A process that carries `mark`, or no environment at all, and has
+        /// finished starting: it wrote a line, so its program is loaded and
+        /// its environment is in place. `spawn` returns earlier than that,
+        /// while the kernel is still installing the program, and
+        /// `/proc/<pid>/environ` reads empty until it is done; a test that
+        /// looked at once found no mark on a loaded machine. The process
+        /// then waits on its input, which stays open until the guard drops.
+        fn child(mark: Option<&str>) -> ChildGuard {
             #[allow(
                 clippy::disallowed_methods,
-                reason = "private process fixture: fixed sleep command with a unique synthetic lease marker"
+                reason = "private process fixture: fixed shell command with a unique synthetic lease marker"
             )]
-            let child = Command::new("sleep")
-                .arg("30")
-                .env(LEASE_MARK, mark)
-                .spawn()
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "echo ready; read _"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            match mark {
+                Some(mark) => command.env(LEASE_MARK, mark),
+                None => command.env_clear(),
+            };
+            let mut child = ChildGuard(command.spawn().unwrap());
+            let mut line = String::new();
+            BufReader::new(child.0.stdout.take().unwrap())
+                .read_line(&mut line)
                 .unwrap();
-            ChildGuard(child)
+            assert_eq!(line, "ready\n");
+            child
+        }
+
+        fn marked(mark: &str) -> ChildGuard {
+            child(Some(mark))
         }
 
         #[test]
@@ -175,15 +234,17 @@ mod linux {
             let dir = tempfile::tempdir().unwrap();
             let mark = format!("test:{}", dir.path().display());
             let entry = format!("{LEASE_MARK}={mark}");
-            let mut original = child(&mark);
+            let mut original = marked(&mark);
             let pid = Pid::from_child(&original.0);
-            let handle = marked_handle(pid, entry.as_bytes()).expect("open matched process");
+            let Seen::Marked(handle) = inspect(pid, entry.as_bytes()) else {
+                panic!("the marked process was not matched");
+            };
             // Deterministically force the exit/reap between check and send.
             // A different child models the live replacement; TLC separately
             // exercises literal numeric PID reuse, which needs kernel control.
             original.0.kill().unwrap();
             original.0.wait().unwrap();
-            let mut replacement = child(&format!("{mark}-adjacent"));
+            let mut replacement = marked(&format!("{mark}-adjacent"));
             assert_eq!(signal_marked_handle(handle), Err(rustix::io::Errno::SRCH));
             assert!(replacement.0.try_wait().unwrap().is_none());
         }
@@ -192,13 +253,32 @@ mod linux {
         fn reap_kills_only_its_own_mark_and_repeats_safely() {
             let dir = tempfile::tempdir().unwrap();
             let mark = format!("test:{}", dir.path().display());
-            let mut marked = child(&mark);
-            let mut other = child(&format!("{mark}-adjacent"));
+            let mut leftover = marked(&mark);
+            let mut other = marked(&format!("{mark}-adjacent"));
             // A later scan in the same call can still see the exiting process.
             assert!(reap(&mark).unwrap() >= 1);
-            assert!(!marked.0.wait().unwrap().success());
+            assert!(!leftover.0.wait().unwrap().success());
             assert!(other.0.try_wait().unwrap().is_none());
             assert_eq!(reap(&mark).unwrap(), 0);
+        }
+
+        #[test]
+        fn a_live_process_with_an_empty_environment_is_looked_at_again_and_never_signaled() {
+            // What a process in the middle of `execve` looks like, held
+            // still: a live program whose environment reads empty.
+            let dir = tempfile::tempdir().unwrap();
+            let mark = format!("test:{}", dir.path().display());
+            let entry = format!("{LEASE_MARK}={mark}");
+            let mut bare = child(None);
+            let pid = Pid::from_child(&bare.0);
+            assert!(matches!(inspect(pid, entry.as_bytes()), Seen::Unsettled));
+            // The scan repeats for it a bounded number of times and ends.
+            assert_eq!(reap(&mark).unwrap(), 0);
+            assert!(bare.0.try_wait().unwrap().is_none());
+            // Once it has exited it has no program: nothing to look at again.
+            bare.0.kill().unwrap();
+            bare.0.wait().unwrap();
+            assert!(matches!(inspect(pid, entry.as_bytes()), Seen::Unmarked));
         }
     }
 }
