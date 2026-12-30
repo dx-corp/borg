@@ -251,9 +251,11 @@ mod tests {
         .await;
         assert!(!follower_leader_serves_heartbeat(&expired, 7).await);
 
+        // Nothing listens on the local port of a connected socket, and no
+        // other test can bind it while the connection is open.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let address = held.local_addr().unwrap();
         assert!(!follower_leader_serves_heartbeat(&format!("http://{address}"), 7).await);
     }
 }

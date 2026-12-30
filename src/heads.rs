@@ -164,6 +164,10 @@ pub async fn ls_remote(
     refs: &[String],
     auth: Option<&str>,
 ) -> Result<BTreeMap<String, String>, String> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the configured git binary with a fixed ls-remote command; the URL and refs follow --"
+    )]
     let mut cmd = tokio::process::Command::new(git);
     if let Some(auth) = auth {
         cmd.args(["-c", auth]);

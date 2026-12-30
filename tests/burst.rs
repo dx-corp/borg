@@ -359,10 +359,13 @@ async fn a_vm_whose_drone_never_heartbeats_is_deleted_and_listed_as_never_enroll
 
     // The VM boots but its drone never heartbeats (2026-10-27..30: the
     // queen's binary needed a newer glibc than the image had). Past the
-    // grace period the queen deletes it.
+    // grace period the queen deletes it. The grace runs from the second the
+    // create request was sent, which on a busy host is after the tick's own.
     h.state().jobs.clear();
-    h.queen.tick(at(600 + 1500)).await.unwrap();
-    let s = status_at(&h, at(600 + 1500)).await;
+    let requested = s["burst"]["vms"][0]["created_at"].as_i64().unwrap();
+    let ended = requested - at(0).unix_timestamp() + 1500;
+    h.queen.tick(at(ended)).await.unwrap();
+    let s = status_at(&h, at(ended)).await;
     assert!(
         burst_events(&s).contains(&"burst_delete".to_owned()),
         "{:?}",
@@ -374,19 +377,19 @@ async fn a_vm_whose_drone_never_heartbeats_is_deleted_and_listed_as_never_enroll
     assert_eq!(listed[0]["drone"], drone_name);
     assert_eq!(listed[0]["vm"], vm_name);
     assert_eq!(listed[0]["zone"], "us-central1-b");
-    assert_eq!(listed[0]["ended_at"], at(2100).unix_timestamp());
+    assert_eq!(listed[0]["ended_at"], at(ended).unix_timestamp());
     assert_eq!(listed[0]["bootstrap_stage"], "toolchain running after 0s");
     assert!(!s.to_string().contains("private console output"));
     assert!(h.metrics().await.contains(&format!(
         "borg_burst_never_enrolled_timestamp_seconds{{drone=\"{drone_name}\",vm=\"{vm_name}\",zone=\"us-central1-b\",bootstrap_stage=\"toolchain running after 0s\"}} {}",
-        at(2100).unix_timestamp()
+        at(ended).unix_timestamp()
     )));
 
     drop(h);
     let again = Harness::start_file(live_config(), &db).await;
-    again.queen.tick(at(2160)).await.unwrap();
+    again.queen.tick(at(ended + 60)).await.unwrap();
     assert_eq!(
-        status_at(&again, at(2160)).await["burst"]["never_enrolled"][0]["bootstrap_stage"],
+        status_at(&again, at(ended + 60)).await["burst"]["never_enrolled"][0]["bootstrap_stage"],
         "toolchain running after 0s"
     );
 }

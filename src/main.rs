@@ -1208,7 +1208,10 @@ async fn run_queen(path: &Path) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(queen.config().listen)
         .await
         .with_context(|| format!("bind {}", queen.config().listen))?;
-    tracing::info!("queen listening on {}", queen.config().listen);
+    // The address bound, not the one configured: with port 0 the kernel
+    // picks the port, and this line is how a caller learns it.
+    let bound = listener.local_addr().context("read the bound address")?;
+    tracing::info!("queen listening on {bound}");
     let queen = Arc::new(queen);
     let store = queen.store().clone();
     let admin_socket = shared_runtime.as_ref().map(|_| {

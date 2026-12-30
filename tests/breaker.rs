@@ -77,6 +77,24 @@ fn newest_token(h: &Harness) -> String {
         .to_owned()
 }
 
+/// The second on the test clock at which the newest VM's grace period ends.
+///
+/// The queen stamps a VM when its create request is sent: the tick's `now`
+/// plus the time the tick had taken by then. On a busy host that is a second
+/// or more after `now`, and a pass exactly `GRACE` after that `now` finds
+/// the VM still within its grace: it deletes nothing and counts no failure.
+async fn grace_ends(h: &Harness, at: &impl Fn(i64) -> OffsetDateTime) -> i64 {
+    let s = status_at(h, at(0)).await;
+    let requested = s["burst"]["vms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|vm| vm["created_at"].as_i64())
+        .max()
+        .expect("a burst VM was requested");
+    requested - at(0).unix_timestamp() + GRACE
+}
+
 /// Start with sustained demand and run until the first VM is created (t=600).
 async fn first_create(h: &Harness, at: &impl Fn(i64) -> OffsetDateTime) {
     h.queue_job(1, "borg-ci-heavy", 5);
@@ -107,21 +125,23 @@ async fn two_vms_that_never_enroll_trip_the_breaker_and_it_holds_across_a_restar
 
     // VM 1 never heartbeats: deleted at the grace period, one failure; demand
     // still holds, so the same pass creates VM 2.
-    h.queen.tick(at(600 + GRACE)).await.unwrap();
-    let s = status_at(&h, at(600 + GRACE)).await;
+    let first = grace_ends(&h, &at).await;
+    h.queen.tick(at(first)).await.unwrap();
+    let s = status_at(&h, at(first)).await;
     assert_eq!(s["burst_breaker"]["failures"], 1, "{}", s["burst_breaker"]);
     assert_eq!(s["burst_breaker"]["tripped"], false);
     assert_eq!(creates(&h), 2);
 
     // VM 2 never heartbeats either: two in a row trips the breaker.
-    h.queen.tick(at(600 + 2 * GRACE)).await.unwrap();
-    let s = status_at(&h, at(600 + 2 * GRACE)).await;
+    let tripped = grace_ends(&h, &at).await;
+    h.queen.tick(at(tripped)).await.unwrap();
+    let s = status_at(&h, at(tripped)).await;
     let b = &s["burst_breaker"];
     assert_eq!(b["tripped"], true, "{b}");
     assert_eq!(b["failures"], 2);
     assert_eq!(b["pools"]["default"]["failures"], 2);
     assert_eq!(b["threshold"], 2);
-    assert_eq!(b["tripped_at"], at(600 + 2 * GRACE).unix_timestamp());
+    assert_eq!(b["tripped_at"], at(tripped).unix_timestamp());
     assert!(
         b["reason"]
             .as_str()
@@ -143,10 +163,7 @@ async fn two_vms_that_never_enroll_trip_the_breaker_and_it_holds_across_a_restar
     assert!(m.contains("borg_burst_breaker_tripped 1"), "{m}");
     assert!(m.contains("borg_burst_breaker_failures 2"), "{m}");
 
-    assert_eq!(
-        b["next_probe_at"],
-        at(600 + 2 * GRACE + RETRY).unix_timestamp()
-    );
+    assert_eq!(b["next_probe_at"], at(tripped + RETRY).unix_timestamp());
 
     // Held until the probe is due: demand persists and nothing is created.
     for t in [4000, 5000, 7000] {
@@ -175,10 +192,12 @@ async fn an_operator_reset_is_audited_and_burst_creates_again() {
     let h = Harness::start(config(&token_file(&dir))).await;
     let at = clock();
     first_create(&h, &at).await;
-    h.queen.tick(at(600 + GRACE)).await.unwrap();
-    h.queen.tick(at(600 + 2 * GRACE)).await.unwrap();
+    let first = grace_ends(&h, &at).await;
+    h.queen.tick(at(first)).await.unwrap();
+    let tripped = grace_ends(&h, &at).await;
+    h.queen.tick(at(tripped)).await.unwrap();
     assert_eq!(
-        status_at(&h, at(600 + 2 * GRACE)).await["burst_breaker"]["tripped"],
+        status_at(&h, at(tripped)).await["burst_breaker"]["tripped"],
         true
     );
 
@@ -231,9 +250,10 @@ async fn an_enrollment_between_failures_resets_the_count() {
     first_create(&h, &at).await;
 
     // VM 1 never enrolls: one failure, and VM 2 is created.
-    h.queen.tick(at(600 + GRACE)).await.unwrap();
+    let first = grace_ends(&h, &at).await;
+    h.queen.tick(at(first)).await.unwrap();
     assert_eq!(
-        status_at(&h, at(600 + GRACE)).await["burst_breaker"]["failures"],
+        status_at(&h, at(first)).await["burst_breaker"]["failures"],
         1
     );
     assert_eq!(creates(&h), 2);
@@ -245,22 +265,23 @@ async fn an_enrollment_between_failures_resets_the_count() {
     }
     let token = newest_token(&h);
     assert!(h.heartbeat(&token, &[]).await.status().is_success());
-    h.queen.tick(at(600 + GRACE + 60)).await.unwrap();
-    let s = status_at(&h, at(600 + GRACE + 60)).await;
+    h.queen.tick(at(first + 60)).await.unwrap();
+    let s = status_at(&h, at(first + 60)).await;
     assert_eq!(s["burst_breaker"]["failures"], 0, "{}", s["burst_breaker"]);
     assert_eq!(s["burst_breaker"]["tripped"], false);
 
     // The next sustained window creates VM 3, which never enrolls: one
     // failure since the success, so the breaker stays closed.
-    h.queen.tick(at(600 + GRACE + 700)).await.unwrap();
-    assert_eq!(creates(&h), 3, "{}", status_at(&h, at(2800)).await["burst"]);
-    let vm3 = at(600 + GRACE + 700).unix_timestamp();
-    let deleted_at = vm3 + GRACE;
-    h.queen
-        .tick(OffsetDateTime::from_unix_timestamp(deleted_at).unwrap())
-        .await
-        .unwrap();
-    let s = status_at(&h, OffsetDateTime::from_unix_timestamp(deleted_at).unwrap()).await;
+    h.queen.tick(at(first + 700)).await.unwrap();
+    assert_eq!(
+        creates(&h),
+        3,
+        "{}",
+        status_at(&h, at(first + 700)).await["burst"]
+    );
+    let third = grace_ends(&h, &at).await;
+    h.queen.tick(at(third)).await.unwrap();
+    let s = status_at(&h, at(third)).await;
     assert_eq!(s["burst_breaker"]["failures"], 1, "{}", s["burst_breaker"]);
     assert_eq!(s["burst_breaker"]["tripped"], false);
 }
@@ -282,8 +303,9 @@ async fn a_tripped_breaker_probes_one_vm_per_retry_and_an_enrollment_closes_it()
     let h = Harness::start(config(&token_file(&dir))).await;
     let at = clock();
     first_create(&h, &at).await;
-    h.queen.tick(at(600 + GRACE)).await.unwrap();
-    let tripped = 600 + 2 * GRACE;
+    let first = grace_ends(&h, &at).await;
+    h.queen.tick(at(first)).await.unwrap();
+    let tripped = grace_ends(&h, &at).await;
     h.queen.tick(at(tripped)).await.unwrap();
     assert_eq!(creates(&h), 2);
 
@@ -307,7 +329,7 @@ async fn a_tripped_breaker_probes_one_vm_per_retry_and_an_enrollment_closes_it()
     assert_eq!(creates(&h), 3);
 
     // The probe never enrolls: the wait restarts and the event fires again.
-    let failed = tripped + RETRY + GRACE;
+    let failed = grace_ends(&h, &at).await;
     h.queen.tick(at(failed)).await.unwrap();
     let s = status_at(&h, at(failed)).await;
     assert_eq!(s["burst_breaker"]["tripped"], true);
@@ -346,4 +368,32 @@ async fn a_tripped_breaker_probes_one_vm_per_retry_and_an_enrollment_closes_it()
     );
     assert_eq!(s["burst_breaker"]["failures"], 0);
     assert!(explain_heavy(&h).await.get("burst_breaker").is_none());
+}
+
+#[tokio::test]
+async fn a_vm_requested_seconds_into_a_slow_pass_is_counted_when_its_own_grace_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(config(&token_file(&dir))).await;
+    let at = clock();
+    // The tailnet takes over a second to mint the join key, so the create
+    // request leaves a second or more after the pass began, and the VM is
+    // stamped then.
+    h.state().ts_mint_delay_ms = 1100;
+    first_create(&h, &at).await;
+    h.state().ts_mint_delay_ms = 0;
+    let first = grace_ends(&h, &at).await;
+    assert!(first > 600 + GRACE, "requested at {}", first - GRACE);
+
+    // A pass `GRACE` after the creating pass began is within the VM's grace:
+    // it is neither deleted nor counted, and nothing replaces it.
+    h.queen.tick(at(600 + GRACE)).await.unwrap();
+    let s = status_at(&h, at(600 + GRACE)).await;
+    assert_eq!(s["burst_breaker"]["failures"], 0, "{}", s["burst_breaker"]);
+    assert_eq!(creates(&h), 1);
+
+    // The pass at the end of its grace deletes it and counts the failure.
+    h.queen.tick(at(first)).await.unwrap();
+    let s = status_at(&h, at(first)).await;
+    assert_eq!(s["burst_breaker"]["failures"], 1, "{}", s["burst_breaker"]);
+    assert_eq!(creates(&h), 2);
 }
