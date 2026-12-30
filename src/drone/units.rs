@@ -720,10 +720,13 @@ async fn materialize(
     let mut bundle: Option<Vec<u8>> = None;
     let mut last_err = String::new();
     let mut found = None;
-    // A just-pushed tree or a bundle's newer prerequisite needs a fresh
-    // mirror: the second pass forces a refresh.
+    // The mirror fetches the tree by id when it does not hold it. A bundle's
+    // newer prerequisite needs every branch: the second pass forces that.
     for force in [false, true] {
-        let Some(mirror) = mirrors.unit_mirror(&grant.repo, force).await else {
+        let Some(mirror) = mirrors
+            .unit_mirror(&grant.repo, &grant.tree_sha, force)
+            .await
+        else {
             return Err(format!("unsafe repository name {:?}", grant.repo));
         };
         if has_tree(mirror.clone()).await {

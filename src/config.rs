@@ -738,6 +738,9 @@ pub struct QueenConfig {
     /// [`crate::mirror_auth`].
     #[serde(default)]
     pub mirror_auth: Option<MirrorAuthSettings>,
+    /// Absent (the default) disables the git copy; see [`crate::git_copy`].
+    #[serde(default)]
+    pub git_copy: Option<crate::git_copy::GitCopySettings>,
     /// Absent disables burst capacity; see [`crate::burst`]. Dry-run by
     /// default; `dry_run: false` needs the `gce` credential and bootstrap
     /// inputs and makes the queen create and delete real VMs.
@@ -975,6 +978,9 @@ impl QueenConfig {
         if let Some(m) = &self.mirror_auth {
             m.validate()?;
         }
+        if let Some(copy) = &self.git_copy {
+            copy.validate().map_err(ConfigError::Invalid)?;
+        }
         if self.github.org.is_empty() || self.github.app_id.is_empty() {
             return bad("github.org and github.app_id are required");
         }
@@ -1150,6 +1156,28 @@ mod tests {
 
     fn with_mirror(block: &str) -> String {
         MIN.replace("\"repos\"", &format!("\"mirror_auth\":{block},\"repos\""))
+    }
+
+    #[test]
+    fn git_copy_is_off_unless_present_and_validated() {
+        assert!(QueenConfig::from_json(MIN).unwrap().git_copy.is_none());
+        let with =
+            |block: &str| MIN.replace("\"repos\"", &format!("\"git_copy\":{block},\"repos\""));
+        let c = QueenConfig::from_json(&with(
+            r#"{"root":"/var/lib/borg/git","repositories":["example-org/app"]}"#,
+        ))
+        .unwrap();
+        let copy = c.git_copy.unwrap();
+        assert_eq!(copy.follow_interval_secs, 15);
+        assert_eq!(copy.upstream_base, "https://github.com");
+        for bad in [
+            r#"{"root":"git","repositories":["example-org/app"]}"#,
+            r#"{"root":"/var/lib/borg/git","repositories":[]}"#,
+            r#"{"root":"/var/lib/borg/git","repositories":["app"]}"#,
+            r#"{"root":"/var/lib/borg/git","repositories":["example-org/app"],"follow_interval_secs":0}"#,
+        ] {
+            assert!(QueenConfig::from_json(&with(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

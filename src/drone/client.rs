@@ -267,6 +267,11 @@ impl QueenClient {
         Ok(response)
     }
 
+    /// The queen endpoint requests currently go to.
+    pub fn queen_url(&self) -> &str {
+        &self.queen_urls[self.current.load(Ordering::Acquire) % self.queen_urls.len()]
+    }
+
     fn queen_index(&self, location: &str) -> Option<usize> {
         let target = reqwest::Url::parse(location).ok()?;
         self.queen_urls

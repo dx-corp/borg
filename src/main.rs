@@ -1173,6 +1173,13 @@ async fn run_queen(path: &Path) -> Result<()> {
         );
         queen = queen.with_mirror_auth(mirror);
     }
+    if let Some(settings) = queen.config().git_copy.clone() {
+        let root = settings.root.clone();
+        let copy = borg::git_copy::GitCopy::open(settings)
+            .with_context(|| format!("open git copy at {}", root.display()))?;
+        tracing::info!("git copy enabled at {}", root.display());
+        queen = queen.with_git_copy(copy);
+    }
     let mut shutdown = Box::pin(wait_for_shutdown());
     let mut shared_runtime = None;
     let leadership = if let Some((settings, advertise_url, lease_store, authority_store)) =

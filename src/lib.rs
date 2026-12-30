@@ -30,6 +30,7 @@ pub mod explain;
 pub mod gce;
 pub mod gcp_secret_manager;
 pub mod gcs_store;
+pub mod git_copy;
 pub mod github;
 pub mod health;
 pub mod hostdiag;

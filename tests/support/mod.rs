@@ -1082,6 +1082,9 @@ impl Harness {
                 &settings.repositories,
             ));
         }
+        if let Some(settings) = queen.config().git_copy.clone() {
+            queen = queen.with_git_copy(borg::git_copy::GitCopy::open(settings).unwrap());
+        }
         if let Some(c) = queen.config().control.clone() {
             let token = borg::control::load_token(&c.token_path).unwrap();
             queen = queen.with_control_token(&token);

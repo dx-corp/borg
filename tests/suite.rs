@@ -18,6 +18,7 @@ mod control;
 mod drone;
 mod explain;
 mod explain_cli;
+mod git_copy;
 mod github_quota;
 mod github_quota_cli;
 mod health;

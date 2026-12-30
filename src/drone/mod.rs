@@ -589,6 +589,11 @@ impl Drone {
         if let Some(credential) = resp.mirror_credential {
             self.caches.set_mirror_credential(credential);
         }
+        if let Some(token) = &resp.git_copy_token {
+            self.caches
+                .git()
+                .set_copy(self.client.queen_url(), token.expose());
+        }
         if let Ok(preempts) = self.preempts.lock() {
             for id in resp.cancel_leases.iter().chain(&resp.cancel_units) {
                 if let Some(tx) = preempts.get(id) {
