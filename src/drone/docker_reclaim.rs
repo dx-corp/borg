@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use crate::drone::cleanup::{self, Scope};
+use crate::drone::cleanup::{self, RootRemover, Scope};
 use crate::drone::exec::Exec;
 use crate::reclaim::{
     Cycle, DeletionRecord, Disk, DockerReclaimSettings, Kind, Mode, Outcome, ReclaimSettings,
@@ -511,6 +511,9 @@ fn parse_freed(out: &str) -> u64 {
 pub(crate) struct DockerCli<'a> {
     pub(crate) exec: &'a dyn Exec,
     pub(crate) docker: &'a str,
+    /// Empties a volume before `docker volume rm`; without it, the removal
+    /// deletes the files itself.
+    pub(crate) root: Option<&'a RootRemover>,
 }
 
 impl DockerCli<'_> {
@@ -520,6 +523,25 @@ impl DockerCli<'_> {
             Ok(_) => Err(format!("`docker {}` failed", args.join(" "))),
             Err(e) => Err(format!("{}: {e}", self.docker)),
         }
+    }
+
+    /// Remove a dangling volume, emptied first (`RootRemover::empty_volume`).
+    /// One that takes too long stays, and the next cycle goes on with it.
+    fn remove_volume(&self, name: &str) -> Result<(), String> {
+        if let Some(root) = self.root {
+            // Emptying does not refuse a volume that is in use, so check that
+            // it is still dangling.
+            let dangling = self.ids(&["volume", "ls", "-q", "--filter", "dangling=true"])?;
+            if !dangling.iter().any(|d| d == name) {
+                return Err("a container uses it now".to_owned());
+            }
+            match root.empty_volume(name) {
+                Ok(true) => {}
+                Ok(false) => return Err("not empty yet; the next cycle continues".to_owned()),
+                Err(e) => tracing::warn!("reclaim: volume {name} not emptied first: {e}"),
+            }
+        }
+        self.run(&["volume", "rm", name]).map(drop)
     }
 
     fn ids(&self, args: &[&str]) -> Result<Vec<String>, String> {
@@ -846,7 +868,7 @@ pub(crate) fn run(
         let ok = if s.dry_run {
             Ok(())
         } else {
-            cli.run(&["volume", "rm", &v.name]).map(drop)
+            cli.remove_volume(&v.name)
         };
         finish(&mut cycle, ok, 0, "volume refused by docker");
         removals += 1;
@@ -934,9 +956,11 @@ pub(crate) fn root_path(cli: &DockerCli<'_>) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::drone::cleanup::root_owned::{Host, IMAGE_ID, image, image_inspect_key};
     use crate::drone::cleanup::testing::FakeExec;
 
     const H: u64 = 3600;
@@ -1133,6 +1157,7 @@ mod tests {
         let cli = DockerCli {
             exec: &x,
             docker: "docker",
+            root: None,
         };
         let s = ReclaimSettings::default();
         let held = HashSet::from(["0123456789ab".to_owned()]);
@@ -1517,11 +1542,56 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_is_emptied_before_docker_removes_it() {
+        let volume = "d".repeat(64);
+        let host = Arc::new(Host {
+            docker: fake_docker(""),
+            ..Host::default()
+        });
+        host.docker.on(
+            &image_inspect_key(),
+            &format!("{IMAGE_ID}\t[\"{}\"]", image()),
+        );
+        let root = host.remover();
+        let cli = DockerCli {
+            exec: host.as_ref(),
+            docker: "docker",
+            root: Some(&root),
+        };
+        let rm = format!("docker volume rm {volume}");
+        let removed = || host.docker.calls().iter().filter(|c| **c == rm).count();
+
+        // In use since the listing: neither emptied nor removed.
+        assert!(cli.remove_volume("in-use").is_err());
+        assert!(host.runs().is_empty());
+
+        // Out of time: it stays for the next cycle.
+        host.container_slow.store(true, Ordering::SeqCst);
+        assert!(cli.remove_volume(&volume).is_err());
+        assert_eq!((host.runs().len(), removed()), (1, 0));
+
+        host.container_slow.store(false, Ordering::SeqCst);
+        cli.remove_volume(&volume).unwrap();
+        assert_eq!((host.runs().len(), removed()), (2, 1));
+        let mount = format!("type=volume,source={volume},target=/work,volume-nocopy");
+        assert!(host.runs()[1].contains(&mount), "{:?}", host.runs()[1]);
+        let calls = host.docker.calls();
+        let at = |c: &str| calls.iter().rposition(|x| x == c).unwrap();
+        assert!(at("docker run") < at(&rm), "{calls:?}");
+
+        // No cleanup container: the removal deletes the files, as before.
+        host.container_fails.store(true, Ordering::SeqCst);
+        cli.remove_volume(&volume).unwrap();
+        assert_eq!(removed(), 2);
+    }
+
+    #[test]
     fn a_run_removes_one_item_per_command_never_forces_and_measures_the_disk() {
         let x = fake_docker("  --max-used-space bytes\n  --reserved-space bytes\n");
         let cli = DockerCli {
             exec: &x,
             docker: "docker",
+            root: None,
         };
         let s = ReclaimSettings::default();
         let held = HashSet::new();
@@ -1596,6 +1666,7 @@ mod tests {
         let cli = DockerCli {
             exec: &x,
             docker: "docker",
+            root: None,
         };
         let s = ReclaimSettings::default();
         let held = HashSet::new();
@@ -1632,6 +1703,7 @@ mod tests {
         let cli = DockerCli {
             exec: &x,
             docker: "docker",
+            root: None,
         };
         let s = ReclaimSettings::default();
         let held = HashSet::new();
@@ -1655,6 +1727,7 @@ mod tests {
         let cli = DockerCli {
             exec: &x,
             docker: "docker",
+            root: None,
         };
         let s = ReclaimSettings {
             dry_run: true,
@@ -1708,6 +1781,7 @@ mod tests {
         let cli = DockerCli {
             exec: &x,
             docker: "docker",
+            root: None,
         };
         let s = ReclaimSettings::default();
         let held = HashSet::new();
@@ -1726,6 +1800,7 @@ mod tests {
         let cli = DockerCli {
             exec: &x,
             docker: "docker",
+            root: None,
         };
         let s = ReclaimSettings {
             max_deletions_per_cycle: 2,
