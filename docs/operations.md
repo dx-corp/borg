@@ -2600,8 +2600,11 @@ Each drone reports Linux PSI `cpu some avg10` in permille on every heartbeat
 whether the host has been loaded for minutes, not whether a 10 s window caught
 a reclaim scan, a container teardown or a git fetch (10/23: with one reading
 per 300 s tick, `gha-heavy-pve50-1` changed state at nearly every tick and
-showed `light_only` at 559 permille with no lease running). The mean is the
-`cpu_psi_pm` in `/status` and the metric. It compares with three thresholds:
+showed `light_only` at 559 permille with no lease running). When the mean
+of the last minute is lower, that one counts instead, so a drone opens again
+about a minute after a burst ends and not only once the burst has left the
+window. The result is the `cpu_psi_pm` in `/status` and the metric. It compares
+with three thresholds:
 
 | Pressure | State | New grants |
 | --- | --- | --- |

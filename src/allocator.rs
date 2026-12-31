@@ -90,8 +90,9 @@ pub struct DroneState {
     #[serde(default)]
     pub trust: Trust,
     /// Recent CPU pressure (the mean of `some avg10` readings over the
-    /// admission window, permille); `None` is not measured or stale. Only
-    /// read when [`AllocatorInput::admission`] is set.
+    /// admission window, or over its last minute when lower, permille);
+    /// `None` is not measured or stale. Only read when
+    /// [`AllocatorInput::admission`] is set.
     #[serde(default)]
     pub cpu_psi_pm: Option<u16>,
     /// CPU pressure estimated from the load average, for a drone without PSI
