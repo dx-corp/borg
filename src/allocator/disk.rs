@@ -216,6 +216,26 @@ pub(crate) fn slot_limit(
     .map_or(SlotLimit::Cpu, |(_, limit)| limit)
 }
 
+/// The free work disk `drone` must read for its next start not to be refused
+/// over disk, MiB: what `held` holds (work placed and not yet handed over
+/// included) plus the largest need among the classes its CPU, memory and caps
+/// still have room for. A drone with room for none clears no cache for a job
+/// it could not take.
+pub(crate) fn next_start_disk_mib(
+    drone: &DroneState,
+    held: &[ActiveLease],
+    classes: &Classes,
+) -> u64 {
+    let room = free_room(drone, held, classes);
+    Class::ALL
+        .into_iter()
+        .filter(|&class| free_slots(drone, &room, class, classes.spec(class)) > 0)
+        .map(|class| drone.disk_need(class))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(disk_held_mib(drone, held))
+}
+
 /// Work disk the leases `held` on `drone` hold against new starts, MiB.
 pub(crate) fn disk_held_mib(drone: &DroneState, held: &[ActiveLease]) -> u64 {
     held.iter()

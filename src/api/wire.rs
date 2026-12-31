@@ -128,6 +128,12 @@ pub struct HeartbeatResponse {
     /// queens; the drone then reclaims to `min_free_disk_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaim_floor_bytes: Option<u64>,
+    /// The free work disk the next job this drone has CPU and memory for
+    /// needs, with what its running jobs may still write
+    /// (`next_start_disk_mib`). Below it the drone reclaims at once. Absent
+    /// for a reclaim-only drone and from older queens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_job_free_bytes: Option<u64>,
     pub leases: Vec<LeaseGrant>,
     /// Work units to run (resent until acknowledged in `active_units`).
     #[serde(default)]

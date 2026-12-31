@@ -2,8 +2,8 @@
 //! units and undelivered leases, held to the caps and the disk this heartbeat
 //! reports (see `docs/operations/borg.md`).
 
-use crate::allocator::{ActiveLease, DroneState, StandbyStarts};
-use crate::classes::Class;
+use crate::allocator::{ActiveLease, DroneState, StandbyStarts, next_start_disk_mib};
+use crate::classes::{Class, Classes};
 use crate::queen::{Queen, as_active};
 use crate::store::{LeaseRow, LeaseStatus};
 use crate::units::UnitState;
@@ -64,6 +64,12 @@ impl Host {
             held,
             started,
         })
+    }
+
+    /// The free work disk this drone needs for its next job, in bytes; see
+    /// [`next_start_disk_mib`].
+    pub(super) fn next_job_free_bytes(&self, classes: &Classes) -> u64 {
+        next_start_disk_mib(&self.state, &self.held, classes).saturating_mul(1 << 20)
     }
 
     /// The starts this heartbeat hands out, each charged to one disk ledger.
@@ -172,6 +178,26 @@ mod tests {
         let mut unmeasured = host(0, vec![], vec![]);
         unmeasured.state.work_free_mib = None;
         assert!(unmeasured.handoff().lease(&labelled));
+    }
+
+    #[test]
+    fn a_drone_with_the_free_space_it_was_asked_for_is_handed_the_job() {
+        // Three running mediums hold 12 GiB and a heavy job needs 32.
+        let running = vec![ActiveLease::running("d".into(), Class::Medium, Scope::Pr); 3];
+        let classes = Classes::default();
+        let sized = |free_gib| {
+            let mut h = host(free_gib, running.clone(), running.clone());
+            h.state.disk_floor_mib.insert(Class::Heavy, 32 * GIB);
+            h
+        };
+        let asked = sized(20).next_job_free_bytes(&classes);
+        assert_eq!(asked, 44 << 30);
+        assert!(!sized(43).handoff().unit(Class::Heavy));
+        assert!(sized(asked >> 30).handoff().unit(Class::Heavy));
+        // Without CPU for another job, only what the running ones hold.
+        let mut busy = sized(20);
+        busy.state.vcpu = 0;
+        assert_eq!(busy.next_job_free_bytes(&classes), 12 << 30);
     }
 
     #[test]

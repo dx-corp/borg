@@ -222,6 +222,24 @@ fn slot_containing(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether `c` is a cache slot Borg's jobs fill, or build output inside one:
+/// `<cache_root>/<namespace>/slots/<key>`, with the key a digest as
+/// [`cache_slot_key`] makes it. Worktrees, people's build directories, static
+/// runners' files, temp files and names Borg did not make are not.
+fn in_borg_slot(cache_root: &Path, c: &Candidate) -> bool {
+    matches!(
+        c.kind,
+        Kind::CargoIncremental | Kind::CargoTarget | Kind::CacheDir | Kind::CacheSlot
+    ) && c.path.strip_prefix(cache_root).is_ok_and(|rest| {
+        let mut parts = rest.components().map(|p| p.as_os_str().to_string_lossy());
+        parts.next().is_some()
+            && parts.next().is_some_and(|p| p == "slots")
+            && parts
+                .next()
+                .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
 /// The slot key of the slot that contains `path`, if any.
 fn slot_key_of(path: &Path) -> Option<String> {
     slot_containing(path).and_then(|s| s.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -686,6 +704,9 @@ pub struct LiveHost<'a> {
     /// The free space the build filesystems keep: the queen's disk floor for
     /// the largest class this drone hosts (0 when unknown).
     floor: u64,
+    /// What the next job needs free on this filesystem; 0 when unknown.
+    next_job: u64,
+    cache_root: &'a Path,
     /// Leases the drone is running now: a CI slot's tool home or a shared
     /// namespace cache is busy while any lease runs (its tools execute from
     /// there without holding a file open, so the process scan cannot see them).
@@ -902,6 +923,14 @@ impl ReclaimHost for LiveHost<'_> {
 
     fn admission_floor_bytes(&self) -> u64 {
         self.floor
+    }
+
+    fn wanted_free_bytes(&self) -> u64 {
+        self.next_job
+    }
+
+    fn rebuildable_here(&self, c: &Candidate) -> bool {
+        in_borg_slot(self.cache_root, c)
     }
 
     fn scan(
@@ -1145,6 +1174,7 @@ fn merge(into: &mut Option<Cycle>, c: Cycle) {
         .would_reclaim_bytes
         .saturating_add(c.would_reclaim_bytes);
     acc.errors += c.errors;
+    acc.full = acc.full.take().or(c.full);
 }
 
 /// The drone's reclaim loop and the stats its heartbeat reports.
@@ -1170,6 +1200,12 @@ pub struct Reclaimer {
     /// The free space the build filesystems keep (shared with the drone): the
     /// disk floor of the largest class this drone hosts.
     build_floor: Arc<AtomicU64>,
+    /// The free work disk the next job needs (shared with the drone); 0 when
+    /// unknown.
+    next_job: Arc<AtomicU64>,
+    /// The slots held when the last cycle could not make room for the next
+    /// job. While they stay the same, another cycle would find the same.
+    stuck: Mutex<Option<Vec<(usize, String)>>>,
     stats: Mutex<ReclaimStats>,
     seq: Mutex<u64>,
     sizes: Mutex<HashMap<PathBuf, (i64, u64)>>,
@@ -1179,6 +1215,16 @@ pub struct Reclaimer {
     /// When the last cycle finished (unix secs); a kick within
     /// [`KICK_MIN_GAP_SECS`] of it is folded into the next tick.
     last_run: AtomicU64,
+}
+
+/// The free-space levels the drone learns from the queen, shared with it.
+pub(super) struct Floors {
+    /// Under it the drone takes no job; the Docker tier keeps this one.
+    pub(super) docker: Arc<AtomicU64>,
+    /// What the build filesystems keep: the largest hosted class's floor.
+    pub(super) build: Arc<AtomicU64>,
+    /// What the next job needs beside the running ones.
+    pub(super) next_job: Arc<AtomicU64>,
 }
 
 /// Shortest gap between a kicked cycle and the one before it.
@@ -1191,8 +1237,7 @@ impl Reclaimer {
         exec: Arc<dyn Exec>,
         leases: Arc<Mutex<HashSet<String>>>,
         slots: Arc<Slots>,
-        floor: Arc<AtomicU64>,
-        build_floor: Arc<AtomicU64>,
+        floors: Floors,
     ) -> Option<Arc<Self>> {
         let settings = cfg.reclaim.clone();
         if !settings.enabled {
@@ -1266,8 +1311,10 @@ impl Reclaimer {
             slots,
             work_root: cfg.work_root.clone(),
             cache_root: cfg.cache_root.clone(),
-            floor,
-            build_floor,
+            floor: floors.docker,
+            build_floor: floors.build,
+            next_job: floors.next_job,
+            stuck: Mutex::new(None),
             seq: Mutex::new(seq),
             sizes: Mutex::new(HashMap::new()),
             kick: tokio::sync::Notify::new(),
@@ -1280,6 +1327,25 @@ impl Reclaimer {
     /// ten minutes away.
     pub(super) fn kick(&self) {
         self.kick.notify_one();
+    }
+
+    /// Run a cycle now to make room for the next job, unless the last one
+    /// already found nothing more to clear and the same slots are held since.
+    pub(super) fn kick_for_job(&self) {
+        let held = self.held_slots();
+        if self
+            .stuck
+            .lock()
+            .is_ok_and(|stuck| stuck.is_none() || *stuck != held)
+        {
+            self.kick.notify_one();
+        }
+    }
+
+    fn held_slots(&self) -> Option<Vec<(usize, String)>> {
+        self.slots
+            .try_assignments()
+            .map(|a| a.into_iter().collect())
     }
 
     /// Record that lease slot `index` is in use now: the drone touches the
@@ -1408,6 +1474,8 @@ impl Reclaimer {
 
     /// One reclaim run over every filesystem the roots live on.
     fn run_once(&self) {
+        // Read first: a slot released during the cycle counts as a change.
+        let held = self.held_slots();
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut groups: BTreeMap<String, (PathBuf, Vec<Root>)> = BTreeMap::new();
         for r in &self.cycle_roots() {
@@ -1427,6 +1495,8 @@ impl Reclaimer {
                     .or_insert_with(|| (a.clone(), Vec::new()));
             }
         }
+        // The queen judges a start by the work filesystem alone.
+        let work_mount = self.cmd.disk(&self.work_root).ok().map(|(_, mount)| mount);
         let mut combined: Option<Cycle> = None;
         let mut mounts = BTreeSet::new();
         for (mount, (anchor, roots)) in groups {
@@ -1437,6 +1507,12 @@ impl Reclaimer {
                 sizes: &self.sizes,
                 common: Mutex::new(HashMap::new()),
                 floor: self.build_floor.load(Ordering::Relaxed),
+                next_job: if work_mount.as_ref() == Some(&mount) {
+                    self.next_job.load(Ordering::Relaxed)
+                } else {
+                    0
+                },
+                cache_root: &self.cache_root,
                 leases: &self.leases,
                 slots: &self.slots,
                 work_root: &self.work_root,
@@ -1479,6 +1555,12 @@ impl Reclaimer {
             }
         }
         if let (Some(c), Ok(mut stats)) = (combined, self.stats.lock()) {
+            if let Some(full) = &c.full {
+                tracing::warn!("reclaim: {full}");
+            }
+            if let Ok(mut stuck) = self.stuck.lock() {
+                *stuck = c.full.as_ref().and(held);
+            }
             stats.absorb(&self.settings, now, &c);
         }
         if self.settings.docker.enabled {
@@ -1847,6 +1929,8 @@ mod tests {
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
+            next_job: 0,
+            cache_root: Path::new("/cache"),
             leases: &leases,
             slots: &slots,
             work_root: Path::new("/w"),
@@ -1950,6 +2034,8 @@ mod tests {
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
+            next_job: 0,
+            cache_root: Path::new("/cache"),
             leases: &leases,
             slots: &slots,
             work_root: Path::new("/w"),
@@ -2128,6 +2214,8 @@ mod tests {
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
+            next_job: 0,
+            cache_root: Path::new("/cache"),
             leases: &leases,
             slots: &slots,
             work_root: Path::new("/w"),
@@ -2287,6 +2375,8 @@ mod tests {
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
+            next_job: 0,
+            cache_root: Path::new("/cache"),
             leases: &leases,
             slots: &slots,
             work_root,
@@ -2389,6 +2479,8 @@ mod tests {
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
+            next_job: 0,
+            cache_root: Path::new("/cache"),
             leases: &leases,
             slots: &slots,
             work_root: Path::new("/w"),
@@ -2566,6 +2658,82 @@ mod tests {
         );
     }
 
+    /// The whole path on a real filesystem: a disk short for the next job
+    /// loses the build output of finished jobs, and nothing else.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn room_for_the_next_job_comes_only_from_idle_borg_slots() {
+        use crate::drone::exec::SystemExec;
+
+        const MIB: usize = 1 << 20;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache = root.join("cache");
+        let slots_root = cache.join("mono-ci/slots");
+        let work_root = Path::new("/w");
+        let target = |dir: PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".rustc_info.json"), "{}").unwrap();
+            std::fs::write(dir.join("artifact"), vec![b'x'; 4 * MIB]).unwrap();
+            dir
+        };
+        let week = {
+            let (y, w, _) = time::OffsetDateTime::now_utc().date().to_iso_week_date();
+            format!("cargo-target/{y}-W{w:02}")
+        };
+        let running = target(slots_root.join(cache_slot_key(work_root, 0)).join(&week));
+        let finished = target(slots_root.join(cache_slot_key(work_root, 1)).join(&week));
+        let unknown = target(slots_root.join("keep-me/cargo-target/x"));
+        let by_hand = target(root.join("home/target"));
+
+        let cmd = Commands::new(Arc::new(SystemExec), "setpriv".into());
+        let sizes = Mutex::new(HashMap::new());
+        let leases = Mutex::new(HashSet::from(["running".to_owned()]));
+        let slots = Slots::new(4);
+        let guard = slots
+            .acquire("running", crate::classes::Class::Heavy)
+            .unwrap();
+        assert_eq!(guard.index(), 0);
+        let host = |next_job| LiveHost {
+            cmd: &cmd,
+            anchor: root.clone(),
+            now: time::OffsetDateTime::now_utc().unix_timestamp(),
+            sizes: &sizes,
+            common: Mutex::new(HashMap::new()),
+            floor: 0,
+            next_job,
+            cache_root: &cache,
+            leases: &leases,
+            slots: &slots,
+            work_root,
+            diag_max_age_secs: 86_400,
+        };
+        let settings = ReclaimSettings {
+            roots: vec![
+                Root {
+                    path: slots_root.clone(),
+                    kind: Kind::CargoTarget,
+                },
+                Root {
+                    path: root.join("home"),
+                    kind: Kind::CargoTarget,
+                },
+            ],
+            // Whatever disk the test runs on, only the job's need asks.
+            high_water_pct: 100,
+            critical_pct: 100,
+            ..ReclaimSettings::default()
+        };
+        // Far more than any disk has: everything that may go, goes.
+        let c = run_cycle(&host(u64::MAX), &settings, 1000, &mut 0).unwrap();
+        assert!(!finished.exists(), "{c:?}");
+        for kept in [&running, &unknown, &by_hand] {
+            assert!(kept.join("artifact").exists(), "{}: {c:?}", kept.display());
+        }
+        assert!(c.reclaimed_bytes >= 4 * MIB as u64, "{c:?}");
+        assert!(c.full.is_some_and(|f| f.contains("in use by running jobs")));
+    }
+
     #[test]
     fn listings_must_complete_and_collapse_nested_candidates() {
         assert!(listed("/a/x\n").is_err());
@@ -2590,6 +2758,7 @@ mod tests {
             reclaimed_bytes: bytes,
             would_reclaim_bytes: 0,
             errors: 0,
+            full: None,
         };
         let mut acc = None;
         merge(&mut acc, cyc(Mode::Hygiene, 60, 5));
@@ -2670,6 +2839,8 @@ mod tests {
             sizes: &sizes,
             common: Mutex::new(HashMap::new()),
             floor: 0,
+            next_job: 0,
+            cache_root: Path::new("/cache"),
             leases: &leases,
             slots: &slots,
             work_root: Path::new("/w"),

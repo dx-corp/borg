@@ -963,7 +963,8 @@ async fn reclaim_reports_are_audited_once_and_shown_in_status_and_metrics() {
             "last_run_would_reclaim_bytes": 0, "last_run_errors": 1,
             "usage_pct": 91, "last_run_mode": "pressure",
             "free_bytes": 42_949_672_960u64, "floor_bytes": 26_843_545_600u64,
-            "kept": {"busy": 2}, "recent": entries
+            "kept": {"busy": 2}, "recent": entries,
+            "full": "disk full for the next job: 5.0 GiB short"
         }})
     };
     let entries = json!([
@@ -989,6 +990,10 @@ async fn reclaim_reports_are_audited_once_and_shown_in_status_and_metrics() {
     assert_eq!(events[1]["path"], "/srv/devdata/cargo-target/old-branch");
     assert_eq!(events[1]["outcome"], "deleted");
     assert_eq!(status["drones"][0]["reclaim"]["usage_pct"], 91);
+    assert_eq!(
+        status["drones"][0]["reclaim"]["full"],
+        "disk full for the next job: 5.0 GiB short"
+    );
     assert_eq!(
         status["drones"][0]["reclaim"]["free_bytes"],
         42_949_672_960u64
