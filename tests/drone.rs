@@ -1400,6 +1400,44 @@ impl UnitRig {
     }
 }
 
+/// The unit's command stands in for the kernel: it writes the memory files of
+/// the cgroup the drone made for it.
+#[tokio::test]
+async fn a_units_peak_memory_reaches_the_queen_and_sets_no_limit() {
+    let u = UnitRig::new().await;
+    let root = u.rig.path("cgroup");
+    let service = root.join("borg-drone.service");
+    fs::create_dir_all(service.join("drone")).unwrap();
+    fs::write(service.join("cgroup.controllers"), "memory\n").unwrap();
+    let cgroups =
+        borg::drone::memlimit::LeaseCgroups::detect(&root, "0::/borg-drone.service\n").unwrap();
+    let drone = u.drone(json!({})).with_cgroups(cgroups);
+    let mut tasks = JoinSet::new();
+    let script = format!(
+        "cd {}/lease-$BORG_UNIT_ID; \
+         printf 'active_file 1073741824\ninactive_file 1073741824\nfile_mapped 0\n' > memory.stat; \
+         echo 5368709120 > memory.current; sleep 5; exit 3",
+        service.display()
+    );
+    let id = u.start(&drone, &mut tasks, &script, json!({})).await;
+    drain(&mut tasks).await;
+
+    let unit = u.unit(&id).await;
+    assert_eq!(
+        (unit.state, unit.exit_code),
+        (borg::units::UnitState::Done, Some(3))
+    );
+    assert_eq!(
+        (unit.peak_rss_mib, unit.peak_held_mib),
+        (Some(4096), Some(3072)),
+        "with and without the active page cache, as for a lease"
+    );
+    let cgroup = service.join(format!("lease-{id}"));
+    for limit in ["memory.max", "memory.high"] {
+        assert!(!cgroup.join(limit).exists(), "{limit} is never written");
+    }
+}
+
 #[tokio::test]
 async fn a_unit_runs_from_the_mirror_streams_its_log_and_finishes_with_a_receipt() {
     let u = UnitRig::new().await;

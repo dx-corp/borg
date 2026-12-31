@@ -229,6 +229,66 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn reported_peaks_are_shown_by_class_and_an_older_drone_reports_none() {
+    let r = Rig::new(json!({})).await;
+    let d = r.drone("d1").await;
+    let store = r.h.queen.store();
+    let mut ids = Vec::new();
+    for (n, peaks) in [
+        json!({"peak_rss_mib": 900, "peak_held_mib": 700}),
+        json!({"peak_rss_mib": 500}),
+        json!({}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let argv = json!({"argv": ["true", n.to_string()], "class": "light"});
+        let (_, sub) = r.submit(&r.unit(argv)).await;
+        let id = sub["unit_id"].as_str().unwrap().to_owned();
+        r.tick(i64::try_from(n).unwrap() + 1).await;
+        r.beat(&d, &[]).await;
+        let mut body = json!({"exit_code": 0, "duration_secs": 12});
+        body.as_object_mut()
+            .unwrap()
+            .extend(peaks.as_object().unwrap().clone());
+        let sent =
+            r.h.http
+                .post(format!("{}/v1/units/{id}/result", r.h.url))
+                .bearer_auth(&d)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(sent.status().as_u16(), 204, "unit {n}");
+        ids.push(id);
+    }
+    let old = store.unit(&ids[2]).await.unwrap().unwrap();
+    assert_eq!((old.peak_rss_mib, old.peak_held_mib), (None, None));
+
+    let status: Value =
+        r.h.http
+            .get(format!("{}/status", r.h.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    let memory = status["units"]["memory"].as_array().unwrap();
+    assert_eq!(memory.len(), 1, "{memory:?}");
+    let light = &memory[0];
+    assert_eq!(light["class"], "light");
+    assert_eq!(
+        (light["measured"].as_u64(), light["held"].as_u64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(
+        (light["p50_mib"].as_u64(), light["max_mib"].as_u64()),
+        (Some(500), Some(700))
+    );
+}
+
+#[tokio::test]
 async fn a_unit_is_placed_run_logged_finished_and_then_served_as_a_receipt() {
     let r = Rig::new(json!({})).await;
     let d1 = r.drone("d1").await;
@@ -1127,6 +1187,36 @@ async fn aging_reserves_contiguous_room_and_a_heavy_unit_can_cross_the_share() {
         "24 GiB unit exceeds the 7 GiB share but remains indivisible"
     );
     assert_eq!(r.h.queen.store().active_leases().await.unwrap().len(), 1);
+}
+
+/// Heavy units that keep arriving took every turn: starving units went larger
+/// class first, whichever class had just run.
+#[tokio::test]
+async fn a_starving_medium_unit_gets_its_turn_between_heavy_ones() {
+    let r = Rig::new(json!({"starvation_after_secs": 30, "drone_stale_secs": 5000})).await;
+    let d = r.drone("d1").await;
+    // 50 GiB of budget: two heavy units, or one beside a medium.
+    let mut capacity = serde_json::to_value(support::capacity()).unwrap();
+    capacity["mem_mib"] = json!(52 * 1024);
+    r.h.heartbeat_with(&d, json!({"capacity": capacity})).await;
+    let mut ids = Vec::new();
+    for (n, class) in ["heavy", "medium", "heavy", "heavy"]
+        .into_iter()
+        .enumerate()
+    {
+        let (_, sub) = r
+            .submit(&r.unit(json!({"class": class, "argv": ["job", n.to_string()]})))
+            .await;
+        ids.push(sub["unit_id"].as_str().unwrap().to_owned());
+    }
+    // Past the ten minutes smaller work is held off for larger work.
+    r.tick(700).await;
+    assert_eq!(state_of(&r, &ids[1]).await, "leased");
+    let mut heavy = 0;
+    for id in [&ids[0], &ids[2], &ids[3]] {
+        heavy += usize::from(state_of(&r, id).await == "leased");
+    }
+    assert_eq!(heavy, 1, "equally aged, the larger class still goes first");
 }
 
 #[tokio::test]

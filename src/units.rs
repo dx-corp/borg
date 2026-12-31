@@ -373,6 +373,9 @@ pub struct Unit {
     pub supersede_key: Option<String>,
     pub record: bool,
     pub background: bool,
+    /// The command's highest sampled memory; see [`crate::unit_peaks`].
+    pub peak_rss_mib: Option<u64>,
+    pub peak_held_mib: Option<u64>,
 }
 
 /// The proof a unit succeeded for exactly this tree.
@@ -487,6 +490,19 @@ fn to_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
+fn mib(v: Option<i64>) -> Option<u64> {
+    v.and_then(|v| u64::try_from(v).ok())
+}
+
+/// A class or scope column.
+fn parsed<T: serde::de::DeserializeOwned>(
+    r: &sqlx::sqlite::SqliteRow,
+    column: &str,
+) -> Result<T, StoreError> {
+    let value: String = r.get(column);
+    serde_json::from_str(&format!("\"{value}\"")).map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
 fn unit_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Unit, StoreError> {
     let argv: String = r.get("argv");
     let class: String = r.get("class");
@@ -526,6 +542,8 @@ fn unit_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Unit, StoreError> {
         supersede_key: r.get("supersede_key"),
         record: r.get::<i64, _>("record") != 0,
         background: r.get::<i64, _>("background") != 0,
+        peak_rss_mib: mib(r.get("peak_rss_mib")),
+        peak_held_mib: mib(r.get("peak_held_mib")),
     })
 }
 
@@ -859,6 +877,20 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(r.rows_affected() > 0)
+    }
+
+    /// When a unit of each class and scope was last placed, background units
+    /// left out.
+    pub(crate) async fn units_last_placed(
+        &self,
+    ) -> Result<BTreeMap<(Class, Scope), i64>, StoreError> {
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let rows = sqlx::query("SELECT class, scope, MAX(leased_at) AS at FROM units WHERE background = 0 AND leased_at IS NOT NULL GROUP BY class, scope")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| Ok(((parsed(r, "class")?, parsed(r, "scope")?), r.get("at"))))
+            .collect()
     }
 
     /// Units placed on `drone` that it has not acknowledged yet.

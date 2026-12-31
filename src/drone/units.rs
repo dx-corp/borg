@@ -26,6 +26,8 @@
 //!    limit is the unit's, capped by `max_job_secs`. The Rust toolchain is the
 //!    one the tree's `rust-toolchain.toml` names (rustup reads it); the queen
 //!    only places a unit on a drone that has it.
+//!    Its peak memory is measured and reported, never limited (see
+//!    [`unit_memory`](super::unit_memory)).
 //! 4. **Log.** Output streams to `POST /v1/units/{id}/log?offset=N` about every
 //!    second. The drone keeps the whole log (up to [`MAX_LOG_KEEP`]), so a
 //!    `409` is answered by learning the queen's length and resending from it.
@@ -48,6 +50,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
+use super::unit_memory::{Peaks, UnitMemory};
 use super::{LeaseContext, RESULT_ATTEMPTS, cleanup_slot};
 use crate::drone::caches::git::valid_repo;
 use crate::drone::cleanup::docker_prefix;
@@ -84,7 +87,7 @@ enum Ended {
 }
 
 impl Ended {
-    fn result(&self) -> Option<UnitResult> {
+    fn result(&self, peaks: Peaks) -> Option<UnitResult> {
         match self {
             Self::Exited {
                 exit_code,
@@ -93,11 +96,15 @@ impl Ended {
                 exit_code: *exit_code,
                 duration_secs: *duration_secs,
                 failure: None,
+                peak_rss_mib: peaks.rss_mib,
+                peak_held_mib: peaks.held_mib,
             }),
             Self::Failed { why, duration_secs } => Some(UnitResult {
                 exit_code: -1,
                 duration_secs: *duration_secs,
                 failure: Some(why.clone()),
+                peak_rss_mib: peaks.rss_mib,
+                peak_held_mib: peaks.held_mib,
             }),
             Self::Abandoned => None,
         }
@@ -125,7 +132,9 @@ pub(super) async fn handle_unit(ctx: LeaseContext, grant: UnitGrant) {
         grant.unit_id.clone(),
         Arc::clone(&output),
     );
-    let ended = run(&ctx, &grant, &output).await;
+    let mut memory = UnitMemory::open(ctx.cgroups.as_deref(), &grant.unit_id);
+    let ended = run(&ctx, &grant, &output, &mut memory).await;
+    let peaks = memory.close().await;
     if let Ended::Failed { why, .. } = &ended {
         output_note(&output, &format!("[borg] unit failed on this drone: {why}"));
     }
@@ -143,7 +152,7 @@ pub(super) async fn handle_unit(ctx: LeaseContext, grant: UnitGrant) {
     let caches = Arc::clone(&ctx.caches);
     tokio::spawn(async move { caches.maintain().await });
 
-    match ended.result() {
+    match ended.result(peaks) {
         Some(result) => report(&ctx.client, &grant.unit_id, &result).await,
         None => tracing::warn!(
             "unit {} stopped by shutdown; the queen re-queues it",
@@ -186,7 +195,12 @@ pub(super) async fn raised(mut rx: watch::Receiver<bool>) {
     }
 }
 
-async fn run(ctx: &LeaseContext, grant: &UnitGrant, output: &Arc<Mutex<Output>>) -> Ended {
+async fn run(
+    ctx: &LeaseContext,
+    grant: &UnitGrant,
+    output: &Arc<Mutex<Output>>,
+    memory: &mut UnitMemory,
+) -> Ended {
     let started = Instant::now();
     let failed = |why: String| Ended::Failed {
         why,
@@ -230,7 +244,7 @@ async fn run(ctx: &LeaseContext, grant: &UnitGrant, output: &Arc<Mutex<Output>>)
     let mut env = env;
     for attempt in 0..3 {
         let mark = output_len(output);
-        let ended = execute(ctx, grant, &checkout, &env, output, started).await;
+        let ended = execute(ctx, grant, &checkout, &env, output, started, memory).await;
         let Ended::Exited { exit_code, .. } = ended else {
             return ended;
         };
@@ -313,6 +327,7 @@ async fn execute(
     env: &[(String, String)],
     output: &Arc<Mutex<Output>>,
     started: Instant,
+    memory: &mut UnitMemory,
 ) -> Ended {
     let failed = |why: String| Ended::Failed {
         why,
@@ -363,6 +378,7 @@ async fn execute(
         0 => ctx.cfg.max_job_secs,
         t => t.min(ctx.cfg.max_job_secs),
     };
+    let cgroup = memory.attach(child.id());
     let outcome = supervise(
         &mut child,
         ctx.job_exec.as_ref(),
@@ -370,12 +386,15 @@ async fn execute(
             max_job: Duration::from_secs(max_job),
             preempt_grace: Duration::from_secs(ctx.cfg.preempt_grace_secs),
             proc_root: &ctx.proc_root,
-            cgroup: None,
+            cgroup,
         },
         ctx.abort.clone(),
         ctx.preempt.clone(),
     )
     .await;
+    if let Ok(o) = &outcome {
+        memory.observe(o);
+    }
     // The group is gone; a process that left it may still hold the pipes.
     let drained = tokio::time::timeout(OUTPUT_DRAIN, async {
         for r in &readers {
@@ -1074,18 +1093,25 @@ mod tests {
             exit_code: 3,
             duration_secs: 7,
         }
-        .result()
+        .result(Peaks {
+            rss_mib: Some(900),
+            held_mib: Some(700),
+        })
         .unwrap();
         assert_eq!((exited.exit_code, exited.failure), (3, None));
+        assert_eq!(
+            (exited.peak_rss_mib, exited.peak_held_mib),
+            (Some(900), Some(700))
+        );
         let failed = Ended::Failed {
             why: "timed out after 5s".into(),
             duration_secs: 5,
         }
-        .result()
+        .result(Peaks::default())
         .unwrap();
         assert_eq!(failed.failure.as_deref(), Some("timed out after 5s"));
         assert!(
-            Ended::Abandoned.result().is_none(),
+            Ended::Abandoned.result(Peaks::default()).is_none(),
             "shutdown reports nothing"
         );
     }

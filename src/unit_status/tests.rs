@@ -27,6 +27,10 @@ fn fleet() -> Value {
             {"id": "u-old", "state": "done", "class": "light", "scope": "pr",
              "created_at": NOW - 9000, "argv": ["true"]},
         ],
+        "memory": [
+            {"class": "heavy", "reserved_mib": 20480, "measured": 40, "held": 40,
+             "over_reserved": 1, "p50_mib": 6100, "p95_mib": 14200, "max_mib": 21000},
+        ],
         "not_admitted": [
             {"unit_id": "u-wait", "drone": "mac-studio", "why": "toolchain 1.95.0 is not installed"},
         ],
@@ -97,6 +101,7 @@ fleet: 2 queued, 0 placed, 1 running; oldest queued 12m34s; since the queen star
       last placement pass: needs 6 vCPU / 20480 MiB; mac-studio: 4096 MiB and 2 vCPU free, [Memory]
   u-bundle  light pr  queued 4s  true
       not admitted: waiting for the client to upload the tree
+  memory, heavy: 20480 MiB reserved each; 40 measured, median peak 6100 MiB, p95 14200 MiB, highest 21000 MiB, 1 over the reservation
 this host: 28672 of 102400 MiB reserved, 8 of 16 compiler jobs; 1 running, 1 waiting
   the queen can place units here (last answer 4s ago)
   available memory 9000 MiB, load per CPU 1810 permille, memory pressure not measured permille
@@ -268,6 +273,8 @@ fn active_units_older_than_the_queens_list_are_counted_as_not_shown() {
          "created_at": NOW - 1, "argv": ["true"]},
     ]);
     units["not_admitted"] = json!([]);
+    // An older queen sends no peaks.
+    units.as_object_mut().unwrap().remove("memory");
     let out = render_text(&UnitsReport {
         now: NOW,
         queen: Source::Answered(units),

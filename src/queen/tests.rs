@@ -640,6 +640,8 @@ fn queued_unit(class: Class, scope: Scope, state: UnitState, awaiting_bundle: bo
         supersede_key: None,
         record: false,
         background: false,
+        peak_rss_mib: None,
+        peak_held_mib: None,
     }
 }
 

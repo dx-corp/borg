@@ -1160,6 +1160,8 @@ pub struct UnitsStatus {
     pub superseded: u64,
     pub oldest_queued_age_secs: u64,
     pub recent: Vec<crate::units::Unit>,
+    /// Peak memory of finished units by class, next to what they reserve.
+    pub memory: Vec<crate::unit_peaks::UnitClassPeaks>,
     /// Latest allocator decision for the oldest queued units, bounded so
     /// `/status` stays small even when many clients are waiting.
     pub placement_reasons: Vec<UnitPlacementReason>,
@@ -1603,6 +1605,7 @@ async fn build_status_with_unit_client(
                 superseded: 0,
                 oldest_queued_age_secs: 0,
                 recent: Vec::new(),
+                memory: Vec::new(),
                 placement_reasons: Vec::new(),
                 not_admitted: Vec::new(),
             }
@@ -1633,6 +1636,7 @@ async fn build_status_with_unit_client(
                     .first()
                     .map_or(0, |u| u64::try_from(now - u.created_at).unwrap_or(0)),
                 recent: store.recent_units(20).await?,
+                memory: store.unit_class_peaks(&cfg.classes).await?,
                 placement_reasons,
                 not_admitted: unit_blocks(cfg, &rows, &queued, now),
             }

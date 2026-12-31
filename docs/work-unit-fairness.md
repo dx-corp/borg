@@ -20,8 +20,10 @@ limits, trust, quarantine, platform, toolchain and environment contracts. A host
 cannot make progress on a queued unit.
 
 Client selection considers units already in flight and rotates across clients.
-Within a priority scope, starving requests take precedence over fresh requests;
-larger starving classes get the first chance to reserve contiguous room.
+Within a priority scope, starving requests take precedence over fresh requests.
+Starving classes take turns: the class whose units have gone unplaced longest
+goes first and gets the first chance to reserve contiguous room, the larger
+class on a tie. Heavy units that keep arriving so do not hold back medium ones.
 The rotation cursor is transient and resets when the queen restarts. Running
 work is not preempted to satisfy the share.
 The existing queen starvation threshold ages queued unit demand so larger
