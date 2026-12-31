@@ -24,6 +24,7 @@ use crate::classes::{Class, Scope, Trust};
 use crate::drone::admission::{self, LedgerStatus};
 use crate::explain::{Explanation, placement_summary};
 use crate::secret::Secret;
+use crate::unit_peaks::UnitClassPeaks;
 
 /// Queued units explained per invocation; each is one request to the queen.
 const MAX_EXPLAINED: usize = 8;
@@ -204,6 +205,29 @@ fn render_queen(out: &mut String, units: &Value, explained: &[(String, String)],
             "  {} more queued or running unit(s) are older than the {} newest the queen lists and are not shown",
             active - listed,
             recent.len()
+        );
+    }
+    render_memory(out, units);
+}
+
+/// One line per class: what finished units used against what each reserves.
+fn render_memory(out: &mut String, units: &Value) {
+    // An older queen sends none.
+    let peaks: Vec<UnitClassPeaks> = units
+        .get("memory")
+        .and_then(|m| Vec::deserialize(m).ok())
+        .unwrap_or_default();
+    for p in peaks {
+        let _ = writeln!(
+            out,
+            "  memory, {}: {} MiB reserved each; {} measured, median peak {} MiB, p95 {} MiB, highest {} MiB, {} over the reservation",
+            p.class.as_str(),
+            p.reserved_mib,
+            p.measured,
+            p.p50_mib,
+            p.p95_mib,
+            p.max_mib,
+            p.over_reserved,
         );
     }
 }

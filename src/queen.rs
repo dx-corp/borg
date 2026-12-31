@@ -2147,6 +2147,12 @@ impl Queen {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let mut turns = unit_turns::UnitTurns::new(
+            now,
+            self.cfg.starvation_after_secs,
+            &queued,
+            self.store.units_last_placed().await?,
+        );
         let mut remaining: Vec<usize> = (0..queued.len()).collect();
         let mut reservations = policy.reserved.to_vec();
         let mut placed = Vec::new();
@@ -2164,17 +2170,16 @@ impl Queen {
                 .enumerate()
                 .min_by_key(|(_, i)| {
                     let u = &queued[**i];
-                    let age = u64::try_from(now.saturating_sub(u.created_at)).unwrap_or(0);
-                    let starving = self
-                        .cfg
-                        .starvation_after_secs
-                        .is_some_and(|after| age >= after);
+                    let starving = turns.starving(u.created_at);
                     let after_cursor = cursors.get(&u.scope).is_none_or(|last| &u.client > last);
                     (
                         u.background,
                         u.scope,
                         std::cmp::Reverse(starving),
-                        starving.then_some(std::cmp::Reverse(u.class)),
+                        starving.then(|| {
+                            // The class unserved longest, then the larger.
+                            std::cmp::Reverse((turns.unserved_secs(u.class, u.scope), u.class))
+                        }),
                         loads.get(u.client.as_str()).copied().unwrap_or(0),
                         std::cmp::Reverse(after_cursor),
                         &u.client,
@@ -2295,6 +2300,9 @@ impl Queen {
                     .and_then(|counts| counts.get_mut(&(u.class, u.scope)))
                     .expect("queued unit has a backlog count");
                 *count = count.saturating_sub(1);
+                if !u.background {
+                    turns.placed(u.class, u.scope);
+                }
                 let lease = ActiveLease {
                     drone_id: g.drone_id.clone(),
                     class: g.class,
@@ -2859,6 +2867,7 @@ mod rollout_pass;
 mod static_runners;
 mod stuck_jobs;
 mod tick_clock;
+mod unit_turns;
 #[cfg(test)]
 use admission::pressure_window_mean;
 pub use build::QueenBuild;

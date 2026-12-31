@@ -31,6 +31,7 @@ pub mod runner;
 pub mod selfupdate;
 pub mod slots;
 pub mod standby;
+mod unit_memory;
 pub mod units;
 
 use std::collections::{HashMap, HashSet};
@@ -1069,11 +1070,20 @@ impl Drone {
     /// delegates a cgroup v2 tree with the memory controller to the drone
     /// (see [`memlimit`]); otherwise say why and run without limits.
     #[must_use]
-    pub fn with_lease_cgroups(mut self) -> Self {
+    pub fn with_lease_cgroups(self) -> Self {
         match memlimit::LeaseCgroups::system() {
-            Ok(c) => self.cgroups = Some(Arc::new(c)),
-            Err(e) => tracing::warn!("leases run without memory limits: {e}"),
+            Ok(c) => self.with_cgroups(c),
+            Err(e) => {
+                tracing::warn!("leases run without memory limits: {e}");
+                self
+            }
         }
+    }
+
+    /// Run leases and measure units in `cgroups`.
+    #[must_use]
+    pub fn with_cgroups(mut self, cgroups: memlimit::LeaseCgroups) -> Self {
+        self.cgroups = Some(Arc::new(cgroups));
         self
     }
 

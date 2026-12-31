@@ -1360,6 +1360,8 @@ impl Store {
             // drone that does not report it.
             "ALTER TABLE leases ADD COLUMN peak_held_mib INTEGER",
             "ALTER TABLE units ADD COLUMN background INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE units ADD COLUMN peak_rss_mib INTEGER",
+            "ALTER TABLE units ADD COLUMN peak_held_mib INTEGER",
         ] {
             // sqlx-runtime-query: DDL is selected from a runtime migration list, not a query macro literal
             if let Err(e) = sqlx::query(ddl).execute(&mut *tx).await

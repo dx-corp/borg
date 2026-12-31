@@ -57,6 +57,7 @@ pub mod secret;
 pub mod store;
 pub mod telemetry;
 pub mod tskey;
+pub mod unit_peaks;
 pub mod unit_status;
 pub mod units;
 pub mod units_api;

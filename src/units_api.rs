@@ -332,6 +332,13 @@ pub struct UnitResult {
     /// back. Absent from older drones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The command's highest sampled memory, measured as a lease's is (see
+    /// [`crate::jobmem`]). Absent when the command never ran, and from older
+    /// drones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_held_mib: Option<u64>,
 }
 
 /// Longest failure reason kept from a drone.
@@ -346,6 +353,14 @@ async fn result(
     enabled(&queen)?;
     let drone = authenticate(&queen, &headers).await?;
     let unit = drone_owns(&queen, &drone, &id).await?;
+    // A measurement only: the result stands whether or not it is stored.
+    if let Err(e) = queen
+        .store()
+        .record_unit_peaks(&id, &drone, req.peak_rss_mib, req.peak_held_mib)
+        .await
+    {
+        tracing::warn!("unit {id}: recording its peak memory: {e}");
+    }
     if let Some(reported) = &req.failure {
         // A background unit stopped for runner demand goes back to the queue.
         if unit.cancel_requested

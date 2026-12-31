@@ -220,18 +220,7 @@ impl LeaseCgroups {
         limit: LeaseMemory,
         oom_score_adj: i32,
     ) -> io::Result<LeaseCgroup> {
-        let dir = self.base.join(format!("lease-{lease_id}"));
-        fs::create_dir_all(dir.join(JOB_LEAF))?;
-        let rel = dir
-            .strip_prefix(&self.root)
-            .map(|r| format!("/{}", r.to_string_lossy()))
-            .unwrap_or_default();
-        let cgroup = LeaseCgroup {
-            dir,
-            rel,
-            oom_score_adj,
-            self_oom_score_adj: self.proc_root.join("self/oom_score_adj"),
-        };
+        let cgroup = self.open(lease_id, oom_score_adj)?;
         // High first: a max below an existing high is rejected on some kernels.
         fs::write(cgroup.dir.join("memory.high"), limit.high_bytes.to_string())?;
         fs::write(cgroup.dir.join("memory.max"), limit.max_bytes.to_string())?;
@@ -243,6 +232,29 @@ impl LeaseCgroups {
             tracing::debug!("lease {lease_id}: no memory controller for children: {e}");
         }
         Ok(cgroup)
+    }
+
+    /// A cgroup for work unit `unit_id` that only measures: no memory limit is
+    /// set. Its command joins through [`LeaseCgroup::add`], and it ends with
+    /// [`LeaseCgroup::release`].
+    pub fn measure(&self, unit_id: &str) -> io::Result<LeaseCgroup> {
+        self.open(unit_id, LEASE_OOM_BASE)
+    }
+
+    /// The cgroup of `lease_id` with its `job` leaf, made if absent.
+    fn open(&self, lease_id: &str, oom_score_adj: i32) -> io::Result<LeaseCgroup> {
+        let dir = self.base.join(format!("lease-{lease_id}"));
+        fs::create_dir_all(dir.join(JOB_LEAF))?;
+        let rel = dir
+            .strip_prefix(&self.root)
+            .map(|r| format!("/{}", r.to_string_lossy()))
+            .unwrap_or_default();
+        Ok(LeaseCgroup {
+            dir,
+            rel,
+            oom_score_adj,
+            self_oom_score_adj: self.proc_root.join("self/oom_score_adj"),
+        })
     }
 
     /// Kill every process of `lease_id`'s cgroup at once (`cgroup.kill`).
@@ -414,6 +426,33 @@ impl LeaseCgroup {
     /// Whether the kernel OOM-killed a process of this lease.
     pub fn oom_killed(&self) -> bool {
         fs::read_to_string(self.dir.join("memory.events")).is_ok_and(|e| oom_kills(&e) > 0)
+    }
+
+    /// Move process `pid` into the job leaf; what it starts from then on is
+    /// counted too.
+    pub fn add(&self, pid: u32) -> io::Result<()> {
+        fs::write(
+            self.dir.join(JOB_LEAF).join("cgroup.procs"),
+            pid.to_string(),
+        )
+    }
+
+    /// Remove the cgroup without killing anything: a process still in the job
+    /// leaf goes back to the drone's own leaf first. Whether it is gone.
+    pub fn release(self) -> bool {
+        let job = self.dir.join(JOB_LEAF).join("cgroup.procs");
+        let drone = self.dir.with_file_name(DRONE_LEAF).join("cgroup.procs");
+        for _ in 0..20 {
+            for pid in fs::read_to_string(&job).unwrap_or_default().lines() {
+                // A process that has just exited cannot be moved, and need not be.
+                let _ = fs::write(&drone, pid);
+            }
+            if remove_tree(&self.dir) || matches!(self.dir.try_exists(), Ok(false)) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
     }
 
     /// Kill whatever is left in the cgroup (the job and any container under
@@ -714,6 +753,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lease.memory_use().unwrap().held_bytes, 5000);
+    }
+
+    #[test]
+    fn a_measuring_cgroup_sets_no_limit_and_returns_its_processes() {
+        let root = tempfile::tempdir().unwrap();
+        let cg = service(root.path());
+        let base = root.path().join("system.slice/borg-drone.service");
+        fs::create_dir_all(base.join(DRONE_LEAF)).unwrap();
+        let unit = cg.measure("u1").unwrap();
+        let dir = unit.dir().to_path_buf();
+        for limit in ["memory.max", "memory.high", "cgroup.kill"] {
+            assert!(!dir.join(limit).exists(), "{limit} is left alone");
+        }
+        unit.add(4321).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("job/cgroup.procs")).unwrap(),
+            "4321"
+        );
+        // A plain directory keeps its files, so only the hand-back shows here.
+        unit.release();
+        assert!(!dir.join("cgroup.kill").exists(), "nothing is killed");
+        assert_eq!(
+            fs::read_to_string(base.join(DRONE_LEAF).join("cgroup.procs")).unwrap(),
+            "4321"
+        );
+        // An empty one is removed.
+        assert!(cg.measure("u2").unwrap().release());
+        assert!(!base.join("lease-u2").exists());
     }
 
     #[test]
