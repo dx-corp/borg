@@ -692,6 +692,7 @@ pub(crate) fn run(
         reclaimed_bytes: 0,
         would_reclaim_bytes: 0,
         errors: 0,
+        full: None,
     };
     let containers = cli.containers(input.now)?;
     let images = cli.images(input.now)?;

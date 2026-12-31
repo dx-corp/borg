@@ -46,6 +46,13 @@
 //!   before the job starts: one above the cap is removed (rotated), and the
 //!   job builds a fresh generation instead of failing its own capacity check
 //!   (`scripts/dev/local_build_capacity.py`, the same 120 GiB).
+//! * **The next job.** The queen tells the drone how much free space the next
+//!   job it has CPU and memory for needs, on top of what running jobs may
+//!   still write ([`ReclaimHost::wanted_free_bytes`]). Less free space than
+//!   that wakes a cycle at once and is pressure, whatever the percentage.
+//!   For that reason alone only what [`ReclaimHost::rebuildable_here`] names
+//!   goes (idle build output in Borg's own cache slots), least recently used
+//!   first, and only until the job fits.
 //! * **Hygiene.** Below the high-water mark only items untouched for
 //!   `idle_max_age_secs` (7 days; 0 turns it off) are removed.
 //! * **Admission.** Free space below the queen's disk-admission floor means
@@ -529,6 +536,16 @@ pub trait ReclaimHost {
     fn admission_floor_bytes(&self) -> u64 {
         0
     }
+    /// Free bytes the next job this drone has room for needs, with what its
+    /// running jobs may still write; 0 when nothing waits on disk.
+    fn wanted_free_bytes(&self) -> u64 {
+        0
+    }
+    /// Whether `c` is build output Borg's own jobs made and can rebuild: all
+    /// that may go only to make room for the next job.
+    fn rebuildable_here(&self, _c: &Candidate) -> bool {
+        false
+    }
     /// List candidates under the configured roots, sizing only candidates
     /// eligible by age in this mode (cache slots are always sized for the cap).
     fn scan(
@@ -597,6 +614,9 @@ pub struct Cycle {
     pub reclaimed_bytes: u64,
     pub would_reclaim_bytes: u64,
     pub errors: u32,
+    /// What keeps the next job off this disk after the cycle; `None` when it
+    /// fits (or no job's need is known).
+    pub(crate) full: Option<String>,
 }
 
 /// `/status` `reclaim`: bytes ever really deleted and the newest audit entries.
@@ -634,6 +654,10 @@ pub struct ReclaimStats {
     /// build-cache slots it evicted show as `cache_slot`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) evicted: BTreeMap<String, u32>,
+    /// Set when the last run could not free what the next job needs: how much
+    /// is missing and what holds the disk. `None`: the disk has room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) full: Option<String>,
     /// Audit entries created since the previous heartbeat; the queen stores
     /// them and ignores any it already has (by `seq`). Only
     /// `Kind::is_wire_v1` kinds.
@@ -670,6 +694,7 @@ impl ReclaimStats {
         self.last_run_mode = Some(cycle.mode);
         self.kept = cycle.kept.clone();
         self.evicted = cycle.evicted.clone();
+        self.full = cycle.full.clone();
         self.push_records(&cycle.records);
     }
 
@@ -968,6 +993,44 @@ impl Deletions<'_> {
     }
 }
 
+/// Why an item stays when only the next job's need asks for room.
+const NOT_OURS: &str = "not known to be Borg's build output";
+
+/// Why the next job still does not fit, for `/status`: what is missing and
+/// what the cycle could not remove.
+fn full_note(short: u64, wanted: u64, cycle: &Cycle, dry_run: bool) -> String {
+    let mut kept: Vec<String> = cycle
+        .kept
+        .iter()
+        .map(|(why, n)| {
+            let why = if why == "busy" {
+                "in use by running jobs"
+            } else {
+                why
+            };
+            format!("{n} {why}")
+        })
+        .collect();
+    if cycle.errors > 0 {
+        kept.push(format!("{} could not be deleted", cycle.errors));
+    }
+    let kept = if kept.is_empty() {
+        "no rebuildable build output is left to clear".to_owned()
+    } else {
+        format!("kept: {}", kept.join(", "))
+    };
+    format!(
+        "disk full for the next job: {} short of the {} it needs; {kept}; the rest is running work, Docker or files this cleanup may not touch{}",
+        gib(short),
+        gib(wanted),
+        if dry_run {
+            " (dry run: nothing was deleted)"
+        } else {
+            ""
+        }
+    )
+}
+
 /// Run one cycle. `seq` numbers the audit records (it is advanced). Returns
 /// the cycle; nothing is deleted when `settings.dry_run` is true.
 pub fn run_cycle(
@@ -979,7 +1042,13 @@ pub fn run_cycle(
     let disk = host.disk()?;
     let before = disk.usage_pct();
     let floor = settings.floor_bytes(host.admission_floor_bytes());
-    let mode = mode_for_floor(settings, &disk, floor);
+    let own_mode = mode_for_floor(settings, &disk, floor);
+    // Room for the next job: pressure of its own, limited to Borg's own
+    // rebuildable output while nothing else calls for reclaiming.
+    let wanted = host.wanted_free_bytes();
+    let short = wanted.saturating_sub(disk.free_bytes);
+    let for_job = short > 0 && matches!(own_mode, Mode::Idle | Mode::Hygiene);
+    let mode = if for_job { Mode::Pressure } else { own_mode };
     let mut cycle = Cycle {
         mode,
         usage_pct_before: before,
@@ -992,6 +1061,7 @@ pub fn run_cycle(
         reclaimed_bytes: 0,
         would_reclaim_bytes: 0,
         errors: 0,
+        full: None,
     };
     let cap = settings.cache_slot_cap_gib.saturating_mul(1 << 30);
     if mode == Mode::Idle && cap == 0 {
@@ -1008,7 +1078,7 @@ pub fn run_cycle(
     } else {
         0
     };
-    let target_free = match mode {
+    let own_target = match mode {
         Mode::Hygiene => u64::MAX,
         Mode::Idle => 0,
         _ => pct_target
@@ -1016,7 +1086,14 @@ pub fn run_cycle(
             // same margin again, so the next build does not drop it back.
             .max(floor.saturating_mul(2).saturating_sub(disk.free_bytes)),
     };
-    let pressure = if floor > 0 && disk.free_bytes < floor.saturating_mul(2) {
+    let target_free = own_target.max(short);
+    let pressure = if for_job {
+        format!(
+            "free {} < {} the next job needs",
+            gib(disk.free_bytes),
+            gib(wanted)
+        )
+    } else if floor > 0 && disk.free_bytes < floor.saturating_mul(2) {
         format!(
             "free {} < {} target (2 x {} floor)",
             gib(disk.free_bytes),
@@ -1040,6 +1117,18 @@ pub fn run_cycle(
     for (c, eligible) in order_for(settings, mode, &pressure, &cands) {
         if run.freed >= target_free || run.capped() {
             break;
+        }
+        // The next job's need takes nothing but Borg's own build output. The
+        // rest goes by the rules it went by before: its hygiene age, or the
+        // disk's own pressure.
+        let spared = if for_job {
+            min_age_for(settings, own_mode, c.kind).is_none_or(|age| c.idle_secs < age)
+        } else {
+            run.freed >= own_target
+        };
+        if spared && !host.rebuildable_here(&c) {
+            *run.cycle.kept.entry(NOT_OURS.to_owned()).or_default() += 1;
+            continue;
         }
         run.attempt(&c, &eligible);
     }
@@ -1085,6 +1174,11 @@ pub fn run_cycle(
         }
     }
     let freed = run.freed;
+    // In a dry run nothing left the disk, so the job is as short as before.
+    let still_short = short.saturating_sub(cycle.reclaimed_bytes);
+    if still_short > 0 {
+        cycle.full = Some(full_note(still_short, wanted, &cycle, settings.dry_run));
+    }
     let after_used = disk.used().saturating_sub(freed);
     cycle.usage_pct_after = if disk.total_bytes == 0 {
         0
@@ -1110,6 +1204,7 @@ mod tests {
         fail: Vec<PathBuf>,
         deleted: RefCell<Vec<PathBuf>>,
         probes: RefCell<u32>,
+        wanted_gib: u64,
     }
 
     impl Fake {
@@ -1124,6 +1219,7 @@ mod tests {
                 fail: Vec::new(),
                 deleted: RefCell::new(Vec::new()),
                 probes: RefCell::new(0),
+                wanted_gib: 0,
             }
         }
     }
@@ -1131,6 +1227,12 @@ mod tests {
     impl ReclaimHost for Fake {
         fn disk(&self) -> Result<Disk, String> {
             Ok(*self.disk.borrow())
+        }
+        fn wanted_free_bytes(&self) -> u64 {
+            self.wanted_gib * GIB
+        }
+        fn rebuildable_here(&self, c: &Candidate) -> bool {
+            c.path.starts_with("/cache")
         }
         fn scan(&self, _: &[Root], _: Mode, _: &ReclaimSettings) -> Result<Vec<Candidate>, String> {
             Ok(self.cands.clone())
@@ -1188,6 +1290,109 @@ mod tests {
 
     fn run(f: &Fake, s: &ReclaimSettings) -> Cycle {
         run_cycle(f, s, 1000, &mut 0).unwrap()
+    }
+
+    /// gcp-build-1 at 2026-12-31 00:30 PST: 500 GB disk under 75% used, 64 GiB
+    /// target met, and every unit refused over disk until the ten-minute tick.
+    #[test]
+    fn a_job_short_of_disk_clears_idle_build_output_oldest_first_until_it_fits() {
+        let mut f = Fake::new(
+            500,
+            430,
+            vec![
+                cand("/cache/warm", Kind::CargoTarget, 30, 0),
+                cand("/cache/old", Kind::CargoTarget, 20, 5),
+                cand("/cache/older", Kind::CargoTarget, 15, 9),
+                cand("/home/dev/target", Kind::CargoTarget, 90, 20),
+                cand("/home/dev/tree", Kind::Worktree, 90, 20),
+            ],
+        );
+        let s = live(ReclaimSettings {
+            high_water_pct: 90,
+            ..ReclaimSettings::default()
+        });
+        assert!(run(&f, &s).records.is_empty(), "nothing waits: all stays");
+
+        f.wanted_gib = 100;
+        let c = run(&f, &s);
+        assert_eq!(
+            *f.deleted.borrow(),
+            [PathBuf::from("/cache/older"), PathBuf::from("/cache/old")],
+            "least recently used first, and the warm target stays"
+        );
+        assert_eq!(c.mode, Mode::Pressure);
+        assert!(c.reclaimed_bytes >= 30 * GIB);
+        assert_eq!(c.full, None);
+        assert!(
+            c.records[0].reason.contains("100.0 GiB the next job needs"),
+            "{}",
+            c.records[0].reason
+        );
+    }
+
+    #[test]
+    fn a_disk_full_of_what_may_not_go_says_so_and_deletes_none_of_it() {
+        let mut f = Fake::new(
+            500,
+            430,
+            vec![
+                cand("/cache/running", Kind::CargoTarget, 60, 0),
+                cand("/cache/unreadable", Kind::CargoTarget, 60, 9),
+                cand("/home/dev/target", Kind::CargoTarget, 90, 20),
+                cand("/cache/done", Kind::CargoTarget, 10, 1),
+            ],
+        );
+        f.wanted_gib = 100;
+        f.safety.insert(
+            "/cache/running".into(),
+            Safety {
+                busy: true,
+                ..Safety::default()
+            },
+        );
+        f.safety.insert(
+            "/cache/unreadable".into(),
+            Safety {
+                unknown: Some("lsof failed".into()),
+                ..Safety::default()
+            },
+        );
+        let s = live(ReclaimSettings {
+            high_water_pct: 90,
+            ..ReclaimSettings::default()
+        });
+        let c = run(&f, &s);
+        assert_eq!(*f.deleted.borrow(), [PathBuf::from("/cache/done")]);
+        let full = c.full.clone().expect("20 GiB are still missing");
+        for part in [
+            "20.0 GiB short of the 100.0 GiB",
+            "1 in use by running jobs",
+            "1 unknown: lsof failed",
+            "1 not known to be Borg's build output",
+        ] {
+            assert!(full.contains(part), "{part}: {full}");
+        }
+        let mut stats = ReclaimStats::default();
+        stats.absorb(&s, 1000, &c);
+        assert_eq!(stats.full, Some(full));
+    }
+
+    #[test]
+    fn the_next_jobs_need_never_widens_what_disk_pressure_takes_elsewhere() {
+        // 76% used: pressure of its own frees 16 GiB, down to 60%. The job
+        // needs 60 more; a worktree must not go to make that room.
+        let mut f = Fake::new(
+            100,
+            76,
+            vec![
+                cand("/b/old", Kind::CargoTarget, 20, 30),
+                cand("/b/tree", Kind::Worktree, 40, 30),
+            ],
+        );
+        f.wanted_gib = 84;
+        let c = run(&f, &live(ReclaimSettings::default()));
+        assert_eq!(*f.deleted.borrow(), [PathBuf::from("/b/old")]);
+        assert!(c.full.is_some());
     }
 
     #[test]

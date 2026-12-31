@@ -742,6 +742,10 @@ async fn heartbeat(
             cfg.env_contract
                 .reclaim_floor_bytes(|class| max_slots(&state, class, cfg.classes.spec(class)) > 0)
         }),
+        next_job_free_bytes: req
+            .takes_leases
+            .unwrap_or(req.accepting)
+            .then(|| host.next_job_free_bytes(&queen.config().classes)),
         leases,
         units,
         cancel_units,

@@ -147,6 +147,9 @@ pub struct Drone {
     /// space below it as critical): the Queen's floor for the largest class
     /// this drone hosts, never under `disk_floor`.
     reclaim_floor: Arc<AtomicU64>,
+    /// The free work disk the next job needs, as the queen last said (shared
+    /// with reclaim); 0 when unknown.
+    next_job_free: Arc<AtomicU64>,
     capability_cache: capabilities::CapabilityCache,
     /// Busy-cores rate of the host, fed by heartbeats and lease samples.
     cpu_meter: Arc<crate::hostdiag::CpuMeter>,
@@ -225,14 +228,18 @@ impl Drone {
         let reclaim_floor = Arc::new(AtomicU64::new(
             crate::envcontract::DEFAULT_MIN_DISK_FREE_BYTES,
         ));
+        let next_job_free = Arc::new(AtomicU64::new(0));
         let slots = Slots::new(slot_count);
         let reclaimer = reclaim::Reclaimer::new(
             &cfg,
             Arc::clone(&exec),
             Arc::clone(&held),
             Arc::clone(&slots),
-            Arc::clone(&disk_floor),
-            Arc::clone(&reclaim_floor),
+            reclaim::Floors {
+                docker: Arc::clone(&disk_floor),
+                build: Arc::clone(&reclaim_floor),
+                next_job: Arc::clone(&next_job_free),
+            },
         );
         let setpriv = cfg
             .job_user
@@ -291,6 +298,7 @@ impl Drone {
             tools_cache: probe::ToolsCache::default(),
             disk_floor,
             reclaim_floor,
+            next_job_free,
             capability_cache: capabilities::CapabilityCache::default(),
             cpu_meter: Arc::default(),
             reclaimer,
@@ -565,6 +573,7 @@ impl Drone {
             runs_units: true,
             env_facts: Some(env_facts),
         };
+        let free_mib = req.capacity.free_disk_mib;
         let resp = self.client.heartbeat(&req).await?;
         self.disk_floor
             .store(resp.min_free_disk_bytes, Ordering::Relaxed);
@@ -572,6 +581,15 @@ impl Drone {
             reclaim_floor(resp.min_free_disk_bytes, resp.reclaim_floor_bytes),
             Ordering::Relaxed,
         );
+        let next_job = resp.next_job_free_bytes.unwrap_or(0);
+        self.next_job_free.store(next_job, Ordering::Relaxed);
+        if let Some(r) = &self.reclaimer
+            && free_mib.is_some_and(|mib| mib.saturating_mul(1 << 20) < next_job)
+        {
+            // The queen refuses the next job over disk: make room now. It
+            // places the job on a later pass, from the reading that follows.
+            r.kick_for_job();
+        }
         let accepting = accepting
             && !crate::envcontract::disk_admission(
                 resp.min_free_disk_bytes,
