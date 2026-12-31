@@ -11,7 +11,7 @@
 //! ([`crate::git_copy`]) first, once a heartbeat has delivered its read
 //! token, then the configured remote (GitHub). The copy is on our own
 //! network, and it still answers when GitHub does not. A copy that fails is
-//! skipped for [`COPY_RETRY_AFTER`], so an outage of the copy costs one
+//! skipped for `COPY_RETRY_AFTER`, so an outage of the copy costs one
 //! failed attempt a minute, not one per fetch.
 //!
 //! **Freshness is by object, not by clock.** A unit names the tree or commit
