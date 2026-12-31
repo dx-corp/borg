@@ -50,6 +50,26 @@ pub(super) fn pressure_window_mean(
     (n > 0).then(|| u16::try_from((sum + n / 2) / n).unwrap_or(1000))
 }
 
+/// How recent a reading must be to show that the pressure is still there.
+const CPU_PRESSURE_NOW_SECS: i64 = 60;
+
+/// The pressure admission judges: the window mean, or the mean of the last
+/// [`CPU_PRESSURE_NOW_SECS`] when that is lower. The window keeps a burst of a
+/// heartbeat or two from closing a drone; by itself it also kept one closed
+/// for minutes after a longer burst had ended (2026-12-31: gcp-build-1 refused
+/// pull-request units at 467 permille with 20 of 32 vCPU unreserved, while
+/// the two minutes before had averaged under 184). So work is shed only for
+/// pressure that lasted and is still there.
+pub(super) fn standing_pressure(
+    samples: &[(i64, u16)],
+    now: i64,
+    max_age_secs: i64,
+) -> Option<u16> {
+    let window = pressure_window_mean(samples, now, max_age_secs)?;
+    let recent = pressure_window_mean(samples, now, max_age_secs.min(CPU_PRESSURE_NOW_SECS));
+    Some(recent.map_or(window, |recent| recent.min(window)))
+}
+
 impl Queen {
     /// Record a heartbeat's CPU pressure reading for the admission window.
     /// Without a reading nothing is recorded: the window then empties and
@@ -84,17 +104,12 @@ impl Queen {
             .collect();
     }
 
-    /// The drone's admission pressure: the mean of its readings within
-    /// `max_age_secs`, see [`pressure_window_mean`].
-    pub(super) fn cpu_pressure_mean(
-        &self,
-        drone: &str,
-        now: i64,
-        max_age_secs: i64,
-    ) -> Option<u16> {
+    /// The drone's admission pressure from its readings within
+    /// `max_age_secs`, see [`standing_pressure`].
+    pub(super) fn cpu_pressure(&self, drone: &str, now: i64, max_age_secs: i64) -> Option<u16> {
         let all = self.cpu_pressure.lock().expect("cpu pressure lock");
         let samples: Vec<(i64, u16)> = all.get(drone)?.iter().copied().collect();
-        pressure_window_mean(&samples, now, max_age_secs)
+        standing_pressure(&samples, now, max_age_secs)
     }
 
     /// Load `drone`'s fresh pressure and live memory readings into `state`,
@@ -121,7 +136,7 @@ impl Queen {
             return;
         };
         state.cpu_psi_pm = self
-            .cpu_pressure_mean(&drone.name, now_ts, a.facts_max_age_secs)
+            .cpu_pressure(&drone.name, now_ts, a.facts_max_age_secs)
             .or(f.cpu_psi_some_avg10_pm);
         state.cpu_load_pm = crate::allocator::load_pressure_pm(f.load_per_cpu_pm, f.cpu_busy_pm);
         state.live = self.live_facts(drone, cap, f, a, state.mem_mib);
@@ -177,7 +192,33 @@ pub(crate) fn used_within_budget(total_mib: u64, available_mib: u64, budget_mib:
 
 #[cfg(test)]
 mod tests {
-    use super::used_within_budget;
+    use super::{standing_pressure, used_within_budget};
+
+    #[test]
+    fn pressure_counts_while_it_lasts_and_no_longer() {
+        // Heartbeats every 10 s; the burst runs from 0 to 80.
+        let burst = |until: i64| -> Vec<(i64, u16)> {
+            (-10..=until / 10)
+                .map(|i| i * 10)
+                .map(|at| (at, if (0..80).contains(&at) { 950 } else { 50 }))
+                .collect()
+        };
+        let at = |now| standing_pressure(&burst(now), now, 180).unwrap();
+        // One or two high heartbeats do not shed work.
+        assert!(at(10) < 300, "{}", at(10));
+        // A minute and more of it does.
+        assert!(at(70) >= 300, "{}", at(70));
+        // A minute after it ended the drone is open again. The window mean
+        // alone still read over 300 then.
+        assert_eq!(at(140), 50);
+        assert!(super::pressure_window_mean(&burst(140), 140, 180).unwrap() >= 300);
+        // Lasting pressure is never discounted, nor is a drone whose last
+        // reading is older than the short window.
+        let steady: Vec<(i64, u16)> = (0..=18).map(|i| (i * 10, 700)).collect();
+        assert_eq!(standing_pressure(&steady, 180, 180), Some(700));
+        assert_eq!(standing_pressure(&steady, 250, 180), Some(700));
+        assert_eq!(standing_pressure(&[], 0, 180), None);
+    }
 
     #[test]
     fn a_capped_drone_is_charged_only_host_use_beyond_what_its_budget_leaves_free() {
