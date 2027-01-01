@@ -313,3 +313,86 @@ fn a_deploy_drone_with_room_admits_light_deploy_beside_a_running_heavy_one() {
         a.reserved_for
     );
 }
+
+/// The cloud deploy drone at 2027-01-01 20:19Z: five medium image builds left
+/// 4 vCPU and too little memory for the platform-api build it was reserved
+/// for, and 55 light release steps waited behind that reservation.
+fn reserved_deploy_drone(mediums: usize, lights: usize) -> AllocatorInput {
+    let mut i = AllocatorInput {
+        classes: live_classes(),
+        ..input(
+            &[
+                (Class::Heavy, Scope::Deploy, 1),
+                (Class::Light, Scope::Deploy, 55),
+            ],
+            vec![DroneState {
+                trust: Trust::DeployOnly,
+                vcpu: 14,
+                mem_mib: 57_344,
+                ..host("gcp-deploy")
+            }],
+        )
+    };
+    let running = |class| lease("gcp-deploy", class, Scope::Deploy, LeaseState::Running);
+    i.leases = vec![running(Class::Medium); mediums];
+    i.leases.extend(vec![running(Class::Light); lights]);
+    aged(&mut i, Class::Heavy, Scope::Deploy, 7_000);
+    aged(&mut i, Class::Light, Scope::Deploy, 6_156);
+    // Light had the last turn, so the heavy build goes first and reserves.
+    i.served = vec![served(Class::Light, 30), served(Class::Heavy, 900)];
+    i
+}
+
+#[test]
+fn light_deploy_uses_reserved_room_the_larger_job_cannot_use_yet() {
+    let i = reserved_deploy_drone(5, 0);
+    let a = allocate(&i);
+    assert_eq!(a.reserved_for.len(), 1, "{a:?}");
+    assert_eq!(a.reserved_for[0].class, Class::Heavy, "{a:?}");
+    assert_eq!(count(&a, Class::Heavy, Scope::Deploy), 0, "{a:?}");
+    assert_eq!(count(&a, Class::Light, Scope::Deploy), 4, "{a:?}");
+    assert_within_budget(&i, &a);
+}
+
+#[test]
+fn light_deploy_stops_once_the_larger_job_would_fit_without_it() {
+    // One build fewer: with the running light jobs gone, the heavy one fits.
+    let mut i = reserved_deploy_drone(4, 4);
+    let a = allocate(&i);
+    assert_eq!(a.reserved_for.len(), 1, "{a:?}");
+    assert_eq!(count(&a, Class::Light, Scope::Deploy), 0, "{a:?}");
+    // They end, and it starts.
+    i.leases.retain(|l| l.class != Class::Light);
+    let a = allocate(&i);
+    assert_eq!(count(&a, Class::Heavy, Scope::Deploy), 1, "{a:?}");
+    assert_within_budget(&i, &a);
+}
+
+#[test]
+fn light_deploy_uses_a_drone_reserved_for_a_job_short_of_disk() {
+    // borg-deploy-pve50 at 20:16Z: room for the heavy build in memory and
+    // vCPU, but not on disk until the medium build there ends.
+    let mut i = reserved_deploy_drone(1, 0);
+    i.drones[0].vcpu = 6;
+    i.drones[0].mem_mib = 30_000;
+    i.drones[0].disk_floor_mib = [(Class::Heavy, 32 * 1024), (Class::Light, 1024)].into();
+    i.drones[0].disk_reserve_mib = [(Class::Medium, 8 * 1024), (Class::Light, 1024)].into();
+    i.drones[0].work_free_mib = Some(38 * 1024);
+    let a = allocate(&i);
+    assert_eq!(a.reserved_for.len(), 1, "{a:?}");
+    assert!(count(&a, Class::Light, Scope::Deploy) > 1, "{a:?}");
+    assert_within_budget(&i, &a);
+    // With only light work left there it drains for the heavy build.
+    i.leases = vec![
+        lease(
+            "gcp-deploy",
+            Class::Light,
+            Scope::Deploy,
+            LeaseState::Running
+        );
+        3
+    ];
+    i.drones[0].work_free_mib = Some(30 * 1024);
+    let a = allocate(&i);
+    assert_eq!(count(&a, Class::Light, Scope::Deploy), 0, "{a:?}");
+}

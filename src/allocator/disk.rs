@@ -106,6 +106,11 @@ impl DiskLedger {
         self.left_mib = self.left_mib.map(|left| left.saturating_sub(mib));
     }
 
+    /// Give back `mib` held by leases taken as ended.
+    pub(crate) fn release(&mut self, mib: u64) {
+        self.left_mib = self.left_mib.map(|left| left.saturating_add(mib));
+    }
+
     /// Whether `need_mib` is still unpromised.
     pub(crate) fn admits(&self, need_mib: u64) -> bool {
         self.left_mib.is_none_or(|left| left >= need_mib)
