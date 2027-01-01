@@ -891,15 +891,8 @@ async fn ctrl_c_leaves_only_after_the_queen_took_the_cancel() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(*fake.log_reads.lock().unwrap() > 0, "never read the log");
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "test interrupts the Borg CLI as a terminal would"
-        )]
-        let sent = Command::new("kill")
-            .args(["-INT", &child.id().unwrap().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
+        let pid = rustix::process::Pid::from_raw(child.id().unwrap().try_into().unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
         let left = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait());
         assert_eq!(left.await.unwrap().unwrap().code(), Some(130));
         assert_eq!(*fake.cancelled.lock().unwrap(), cancels);
