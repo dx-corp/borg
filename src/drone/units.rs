@@ -27,7 +27,7 @@
 //!    one the tree's `rust-toolchain.toml` names (rustup reads it); the queen
 //!    only places a unit on a drone that has it.
 //!    Its peak memory is measured and reported, never limited (see
-//!    [`unit_memory`](super::unit_memory)).
+//!    `unit_memory`).
 //! 4. **Log.** Output streams to `POST /v1/units/{id}/log?offset=N` about every
 //!    second. The drone keeps the whole log (up to [`MAX_LOG_KEEP`]), so a
 //!    `409` is answered by learning the queen's length and resending from it.
