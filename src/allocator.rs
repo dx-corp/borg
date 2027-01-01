@@ -684,7 +684,9 @@ pub const LARGER_HOLD_SECS: u64 = 600;
 /// that cover the waiting count are held.
 ///
 /// Aged light work may still use a held or reserved shared drone while a
-/// medium or heavy lease runs there (`Free::light_fits_the_drain`).
+/// medium or heavy lease runs there (`Free::light_fits_the_drain`), and aged
+/// light deploy work a reserved deploy drone while the job it is reserved for
+/// could not start anyway (`Free::light_deploy_fits_the_drain`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LargerHold {
     /// Smaller work that has waited this long may use held room; `None` turns
@@ -1528,11 +1530,59 @@ impl Free<'_> {
     /// runners an hour, against 66 the hour before, while 187 queued and
     /// build-heavy-1 kept 10.7 GiB and 6 vCPU empty beside one medium lease.
     fn light_fits_the_drain(&self) -> bool {
-        self.drone.trust == Trust::Shared
-            && self
-                .in_flight_by
-                .iter()
-                .any(|(&class, &n)| class > Class::Light && n > 0)
+        self.drone.trust == Trust::Shared && self.runs_larger_than_light()
+    }
+
+    /// Whether light deploy work that waited past the hold may run on this
+    /// deploy drone although it is reserved for the larger deploy job `big`: a
+    /// medium or heavy lease must end before `big` can start, because `big`
+    /// would not fit even once every light lease here ends. As soon as it
+    /// would, no more light work starts, so `big` waits at most for the light
+    /// leases already running.
+    ///
+    /// Deploy drones were left out of [`Free::light_fits_the_drain`], and with
+    /// two of them each reserved for one larger image build, 55 light deploy
+    /// jobs got no runner beside 7 idle vCPU while release steps among them
+    /// waited 100 minutes (2027-01-01).
+    fn light_deploy_fits_the_drain(&self, input: &AllocatorInput, big: (Class, Scope)) -> bool {
+        matches!(self.drone.trust, Trust::Deploy | Trust::DeployOnly)
+            && big.0 > Class::Light
+            && big.1 == Scope::Deploy
+            && self.runs_larger_than_light()
+            && self.slots_once_light_ends(input, big) == 0
+    }
+
+    fn runs_larger_than_light(&self) -> bool {
+        self.in_flight_by
+            .iter()
+            .any(|(&class, &n)| class > Class::Light && n > 0)
+    }
+
+    /// Leases of `big` that fit here once every light lease ends: those in
+    /// flight and those granted this pass.
+    fn slots_once_light_ends(&self, input: &AllocatorInput, big: (Class, Scope)) -> u64 {
+        let light = Class::Light;
+        let running = self.in_flight_by.get(&light).copied().unwrap_or(0);
+        let mut lights = running;
+        let mut mem = u128::from(self.mem_room())
+            + u128::from(self.in_flight_mem.get(&light).copied().unwrap_or(0));
+        let mut disk = self.disk;
+        disk.release(u64::from(running) * self.drone.disk_reserve(light));
+        for (&(_, scope), &n) in self.granted.iter().filter(|&(&(c, _), _)| c == light) {
+            let spec = self.drone.sized(&input.mint_spec(light, scope));
+            mem += u128::from(n) * u128::from(spec.mem_mib);
+            disk.release(u64::from(n) * self.drone.disk_need(light));
+            lights += n;
+        }
+        let slots = slots_in(
+            mem,
+            u128::from(self.vcpu) + u128::from(lights) * u128::from(input.classes.light.vcpu),
+            self.leases_left.map(|l| u128::from(l) + u128::from(lights)),
+            &self.drone.sized(&input.mint_spec(big.0, big.1)),
+        );
+        slots
+            .min(self.class_left(big.0).map_or(u64::MAX, u64::from))
+            .min(u64::from(disk.slots(self.drone.disk_need(big.0))))
     }
 
     /// Leases of `larger` the drone would hold once every lease of a smaller
@@ -2073,7 +2123,11 @@ fn attempt(
     let mut best_capable: Option<i64> = None;
     for (id, f) in free {
         let reserved_for = reserved.get(*id).copied();
-        let beside_drain = outwaited && class == Class::Light && f.light_fits_the_drain();
+        let beside_drain = outwaited
+            && class == Class::Light
+            && (f.light_fits_the_drain()
+                || (scope == Scope::Deploy
+                    && reserved_for.is_some_and(|big| f.light_deploy_fits_the_drain(input, big))));
         let mut candidate = f.candidate_sized(
             input,
             (class, scope, spec),
