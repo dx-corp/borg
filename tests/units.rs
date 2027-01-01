@@ -2328,3 +2328,87 @@ async fn a_background_unit_never_runs_on_a_cloud_machine_until_someone_waits_for
         unit.as_str()
     );
 }
+
+/// A queued unit for its own tree, submitted by a client that stays connected
+/// or by one that does not.
+async fn queue(r: &Rig, c: char, attached: bool) -> String {
+    let (status, b) = r
+        .submit(&r.unit(json!({"tree_sha": tree(c), "attached": attached})))
+        .await;
+    assert_eq!(status, 201, "{b}");
+    b["unit_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_queued_unit_is_dropped_once_its_client_is_gone_and_a_detached_one_never_is() {
+    let r = Rig::new(json!({})).await;
+    let gone = queue(&r, 'a', true).await;
+    let waiting = queue(&r, 'b', true).await;
+    let detached = queue(&r, 'c', false).await;
+    let kept_by_detached = queue(&r, 'd', true).await;
+    let (_, b) = r.submit(&r.unit(json!({"tree_sha": tree('d')}))).await;
+    assert_eq!(b["unit_id"], kept_by_detached.as_str());
+    // Waiting for a detached unit does not put it at risk.
+    let (_, b) = r
+        .submit(&r.unit(json!({"tree_sha": tree('c'), "attached": true})))
+        .await;
+    assert_eq!(b["unit_id"], detached.as_str());
+
+    let store = r.h.queen.store();
+    for secs in [0, 100, 200] {
+        r.tick(secs).await;
+        let unit = store.unit(&waiting).await.unwrap().unwrap();
+        let at = r.base.unix_timestamp() + secs;
+        store.unit_checked_in(&unit, at).await.unwrap();
+    }
+    assert_eq!(state_of(&r, &gone).await, "queued");
+    r.tick(300).await;
+    r.tick(400).await;
+    let u = store.unit(&gone).await.unwrap().unwrap();
+    assert_eq!(u.state.as_str(), "failed");
+    assert!(u.failure.unwrap().contains("nobody had waited for it"));
+    for id in [&waiting, &detached, &kept_by_detached] {
+        assert_eq!(state_of(&r, id).await, "queued");
+    }
+    // The same command can be asked for again.
+    assert_ne!(queue(&r, 'a', true).await, gone);
+}
+
+#[tokio::test]
+async fn silence_while_the_queen_was_away_drops_nothing() {
+    let r = Rig::new(json!({})).await;
+    let id = queue(&r, 'a', true).await;
+    for secs in [0, 100, 1000, 1100, 1200] {
+        r.tick(secs).await;
+        assert_eq!(state_of(&r, &id).await, "queued", "at {secs}s");
+    }
+    r.tick(1300).await;
+    assert_eq!(state_of(&r, &id).await, "failed");
+}
+
+#[tokio::test]
+async fn reading_the_log_counts_as_waiting_and_a_running_unit_is_left_alone() {
+    let r = Rig::new(json!({})).await;
+    let store = r.h.queen.store();
+    // Submitted, and last checked in, ten minutes ago.
+    let request = serde_json::from_value(r.unit(json!({"attached": true}))).unwrap();
+    let id = "u-1".to_owned();
+    let then = r.base.unix_timestamp() - 600;
+    store
+        .submit_unit(&request, "agent", &id, 3600, 60, then)
+        .await
+        .unwrap();
+    assert_eq!(r.get(&format!("/v1/units/{id}/log")).await.status(), 200);
+    let unit = store.unit(&id).await.unwrap().unwrap();
+    assert!(unit.watched_at.unwrap() >= r.base.unix_timestamp());
+
+    let d = r.drone("d1").await;
+    r.tick(1).await;
+    assert_eq!(state_of(&r, &id).await, "leased");
+    r.beat(&d, &[&id]).await;
+    assert_eq!(state_of(&r, &id).await, "running");
+    for secs in [100, 200, 300, 400, 500] {
+        r.tick(secs).await;
+    }
+    assert_eq!(state_of(&r, &id).await, "running");
+}

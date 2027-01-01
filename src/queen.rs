@@ -330,6 +330,8 @@ pub struct Queen {
     tick_lock: tokio::sync::Mutex<()>,
     /// The running tick's `now` and start instant (see `tick_clock`).
     tick_started: std::sync::Mutex<Option<(i64, std::time::Instant)>>,
+    /// Since when clients could check in without a break.
+    listening: std::sync::Mutex<Option<abandoned::Listening>>,
     /// Stable, bounded cursor for recording one observed job start per pass.
     job_fit_start_cursor: std::sync::Mutex<Option<JobFitCursor>>,
     watch: std::sync::Mutex<FleetWatch>,
@@ -506,6 +508,7 @@ impl Queen {
             unit_cursor: std::sync::Mutex::new(BTreeMap::new()),
             tick_lock: tokio::sync::Mutex::new(()),
             tick_started: std::sync::Mutex::new(None),
+            listening: std::sync::Mutex::new(None),
             job_fit_start_cursor: std::sync::Mutex::new(None),
             watch: std::sync::Mutex::new(FleetWatch::default()),
             cpu_pressure: std::sync::Mutex::new(BTreeMap::new()),
@@ -755,7 +758,7 @@ impl Queen {
                 "expired queued work units"
             );
         }
-        Ok(())
+        self.drop_abandoned_units(now).await
     }
 
     pub(crate) fn record_cleanup(&self, id: &str) {
@@ -2849,6 +2852,7 @@ impl Queen {
     }
 }
 
+mod abandoned;
 mod admission;
 mod authority;
 mod build;

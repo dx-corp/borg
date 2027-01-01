@@ -247,7 +247,21 @@ pub struct SubmitUnit {
     /// the same work joins it and makes it ordinary.
     #[serde(default)]
     pub background: bool,
+    /// The client stays connected, reading the log until the unit ends. Once
+    /// every such client has been gone for [`CHECK_IN_SECS`], the unit is
+    /// dropped if it is still queued. Not part of the key. A submission
+    /// without it that joins the unit keeps the unit for good.
+    #[serde(default)]
+    pub attached: bool,
 }
+
+/// How long a queued unit outlives the last check-in of its attached
+/// clients. They read its log every 10 seconds or so, and give up by
+/// themselves after 60 seconds without the queen.
+pub const CHECK_IN_SECS: i64 = 300;
+
+/// Seconds between two stored check-ins of one unit.
+const CHECK_IN_EVERY_SECS: i64 = 60;
 
 /// Why a background unit was stopped: runner demand needed its room. Such a
 /// unit goes back to the queue instead of failing.
@@ -373,6 +387,9 @@ pub struct Unit {
     pub supersede_key: Option<String>,
     pub record: bool,
     pub background: bool,
+    /// When an attached client last checked in; `None` if the unit is wanted
+    /// whether or not anybody waits for it.
+    pub watched_at: Option<i64>,
     /// The command's highest sampled memory; see [`crate::unit_peaks`].
     pub peak_rss_mib: Option<u64>,
     pub peak_held_mib: Option<u64>,
@@ -542,6 +559,7 @@ fn unit_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Unit, StoreError> {
         supersede_key: r.get("supersede_key"),
         record: r.get::<i64, _>("record") != 0,
         background: r.get::<i64, _>("background") != 0,
+        watched_at: r.get("watched_at"),
         peak_rss_mib: mib(r.get("peak_rss_mib")),
         peak_held_mib: mib(r.get("peak_held_mib")),
     })
@@ -721,10 +739,10 @@ impl Store {
     ) -> Result<Submitted, StoreError> {
         let key = s.key();
         if let Some(existing) = self.find_reusable(&key, s.force, receipt_ttl, now).await? {
-            return self.joined(existing, s.background).await;
+            return self.joined(existing, s, now).await;
         }
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        let inserted = sqlx::query("INSERT INTO units (id, key, repo, tree_sha, argv, platform, toolchain, rust_toolchain, class, timeout_secs, client, state, attempt, created_at, awaiting_bundle, scope, supersede_key, record, background) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?)")
+        let inserted = sqlx::query("INSERT INTO units (id, key, repo, tree_sha, argv, platform, toolchain, rust_toolchain, class, timeout_secs, client, state, attempt, created_at, awaiting_bundle, scope, supersede_key, record, background, watched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?)")
             .bind(id)
             .bind(&key)
             .bind(&s.repo)
@@ -742,6 +760,7 @@ impl Store {
             .bind(s.supersede_key.as_deref())
             .bind(i64::from(s.record))
             .bind(i64::from(s.background))
+            .bind(s.attached.then_some(now))
             .execute(&self.pool)
             .await;
         match inserted {
@@ -749,7 +768,7 @@ impl Store {
             // Another submission won the race for the same key: join it.
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                 if let Some(existing) = self.find_reusable(&key, s.force, receipt_ttl, now).await? {
-                    return self.joined(existing, s.background).await;
+                    return self.joined(existing, s, now).await;
                 }
             }
             Err(e) => return Err(e.into()),
@@ -762,18 +781,34 @@ impl Store {
     }
 
     /// An ordinary submission that joins a background unit makes it ordinary:
-    /// someone waits for it now.
-    async fn joined(&self, found: Submitted, background: bool) -> Result<Submitted, StoreError> {
+    /// someone waits for it now. An attached one counts as a check-in, and a
+    /// detached one keeps the unit whoever else leaves.
+    async fn joined(
+        &self,
+        found: Submitted,
+        s: &SubmitUnit,
+        now: i64,
+    ) -> Result<Submitted, StoreError> {
         let Submitted::Joined(mut unit) = found else {
             return Ok(found);
         };
-        if unit.background && !background {
+        if unit.background && !s.background {
             // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
             sqlx::query("UPDATE units SET background = 0 WHERE id = ?")
                 .bind(&unit.id)
                 .execute(&self.pool)
                 .await?;
             unit.background = false;
+        }
+        if unit.watched_at.is_some() {
+            let watched_at = s.attached.then_some(now);
+            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+            sqlx::query("UPDATE units SET watched_at = ? WHERE id = ? AND watched_at IS NOT NULL")
+                .bind(watched_at)
+                .bind(&unit.id)
+                .execute(&self.pool)
+                .await?;
+            unit.watched_at = watched_at;
         }
         Ok(Submitted::Joined(unit))
     }
@@ -825,8 +860,13 @@ impl Store {
         receipt_ttl: i64,
         now: i64,
     ) -> Result<Option<Submitted>, StoreError> {
-        self.find_reusable(&s.key(), s.force, receipt_ttl, now)
-            .await
+        match self
+            .find_reusable(&s.key(), s.force, receipt_ttl, now)
+            .await?
+        {
+            Some(found) => self.joined(found, s, now).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn find_reusable(
@@ -926,6 +966,43 @@ impl Store {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.iter().map(|r| r.get("id")).collect())
+    }
+
+    /// An attached client asked about `unit`: somebody still waits for it.
+    pub async fn unit_checked_in(&self, unit: &Unit, now: i64) -> Result<(), StoreError> {
+        let due = unit
+            .watched_at
+            .is_some_and(|t| now - t >= CHECK_IN_EVERY_SECS);
+        if due && unit.state.is_active() {
+            // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+            sqlx::query("UPDATE units SET watched_at = ? WHERE id = ? AND watched_at < ?")
+                .bind(now)
+                .bind(&unit.id)
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Fail the queued units whose attached clients have all been gone for
+    /// [`CHECK_IN_SECS`]. A unit still waiting for its bundle has a shorter
+    /// limit of its own. Returns the ids.
+    pub async fn drop_abandoned_units(&self, now: i64) -> Result<Vec<String>, StoreError> {
+        let failure =
+            format!("dropped: nobody had waited for it for {CHECK_IN_SECS}s while it was queued");
+        // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
+        let rows = sqlx::query("UPDATE units SET state = 'failed', failure = ?, finished_at = ?, cancel_requested = 1 WHERE state = 'queued' AND awaiting_bundle = 0 AND watched_at <= ? RETURNING id")
+            .bind(failure)
+            .bind(now)
+            .bind(now - CHECK_IN_SECS)
+            .fetch_all(&self.pool)
+            .await?;
+        let ids: Vec<String> = rows.iter().map(|r| r.get("id")).collect();
+        for id in &ids {
+            self.delete_unit_bundle(id).await?;
+        }
+        Ok(ids)
     }
 
     /// Client cancel: queued and leased-but-unstarted units end at once;
@@ -1122,8 +1199,9 @@ impl Store {
         .execute(&self.pool)
         .await?;
         // sqlx-runtime-query: standalone-buildable SQLite store; the query! macros need a build-time database
-        sqlx::query("UPDATE units SET awaiting_bundle = 0, bundle_bytes = ? WHERE id = ?")
+        sqlx::query("UPDATE units SET awaiting_bundle = 0, bundle_bytes = ?, watched_at = CASE WHEN watched_at IS NULL THEN NULL ELSE ? END WHERE id = ?")
             .bind(to_i64(u64::try_from(data.len()).unwrap_or(0)))
+            .bind(now)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -1283,6 +1361,7 @@ mod tests {
             supersede_key: None,
             record: false,
             background: false,
+            attached: false,
         }
     }
 

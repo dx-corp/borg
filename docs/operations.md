@@ -466,10 +466,13 @@ returns 125 rather than risk executing the same command twice.
 * Falls back locally when the queen is unset or unreachable, refuses the unit,
   or the requested tree is unpublished without `--publish`. After acceptance,
   failure to observe completion (including pickup timeout, 60 seconds of Queen
-  loss, or an infrastructure failure) returns 125. Cancellation is best effort;
-  the client does not rerun work unless it can prove the remote unit stopped. A
-  command that ran on a drone and exited nonzero returns its code. Ctrl-C asks
-  the Queen to cancel a unit this invocation created.
+  loss, or an infrastructure failure) returns 125. The client does not rerun
+  work unless it can prove the remote unit stopped. A command that ran on a
+  drone and exited nonzero returns its code.
+* Ctrl-C cancels a unit this invocation created and leaves once the Queen has
+  confirmed it, trying for 10 seconds. A second Ctrl-C leaves at once. A joined
+  unit keeps running for the client that created it. If the client is killed
+  instead, the Queen drops the unit if it is still queued (see `attached` below).
 
 ### Work units (gate and hook runs)
 
@@ -483,7 +486,7 @@ with `borg queen enroll-client <name>` (prints a token once).
 
 Client API (bearer: client token):
 
-* `POST /v1/units` with `{repo, tree_sha, argv, platform, toolchain, class, timeout_secs?, force?, scope?, supersede_key?, record?, background?}`
+* `POST /v1/units` with `{repo, tree_sha, argv, platform, toolchain, class, timeout_secs?, force?, scope?, supersede_key?, record?, background?, attached?}`
   returns `201` `{outcome: "new", unit_id, ...}`, or `200` with `outcome:
   "joined"` (an identical unit is queued or running) or `"receipt"` (an
   identical unit succeeded recently; `receipt` has the proof). The key is
@@ -518,6 +521,13 @@ Client API (bearer: client token):
   counts as demand for one, even with `units.cloud`. It is not part of the
   key: an ordinary submission of the same work joins the unit and makes it
   ordinary.
+* `"attached": true` (default `false`) says the client reads the log until the
+  unit ends, as `borg run` does. Each read is a check-in. The Queen fails a
+  unit that is still queued 5 minutes after the last one, with `failure`
+  starting `dropped:`. It counts only time in which it could have heard from
+  the client, so a restart or a change of leader drops nothing. A submission
+  without `attached` that joins the unit keeps it for good. A running unit is
+  never dropped this way, and `attached` is not part of the key.
 * `GET /v1/units/{id}` returns the unit (state `queued|leased|running|done|failed`,
   `exit_code`, `receipt`).
 * `GET /v1/units/{id}/log?from=N&wait=S` returns log bytes from offset `N`,

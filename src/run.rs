@@ -30,9 +30,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::{Duration, Instant};
 
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::units::{Receipt, UnitState};
+use crate::units::{CHECK_IN_SECS, Receipt, UnitState};
 
 use crate::secret::Secret;
 
@@ -325,18 +326,54 @@ impl Remote<'_> {
         Ok(response)
     }
 
+    /// Cancel a unit this process created, and wait for the queen to say so.
     async fn cancel_created(&self, id: &str, created: bool) {
-        if created {
-            let _ = self
+        if !created {
+            return;
+        }
+        let give_up = Instant::now() + CANCEL_WAIT;
+        loop {
+            let sent = self
                 .send(
                     self.http
                         .post(self.url(&format!("/v1/units/{id}/cancel")))
                         .timeout(Duration::from_secs(2)),
                 )
                 .await;
+            let (why, retry) = match sent {
+                // Not found also means it has already ended.
+                Ok(r) if r.status().is_success() || r.status() == StatusCode::NOT_FOUND => return,
+                Ok(r) => (
+                    format!("the queen answered {}", r.status()),
+                    !r.status().is_client_error(),
+                ),
+                Err(e) => (e, true),
+            };
+            if !retry || Instant::now() >= give_up {
+                eprintln!(
+                    "borg run: could not confirm that unit {id} was cancelled ({why}). If it is queued, the queen drops it after {CHECK_IN_SECS}s without a client"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
+
+    /// Ctrl-C: cancel what this process created. A second Ctrl-C leaves at once.
+    async fn interrupted(&self, id: &str, created: bool) -> i32 {
+        eprintln!("borg run: interrupted");
+        tokio::select! {
+            () = self.cancel_created(id, created) => {}
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("borg run: left before the queen confirmed the cancel of unit {id}");
+            }
+        }
+        130
+    }
 }
+
+/// How long a cancel is retried before the client leaves without an answer.
+const CANCEL_WAIT: Duration = Duration::from_secs(10);
 
 async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
@@ -622,6 +659,7 @@ async fn remote(
         "toolchain": opts.toolchain, "class": opts.class,
         "timeout_secs": opts.timeout_secs, "force": opts.force, "bundle": needs_bundle, "scope": opts.scope,
         "rust_toolchain": tree_rust_toolchain(&opts.dir, &tree),
+        "attached": true,
     });
     let resp = q
         .send(
@@ -682,8 +720,18 @@ async fn remote(
         _ => return Err(accepted("queen returned an unknown submission outcome")),
     };
     result.provenance = Some(if created { "new" } else { "joined" }.into());
+    // Listen from here on, so a Ctrl-C between two log reads is not lost.
+    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
+    tokio::select! {
+        biased;
+        _ = &mut interrupt => return Ok(q.interrupted(&sub.unit_id, created).await),
+        () = std::future::ready(()) => {}
+    }
     if created && needs_bundle {
-        let sent = upload_bundle(&q, &opts.dir, &tree, &sub.unit_id).await;
+        let sent = tokio::select! {
+            sent = upload_bundle(&q, &opts.dir, &tree, &sub.unit_id) => sent,
+            _ = &mut interrupt => return Ok(q.interrupted(&sub.unit_id, created).await),
+        };
         if let Err(why) = sent {
             q.cancel_created(&sub.unit_id, created).await;
             return Err(accepted(&why));
@@ -745,11 +793,7 @@ async fn remote(
                     "no drone took the unit within the admission deadline"
                 }));
             },
-            _ = tokio::signal::ctrl_c() => {
-                q.cancel_created(&sub.unit_id, created).await;
-                eprintln!("borg run: interrupted");
-                return Ok(130);
-            }
+            _ = &mut interrupt => return Ok(q.interrupted(&sub.unit_id, created).await),
         };
         let resp = match resp {
             Ok(r) if r.status().is_success() => {

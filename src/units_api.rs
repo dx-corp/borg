@@ -255,6 +255,7 @@ async fn read_log(
     loop {
         let unit = queen.store().unit(&id).await?.ok_or(ApiError::NotFound)?;
         authorize_unit(&queen, &client, &unit).await?;
+        queen.store().unit_checked_in(&unit, now()).await?;
         let data = queen.store().read_unit_log(&id, from, READ_CHUNK).await?;
         let finished = !unit.state.is_active();
         // Fully drained and finished, or data to hand over, or out of time.

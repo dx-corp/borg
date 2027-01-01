@@ -42,6 +42,8 @@ struct Fake {
     mode: Mode,
     submitted: Mutex<Vec<Value>>,
     cancelled: Mutex<u32>,
+    /// Cancels answered 503 before one is taken.
+    cancels_refused: Mutex<u32>,
     bundles: Mutex<Vec<Vec<u8>>>,
     log_reads: Mutex<u32>,
 }
@@ -211,6 +213,11 @@ async fn log(State(f): State<Shared>, AxPath(_id): AxPath<String>) -> Response {
 }
 
 async fn cancel(State(f): State<Shared>, AxPath(_id): AxPath<String>) -> StatusCode {
+    let mut refuse = f.cancels_refused.lock().unwrap();
+    if *refuse > 0 {
+        *refuse -= 1;
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     *f.cancelled.lock().unwrap() += 1;
     StatusCode::NO_CONTENT
 }
@@ -232,6 +239,7 @@ async fn fake_queen(mode: Mode) -> (String, Shared) {
         mode,
         submitted: Mutex::new(Vec::new()),
         cancelled: Mutex::new(0),
+        cancels_refused: Mutex::new(0),
         bundles: Mutex::new(Vec::new()),
         log_reads: Mutex::new(0),
     });
@@ -839,6 +847,65 @@ fn the_cli_remote_only_flag_prevents_local_execution_and_emits_a_result() {
     let result: Value = serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap();
     assert_eq!(result["execution"], "none");
     assert_eq!(result["exit_code"], 125);
+}
+
+#[tokio::test]
+async fn a_cancel_is_repeated_until_the_queen_takes_it() {
+    let r = repo();
+    let (url, fake) = fake_queen(Mode::Queued).await;
+    *fake.cancels_refused.lock().unwrap() = 2;
+    let mut o = opts(&r, Some(url), &marker(&r));
+    o.remote_only = true;
+    assert_eq!(run(&o, &mut Vec::new()).await, 125);
+    assert_eq!(*fake.cancels_refused.lock().unwrap(), 0);
+    assert_eq!(*fake.cancelled.lock().unwrap(), 1);
+    assert_eq!(fake.submitted.lock().unwrap()[0]["attached"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_leaves_only_after_the_queen_took_the_cancel() {
+    for (mode, cancels) in [(Mode::Queued, 1), (Mode::Joined, 0)] {
+        let r = repo();
+        let (url, fake) = fake_queen(mode).await;
+        *fake.cancels_refused.lock().unwrap() = 2 * cancels;
+        let token = r.dir.join("token");
+        std::fs::write(&token, "borg_client").unwrap();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test interrupts the Borg CLI as a terminal would"
+        )]
+        let mut child = tokio::process::Command::new(borg_bin())
+            .current_dir(&r.dir)
+            .args(["run", "--remote-only", "--wait-secs", "60"])
+            .args(["--repo", "example-org/app", "--queen", &url, "--token-file"])
+            .arg(&token)
+            .args(["--", "sh", "-c", "touch ran-locally"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if *fake.log_reads.lock().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(*fake.log_reads.lock().unwrap() > 0, "never read the log");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test interrupts the Borg CLI as a terminal would"
+        )]
+        let sent = Command::new("kill")
+            .args(["-INT", &child.id().unwrap().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let left = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait());
+        assert_eq!(left.await.unwrap().unwrap().code(), Some(130));
+        assert_eq!(*fake.cancelled.lock().unwrap(), cancels);
+        assert_eq!(*fake.cancels_refused.lock().unwrap(), 0);
+        assert!(!Path::new(&marker(&r)).exists());
+    }
 }
 
 #[tokio::test]
