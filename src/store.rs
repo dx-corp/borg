@@ -168,7 +168,8 @@ CREATE TABLE IF NOT EXISTS units (
     failure          TEXT,
     log_bytes        INTEGER NOT NULL DEFAULT 0,
     awaiting_bundle  INTEGER NOT NULL DEFAULT 0,
-    bundle_bytes     INTEGER NOT NULL DEFAULT 0
+    bundle_bytes     INTEGER NOT NULL DEFAULT 0,
+    watched_at       INTEGER
 );
 CREATE TABLE IF NOT EXISTS unit_bundles (
     unit_id    TEXT PRIMARY KEY,
@@ -1323,6 +1324,9 @@ impl Store {
             "ALTER TABLE lease_hosts ADD COLUMN peak_cache_slot_disk_mib INTEGER",
             "ALTER TABLE lease_hosts ADD COLUMN outcome TEXT",
             "ALTER TABLE units ADD COLUMN record INTEGER NOT NULL DEFAULT 0",
+            // When an attached client last checked in; NULL for a unit that
+            // somebody wants whether or not they are waiting for it.
+            "ALTER TABLE units ADD COLUMN watched_at INTEGER",
             "ALTER TABLE clients ADD COLUMN max_scope TEXT NOT NULL DEFAULT 'pr'",
             "ALTER TABLE clients ADD COLUMN expires_at INTEGER",
             "ALTER TABLE drones ADD COLUMN runs_units INTEGER NOT NULL DEFAULT 0",
